@@ -7,6 +7,19 @@ from context_runtime import ACTIVE_CONTEXT, ContextControl
 
 
 class RepetitionTests(unittest.TestCase):
+    def test_prompt_processing_status_is_emitted_before_stream_output(self):
+        response=Mock(status_code=200,headers={},reason='OK')
+        response.iter_lines.return_value=[json.dumps({'message':{'content':'Ready'},'done':True})]
+        session=Mock();session.post.return_value=response
+        events=[];token=ACTIVE_CONTEXT.set(ContextControl(4096,emit=lambda k,d:events.append((k,d))))
+        try:
+            main._ollama_chat_once(session,{'model':'test','messages':[{'role':'user','content':'Hello'}],
+                                           'options':{'num_ctx':4096}},20)
+        finally:ACTIVE_CONTEXT.reset(token)
+        status=next(data for kind,data in events
+                    if kind=='status' and data.get('message')=='prompt_processing')
+        self.assertGreater(status['estimated_prompt_tokens'],0)
+
     def test_detects_observed_loop_and_long_phrase_loops(self):
         self.assertTrue(main.repetitive_tail('Reading this: '+ '-1'*100))
         self.assertTrue(main.repetitive_tail('Let me inspect the image again. '*12))

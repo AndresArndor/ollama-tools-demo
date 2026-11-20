@@ -427,6 +427,8 @@ def _ollama_chat_once(
     prompt_estimate = estimated_input_tokens(request_payload)
     if control:
         control.progress(prompt_estimate, True, force=True)
+        control.emit('status', {'message': 'prompt_processing',
+                                'estimated_prompt_tokens': prompt_estimate})
     generated_text = ''
     response = None
     cancel_watcher_done = threading.Event()

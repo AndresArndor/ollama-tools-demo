@@ -1044,7 +1044,7 @@ async function generateTurn(options) {
   updateComposer();$('model').disabled=true;
   const streamStatus=message('tool',previews.length?'Processing image… Waiting for model output.':'Waiting for model output…','Generation status');
   const statusStarted=performance.now();
-  let statusPhase={title:'Preparing request',detail:`${$('model').value} · ${$('device').value.toUpperCase()}`,key:'prepare',started:statusStarted};
+  let statusPhase={title:'Preparing request',detail:`${$('model').value} · ${$('device').value.toUpperCase()}`,key:'prepare',started:statusStarted,promptWait:false};
   let currentRound=null;
   const durationLabel=milliseconds=>{
     const seconds=Math.max(0,Math.floor(milliseconds/1000));
@@ -1055,11 +1055,13 @@ async function generateTurn(options) {
   const renderStreamStatus=()=>{
     const now=performance.now(),total=durationLabel(now-statusStarted),phase=durationLabel(now-statusPhase.started);
     const timing=now-statusPhase.started>=10000?`${phase} in this step · ${total} total`:`${total} elapsed`;
-    streamStatus.textContent=statusPhase.title+'\n'+[statusPhase.detail,timing].filter(Boolean).join(' · ');
+    const waiting=statusPhase.promptWait&&now-statusPhase.started>=15000
+      ?'No output tokens yet; Ollama is still processing the input, not running a workspace tool.' : '';
+    streamStatus.textContent=statusPhase.title+'\n'+[statusPhase.detail,waiting,timing].filter(Boolean).join(' · ');
   };
-  const setStreamStatus=(title,detail='',key=title)=>{
-    if(statusPhase.key!==key)statusPhase={title,detail,key,started:performance.now()};
-    else {statusPhase.title=title;statusPhase.detail=detail;}
+  const setStreamStatus=(title,detail='',key=title,promptWait=false)=>{
+    if(statusPhase.key!==key)statusPhase={title,detail,key,started:performance.now(),promptWait};
+    else {statusPhase.title=title;statusPhase.detail=detail;statusPhase.promptWait=promptWait;}
     renderStreamStatus();
   };
   const roundLabel=data=>Number.isInteger(data.round)?`Round ${data.round}${Number.isInteger(data.max_rounds)?` of ${data.max_rounds}`:''}`:'';
@@ -1113,6 +1115,11 @@ async function generateTurn(options) {
         currentRound=ev.data.round;
         const detail=[roundLabel(ev.data),ev.data.recovery?'Corrective pass; earlier confirmed file changes are preserved.':ev.data.thinking?'Thinking is enabled for this call.':'Waiting for a direct action or answer.'].filter(Boolean).join(' · ');
         setStreamStatus(ev.data.recovery_kind==='workspace_action'?'Waiting for the model to choose a workspace action':ev.data.recovery_kind==='site_check'?'Waiting for the model to fix the checked page':'Waiting for the model',detail,`model-${ev.data.round}`);
+      }
+      else if(ev.type==='status'&&ev.data.message==='prompt_processing'){
+        const estimate=Number(ev.data.estimated_prompt_tokens);
+        const detail=[currentRound?`Model call round ${currentRound}`:'',Number.isFinite(estimate)&&estimate>0?`approximately ${estimate.toLocaleString()} input tokens`:'Input size unavailable','The estimate includes safety headroom and is not a percentage.'].filter(Boolean).join(' · ');
+        setStreamStatus('Ollama is processing the prompt',detail,`prompt-${currentRound||'unknown'}`,true);
       }
       else if(ev.type==='status'&&ev.data.message==='tool_start'){
         currentRound=ev.data.round;
