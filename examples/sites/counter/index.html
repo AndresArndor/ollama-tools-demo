@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Site lab · Counter</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f3f5f9; color: #172139; font: 18px/1.5 system-ui, sans-serif; }
+  main { max-width: 42rem; margin: 10vh auto; padding: clamp(20px, 5vw, 48px); }
+  .card { background: white; border: 1px solid #dce2ec; border-radius: 20px; padding: clamp(20px, 5vw, 40px); }
+  .eyebrow { color: #365bbb; font-size: .8rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+  h1 { margin: .5rem 0; font-size: clamp(1.8rem, 7vw, 3rem); line-height: 1.1; }
+  p { color: #506078; }
+  #count { display: block; margin: 24px 0; font-size: 4rem; font-weight: 750; color: #172139; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; }
+  button { border: 1px solid #bdcbe0; border-radius: 10px; padding: 12px 20px; background: #fff; color: #172139; font: inherit; cursor: pointer; }
+  #add { background: #365bbb; color: #fff; border-color: #365bbb; }
+  button:focus-visible { outline: 3px solid #db9d18; outline-offset: 3px; }
+  .note { font-size: .85rem; }
+</style>
+<main><section class="card">
+  <span class="eyebrow">Local site lab</span>
+  <h1>A small place to experiment.</h1>
+  <p>This starter page demonstrates responsive layout and a testable interaction.</p>
+  <output id="count" aria-live="polite" aria-label="Count">0</output>
+  <div class="actions"><button id="add" type="button">Add one</button><button id="reset" type="button">Reset</button></div>
+  <p class="note">Test: click #add, then assert that #count contains 1. Try widths 390 and 1024.</p>
+</section></main>
+<script>
+  const count = document.querySelector('#count');
+  document.querySelector('#add').addEventListener('click', () => count.textContent = String(Number(count.textContent) + 1));
+  document.querySelector('#reset').addEventListener('click', () => count.textContent = '0');
+</script>
+</html>

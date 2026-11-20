@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Ollama Chat</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=asset_version) }}">
+</head>
+<body>
+  <div id="auth" class="modal">
+    <form id="auth-form" class="dialog">
+      <h1>Local Ollama Chat</h1>
+      <p>Enter the access token printed by <code>web_app.py</code>.</p>
+      <input id="token" type="password" autocomplete="current-password" required placeholder="Access token">
+      <button>Connect</button>
+      <div id="auth-error" class="error"></div>
+    </form>
+  </div>
+
+  <div class="layout">
+    <aside>
+      <div class="brand">Ollama Chat</div>
+      <div class="history-actions">
+        <button id="new-chat" class="primary">+ New chat</button>
+        <button id="select-chats" type="button" aria-pressed="false">Select</button>
+      </div>
+      <button id="sites-button" type="button">Sites</button>
+      <div id="history-selection" class="history-selection hidden">
+        <label><input id="select-all-chats" type="checkbox"> Select all</label>
+        <span id="selected-chat-count" aria-live="polite">0 selected</span>
+        <button id="delete-selected-chats" type="button" class="danger" disabled>Delete selected</button>
+        <button id="delete-all-chats" type="button" class="danger">Delete all</button>
+      </div>
+      <div id="history-status" class="history-status" role="status"></div>
+      <div id="chat-list" class="chat-list"></div>
+      <div class="sidebar-footer">
+        <select id="model"></select>
+        <button id="logout" class="quiet">Forget token</button>
+      </div>
+    </aside>
+
+    <main>
+      <header>
+        <div>
+          <h2 id="chat-title">Select or create a chat</h2>
+          <span id="chat-meta"></span>
+        </div>
+        <button id="delete-chat" class="danger" disabled>Delete</button>
+      </header>
+      <section id="messages" class="messages"></section>
+      <form id="prompt-form" class="composer">
+        <div class="attachment-toolbar">
+          <button id="attach-images" class="hidden" type="button" disabled>Attach images</button>
+          <input id="image-files" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+          <button id="show-image-link" class="hidden" type="button" disabled>Image link</button>
+          <span id="image-capability" class="hidden" aria-live="polite"></span>
+          <label class="coding-mode-control"><input id="coding-mode" type="checkbox"> Coding workspace</label>
+          <label class="coding-mode-control"><input id="enable-router" type="checkbox"> Enable router</label>
+        </div>
+        <div id="image-link-row" class="image-link-row hidden">
+          <input id="image-url" type="url" placeholder="Paste a direct https:// image link" aria-label="Image URL">
+          <button id="add-image-link" type="button">Add image</button>
+        </div>
+        <div id="image-errors" class="image-errors" role="alert"></div>
+        <div id="image-attachments" class="image-attachments" aria-label="Attached images"></div>
+        <details id="generation-settings" class="generation-settings">
+          <summary>Generation settings</summary>
+          <div class="generation-settings-grid">
+            <label>Temperature <input id="setting-temperature" type="number" min="0" max="2" step="0.1" value="0"></label>
+            <label>Maximum output tokens <input id="setting-max-output" type="number" min="1" max="8192" step="1" value="2048"></label>
+            <label>Tool iterations <input id="setting-tool-iterations" type="number" min="1" max="12" step="1" value="4"></label>
+            <label>Timeout, seconds <input id="setting-timeout" type="number" min="10" max="3600" step="1" value="600"></label>
+            <label>Model keep-alive <input id="setting-keep-alive" type="text" value="5m" placeholder="5m"></label>
+          </div>
+          <p>Temperature 0 is deterministic. Larger output limits and more tool iterations may take longer.</p>
+        </details>
+        <div id="edit-status" class="edit-status hidden"><span>Editing a previous message · its attachments will be preserved</span><button id="cancel-edit" type="button">Cancel</button></div>
+        <textarea id="prompt" rows="2" placeholder="Write a message…" disabled></textarea>
+        <div class="composer-actions">
+          <label>Run on <select id="device"><option value="cpu">CPU (default)</option><option value="gpu">GPU</option></select></label>
+          <label>Thinking <select id="think"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select></label>
+          <div id="context-meter" class="context-meter" role="progressbar" aria-label="Context tokens used" aria-valuemin="0" aria-valuemax="16384" aria-valuenow="0">
+            <div id="context-used" class="context-used"></div>
+            <span id="context-label">0 / 16,384 tokens</span>
+          </div>
+          <button id="stop" class="danger hidden" type="button">Stop</button>
+          <button id="send" class="primary" disabled>Send</button>
+        </div>
+      </form>
+    </main>
+  </div>
+  <div id="context-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="context-heading">
+    <div class="dialog context-dialog">
+      <h2 id="context-heading">Out of context</h2>
+      <p id="context-details"></p>
+      <p id="context-memory"></p>
+      <p>The current model call is paused. More context uses more RAM. If generation already started, this call will restart with the larger context.</p>
+      <div class="context-choices">
+        <button id="context-double" type="button">Context ×2</button>
+        <button id="context-half" type="button">Context ×1.5</button>
+        <button id="context-cancel" type="button" class="danger">Cancel generation</button>
+      </div>
+      <div id="context-error" class="error"></div>
+    </div>
+  </div>
+  <div id="image-viewer" class="modal hidden" role="dialog" aria-modal="true" aria-label="Image preview">
+    <div class="dialog image-viewer-dialog">
+      <button id="close-image-viewer" type="button">Close image</button>
+      <img id="full-image" alt="Attached image">
+    </div>
+  </div>
+  <script src="{{ url_for('static', filename='app.js', v=asset_version) }}"></script>
+</body>
+</html>

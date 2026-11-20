@@ -1,0 +1,47 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local secrets and machine-specific configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.keystore
+weather_location.json
+
+# Private chat/runtime data
+chats/
+debug.log
+debug_traces/
+history.log
+coding_workspace/
+benchmark_results/
+
+# Temporary and backup files
+*.orig
+*.bak
+*.tmp
+*.swp
+*~
+
+# Generated application packages and build trees
+android/build/
+pocketbook/build/
+pocketbook/sdk/
+web/static/downloads/
+
+# Common editor and OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

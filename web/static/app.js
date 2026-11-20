@@ -1,0 +1,1166 @@
+const $ = id => document.getElementById(id);
+const storedThinking=localStorage.getItem('ollamaLastThinking');
+const defaultGenerationSettings={temperature:0,max_output_tokens:2048,max_tool_iterations:4,timeout:600,keep_alive:'5m'};
+let storedGenerationSettings={};try{storedGenerationSettings=JSON.parse(localStorage.getItem('ollamaLastGenerationSettings')||'{}');}catch(_error){}
+const state = { token: localStorage.getItem('ollamaToken') || '', lastModel: localStorage.getItem('ollamaLastModel') || '', lastThinking:['auto','on','off'].includes(storedThinking)?storedThinking:'auto', chat: null, busy: false, generating: false, lastContextUsage: null, contextLimit: 16384, contextDecision: null, attachments: [], capabilities: null, capabilityRequest: 0, hasHistoryImages: false, selectingChats: false, selectedChats: new Set(), historyChats: [], deletingChats: false };
+state.lastGenerationSettings={...defaultGenerationSettings,...storedGenerationSettings};
+state.editing=null;
+state.toolIterationsExplicit=localStorage.getItem('ollamaToolIterationsExplicit')==='true';
+$('setting-tool-iterations').addEventListener('input',()=>{
+  state.toolIterationsExplicit=true;localStorage.setItem('ollamaToolIterationsExplicit','true');
+});
+function applyCodingRoundDefault(){
+  if($('coding-mode').checked&&!state.toolIterationsExplicit&&Number($('setting-tool-iterations').value)===4){
+    $('setting-tool-iterations').value=12;
+  }
+}
+
+function readGenerationSettings(){return {temperature:Number($('setting-temperature').value),max_output_tokens:Number($('setting-max-output').value),max_tool_iterations:Number($('setting-tool-iterations').value),timeout:Number($('setting-timeout').value),keep_alive:$('setting-keep-alive').value.trim()};}
+function showGenerationSettings(value){
+  const settings={...defaultGenerationSettings,...(value||{})};
+  $('setting-temperature').value=settings.temperature;$('setting-max-output').value=settings.max_output_tokens;
+  $('setting-tool-iterations').value=settings.max_tool_iterations;$('setting-timeout').value=settings.timeout;
+  $('setting-keep-alive').value=settings.keep_alive;
+}
+// Older cached HTML may still be served while an active generation delays activation.
+if(!$('coding-mode')){
+  const label=document.createElement('label');label.className='coding-mode-control';
+  const input=document.createElement('input');input.id='coding-mode';input.type='checkbox';
+  label.append(input,document.createTextNode(' Coding workspace'));
+  document.querySelector('.attachment-toolbar').append(label);
+}
+if(!$('enable-router')){
+  const label=document.createElement('label');label.className='coding-mode-control';
+  const input=document.createElement('input');input.id='enable-router';input.type='checkbox';
+  label.append(input,document.createTextNode(' Enable router'));
+  document.querySelector('.attachment-toolbar').append(label);
+}
+state.viewEpoch=0;state.streamReader=null;state.stopGeneration=null;state.historyTimer=null;
+// Replace the static model name beneath the title with the chat's selector.
+const modelControl=document.createElement('label');modelControl.className='model-control';
+modelControl.append($('model'));
+const modelRow=document.createElement('div');modelRow.className='chat-model-row';
+modelRow.append(modelControl,$('chat-meta'));
+$('chat-title').after(modelRow);
+$('model').setAttribute('aria-label','Model for this chat');
+$('model').title='Change the model for follow-up messages and Retry in this chat.';
+const modelStatus=document.createElement('span');modelStatus.id='model-status';
+modelStatus.setAttribute('role','status');modelRow.after(modelStatus);
+
+const backgroundGeneration=document.createElement('button');
+backgroundGeneration.type='button';backgroundGeneration.className='background-generation hidden';
+$('messages').before(backgroundGeneration);
+function updateBackgroundGeneration(){
+  const running=state.historyChats.filter(c=>c.generating&&c.id!==state.chat);
+  backgroundGeneration.classList.toggle('hidden',!running.length&&!state.benchmarkRunning);
+  if(state.benchmarkRunning){backgroundGeneration.textContent=`Benchmarking ${state.benchmarkModel||'model'} · Open dashboard`;backgroundGeneration.onclick=openSystemDashboard;}
+  else if(running.length){backgroundGeneration.textContent=`Generating in ${running[0].title||running[0].id} · Open live chat`;backgroundGeneration.onclick=()=>openChat(running[0].id);}
+  clearTimeout(state.historyTimer);
+  if(running.length||state.historyChats.some(c=>c.title_pending))state.historyTimer=setTimeout(()=>loadChats().catch(()=>updateBackgroundGeneration()),3000);
+}
+
+
+// A small code-native scene: Ararat's two peaks and a dark-green Chevrolet Niva.
+const contextAnimation=document.createElement('div');
+contextAnimation.className='context-animation';contextAnimation.setAttribute('aria-hidden','true');
+contextAnimation.innerHTML=`
+  <svg class="ararat-landscape" viewBox="0 0 640 64" preserveAspectRatio="none" focusable="false">
+    <defs><linearGradient id="ararat-sky" x2="0" y2="1"><stop stop-color="#b4d0db"/><stop offset="1" stop-color="#e3e7d4"/></linearGradient></defs>
+    <path fill="url(#ararat-sky)" d="M0 0h640v64H0z"/>
+    <circle cx="555" cy="12" r="7" fill="#f3df9e"/>
+    <path d="M66 48 146 23 194 46 265 13 307 3 343 19 398 47 445 17 505 48 576 33 640 46V64H0V49Z" fill="#91a7ad"/>
+    <path d="m170 48 95-30 42-15 24 15 88 30Z" fill="#607f90"/>
+    <path d="m271 16 36-13 24 15-13-5-9 8-9-8-12 7Z" fill="#f1f4ef"/>
+    <path d="m378 48 67-31 61 31Z" fill="#72919b"/>
+    <path d="m431 24 14-7 15 9-11-3-5 5-6-4Z" fill="#e6eeeb"/>
+    <path d="M0 42q65-8 128 4t124 0 127 1 129-1 132-3v21H0Z" fill="#72916b"/>
+    <path d="M0 51h640v13H0z" fill="#354441"/>
+  </svg>
+  <div class="niva-road-lines"></div>
+  <div class="niva-car">
+    <svg viewBox="0 0 130 50" role="presentation" focusable="false">
+      <ellipse cx="66" cy="44" rx="56" ry="3" fill="#172b24" opacity=".25"/>
+      <g class="niva-suspension">
+        <rect x="5" y="20" width="9" height="19" rx="4" fill="#202725"/>
+        <path d="M12 21 21 11q3-3 8-3h49q5 0 9 5l10 9 20 5q5 1 5 6v8H12Z" fill="#244c36" stroke="#173426" stroke-width="1.5"/>
+        <path d="M25 11h51q5 0 9 6l6 6H17Z" fill="#3a664a"/>
+        <path d="M26 12h15v11H18Z M44 12h17v11H44Z M64 12h13q4 0 7 5l5 6H64Z" fill="#bed3d3" stroke="#183b2a" stroke-width="1"/>
+        <path d="M41 24v14m21-14v14m29-13v13M15 35h104" stroke="#173b29" stroke-width="1" fill="none"/>
+        <path d="M48 27h6m19 0h6" stroke="#abc2aa" stroke-width="1.4"/>
+        <path d="M29 5h43m-37 0v3m29-3v3" fill="none" stroke="#35463c" stroke-width="2"/>
+        <rect x="113" y="27" width="8" height="5" rx="1" fill="#efdfa0"/>
+        <rect x="12" y="25" width="3" height="6" rx="1" fill="#be6651"/>
+        <path d="M10 38h13m78 0h23" stroke="#9ba69e" stroke-width="3"/>
+        <path d="m119 33 2 1-2 1-2-1Z" fill="#d7bd6e"/>
+        <text x="76" y="33" font-size="3.5" font-family="sans-serif" fill="#b8c7ae">NIVA</text>
+        <g class="niva-wheel"><circle cx="33" cy="39" r="9" fill="#202725"/><circle cx="33" cy="39" r="5" fill="#abb3ab"/><path d="M33 35v8m-4-4h8" stroke="#4a5850" stroke-width="1.4"/></g>
+        <g class="niva-wheel"><circle cx="100" cy="39" r="9" fill="#202725"/><circle cx="100" cy="39" r="5" fill="#abb3ab"/><path d="M100 35v8m-4-4h8" stroke="#4a5850" stroke-width="1.4"/></g>
+      </g>
+    </svg>
+  </div>`;
+$('context-meter').append(contextAnimation);
+const inferenceControls=document.createElement('div');
+inferenceControls.className='inference-controls';
+const deviceControl=$('device').closest('label'),thinkingControl=$('think').closest('label');
+deviceControl.before(inferenceControls);
+for(const control of [deviceControl,thinkingControl]){
+  control.classList.add('thinking-control');inferenceControls.append(control);
+}
+$('coding-mode').addEventListener('change',applyCodingRoundDefault);
+$('coding-mode').closest('label').title='Files stay inside coding_workspace. Static sites can be checked in an isolated browser. Changes persist after Stop.';
+$('enable-router').closest('label').title='Use a separate routing pass to select tools before the answer model runs.';
+$('device').options[0].textContent='CPU';
+$('device').title='CPU is the default. GPU requests offload for this generation.';
+const meterShell=document.createElement('div');meterShell.className='context-meter-shell';
+const contextMeter=$('context-meter');contextMeter.replaceWith(meterShell);meterShell.append(contextMeter);
+const monitorTrigger=document.createElement('button');monitorTrigger.type='button';monitorTrigger.className='system-monitor-trigger';
+monitorTrigger.setAttribute('aria-label','Open live computer load dashboard');monitorTrigger.setAttribute('aria-haspopup','dialog');
+monitorTrigger.setAttribute('aria-controls','system-dashboard');monitorTrigger.setAttribute('aria-expanded','false');
+monitorTrigger.title='Open live computer load dashboard';meterShell.append(monitorTrigger);
+const systemPanel=document.createElement('section');systemPanel.id='system-dashboard';systemPanel.className='system-dashboard hidden';
+systemPanel.setAttribute('role','dialog');systemPanel.setAttribute('aria-modal','false');systemPanel.setAttribute('aria-labelledby','system-heading');
+systemPanel.innerHTML=`
+  <header class="system-heading"><div><h2 id="system-heading">Computer load</h2><span>Server computer · updates about once a second</span></div><button id="system-close" type="button" aria-label="Close computer load dashboard">×</button></header>
+  <div id="system-status" class="system-status" role="status">Connecting…</div>
+  <div class="system-grid">
+    <section class="system-card"><h3>CPU</h3><strong id="system-cpu">Warming up…</strong><div class="system-gauge"><i id="system-cpu-fill"></i></div><div id="system-cores" class="system-cores"></div><p id="system-cpu-detail"></p><svg id="system-cpu-history" viewBox="0 0 240 36" preserveAspectRatio="none" aria-label="Recent CPU activity"><polyline fill="none" stroke="#87cbb2" stroke-width="2"/></svg></section>
+    <section class="system-card"><h3>RAM used</h3><strong id="system-ram">—</strong><div class="system-gauge"><i id="system-ram-fill"></i></div><p id="system-ram-detail"></p></section>
+    <section class="system-card"><h3>GPU activity</h3><strong id="system-gpu">Warming up…</strong><div class="system-gauge"><i id="system-gpu-fill"></i></div><p id="system-gpu-detail"></p></section>
+    <section class="system-card"><h3>Swap used</h3><strong id="system-swap">—</strong><div class="system-gauge"><i id="system-swap-fill"></i></div><p id="system-swap-detail"></p></section>
+    <section class="system-card system-token-card"><h3>Token meter</h3><strong id="system-token-rate">—</strong><div class="system-gauge token-gauge"><i id="system-token-fill"></i></div><p id="system-token-detail">No generation recorded.</p></section>
+    <section class="system-card"><h3>Temperature</h3><strong id="system-temperature">—</strong><p id="system-temperature-detail"></p></section>
+    <section class="system-card"><h3>App disk space</h3><strong id="system-storage">—</strong><p id="system-disk-detail"></p></section>
+    <section class="system-card"><h3>Network</h3><div id="system-network"></div><p id="system-pressure"></p></section>
+    <section class="system-card system-model-card"><h3>CPU / GPU benchmark</h3><p>Tests the selected model with identical short text prompts, 4K context and 3 trials per mode. New generations wait until it ends. Keep other Ollama clients idle.</p><div class="benchmark-actions"><button id="benchmark-start" type="button">Benchmark selected model</button><button id="benchmark-stop" type="button" class="hidden">Cancel benchmark</button></div><p id="benchmark-status" role="status">Not running.</p><div id="benchmark-results"></div></section>
+    <section class="system-card system-model-card"><h3>Ollama models</h3><div id="system-models">Connecting…</div><p id="system-requests"></p></section>
+  </div>`;
+document.body.append(systemPanel);
+state.benchmarkRunning=false;state.benchmarkTimer=null;state.benchmarkId=null;
+const systemMonitor={open:false,timer:null,controller:null,epoch:0,history:[],updated:null};
+function systemText(id,text){$(id).textContent=text;}
+function systemBytes(value){
+  if(typeof value!=='number'||!Number.isFinite(value))return '—';
+  if(value>=1073741824)return `${(value/1073741824).toFixed(2)} GiB`;
+  if(value>=1048576)return `${(value/1048576).toFixed(1)} MiB`;
+  if(value>=1024)return `${(value/1024).toFixed(1)} KiB`;
+  return `${Math.round(value)} B`;
+}
+function systemPercent(value){return typeof value==='number'?`${value.toFixed(1)}%`:'Warming up…';}
+function systemRate(value){return value==null?'warming up':`${systemBytes(value)}/s`;}
+function systemGauge(id,used,total=100){
+  const value=typeof used==='number'&&total>0?Math.max(0,Math.min(100,100*used/total)):0;
+  $(id).style.width=`${value}%`;$(id).style.background=value>90?'#e98786':value>70?'#d7bd73':'#87cbb2';
+}
+function renderSystemMetrics(data){
+  if(data.benchmark)renderBenchmark(data.benchmark,data.active_requests);
+  const cpu=data.cpu||{},memory=data.memory||{},disk=data.disk_space||{};
+  systemText('system-cpu',systemPercent(cpu.busy_percent));systemGauge('system-cpu-fill',cpu.busy_percent);
+  $('system-cores').replaceChildren();
+  for(const core of cpu.cores||[]){const bar=document.createElement('span');bar.title=`${core.name}: ${systemPercent(core.busy_percent)}`;const fill=document.createElement('i');fill.style.height=`${core.busy_percent||0}%`;bar.append(fill);$('system-cores').append(bar);}
+  const load=cpu.load_average?.map(value=>value.toFixed(2)).join(' / ')||'unavailable';
+  systemText('system-cpu-detail',`${cpu.logical_cpus||'?'} logical CPUs · ${cpu.frequency_mhz?`${(cpu.frequency_mhz/1000).toFixed(2)} GHz avg`:'frequency unavailable'}\nLoad 1/5/15 min: ${load} · I/O wait ${systemPercent(cpu.iowait_percent)}`);
+  if(typeof cpu.busy_percent==='number'){
+    systemMonitor.history.push(cpu.busy_percent);systemMonitor.history=systemMonitor.history.slice(-60);
+    $('system-cpu-history').querySelector('polyline').setAttribute('points',systemMonitor.history.map((value,index)=>`${index*240/Math.max(1,systemMonitor.history.length-1)},${34-value*.32}`).join(' '));
+  }
+  systemText('system-ram',`${systemBytes(memory.used_bytes)} / ${systemBytes(memory.total_bytes)}`);
+  systemGauge('system-ram-fill',memory.used_bytes,memory.total_bytes);
+  systemText('system-ram-detail',`Available ${systemBytes(memory.available_bytes)}\nCached ${systemBytes(memory.cached_bytes)}`);
+  systemText('system-swap',memory.swap_total_bytes===0?'Not configured':`${systemBytes(memory.swap_used_bytes)} / ${systemBytes(memory.swap_total_bytes)}`);
+  systemGauge('system-swap-fill',memory.swap_used_bytes,memory.swap_total_bytes);
+  systemText('system-swap-detail',`Swap in ${systemRate(data.swap_io?.pswpin)}\nSwap out ${systemRate(data.swap_io?.pswpout)}`);
+  const meters=data.token_meters||[],token=meters.find(item=>item.chat_id===state.chat)||meters.find(item=>item.active)||meters[0];
+  if(!token){
+    systemText('system-token-rate','Idle');systemText('system-token-detail','No generation recorded.');systemGauge('system-token-fill',0);
+  }else{
+    const rate=typeof token.tokens_per_second==='number'?`${token.tokens_per_second.toFixed(2)} tok/s`:(token.active?'Waiting…':'Rate unavailable');
+    const approximate=token.output_tokens_estimated?'~':'';
+    const usage=token.context_usage||{},used=usage.used_tokens,limit=usage.context_tokens;
+    systemText('system-token-rate',rate);
+    systemText('system-token-detail',`${token.active?(token.phase==='processing_prompt'?'Processing prompt':'Generating'):'Last generation'} · ${token.model||'model'}\n${approximate}${token.output_tokens||0} output tokens${token.prompt_tokens!=null?` · ${token.prompt_tokens} prompt tokens`:''} · ${token.elapsed_seconds.toFixed(1)}s${used!=null&&limit?`\nContext ${Number(used).toLocaleString()} / ${Number(limit).toLocaleString()} tokens`:''}`);
+    systemGauge('system-token-fill',used??0,limit||1);
+  }
+  const sensors=data.temperatures||[],hot=sensors.length?Math.max(...sensors.map(sensor=>sensor.celsius)):null;
+  systemText('system-temperature',hot==null?'Unavailable':`${hot.toFixed(1)} °C`);
+  systemText('system-temperature-detail',sensors.length?sensors.map(sensor=>`${sensor.name}: ${sensor.celsius.toFixed(1)} °C`).join(' · '):'Temperature sensors are not exposed by this system.');
+  const gpus=data.gpus||[],known=gpus.filter(g=>typeof g.busy_percent==='number');
+  const gpuPeak=known.length?Math.max(...known.map(g=>g.busy_percent)):null;
+  systemText('system-gpu',gpuPeak==null?(gpus.some(g=>String(g.source||'').includes('RC6'))?'Warming up…':'Unavailable'):`${known.some(g=>g.estimated)?'≈ ':''}${gpuPeak.toFixed(1)}%`);
+  systemGauge('system-gpu-fill',gpuPeak);
+  systemText('system-gpu-detail',gpus.length?gpus.map(g=>`${g.name}\n${g.frequency_mhz!=null?g.frequency_mhz+' MHz · ':''}${g.integrated===true?'Shared system RAM':g.integrated===false?'Discrete GPU':'Memory type unknown'}\n${g.source}${g.estimated&&g.source!=='unavailable'?' · activity estimate, includes desktop/display work':''}${g.vram_total_bytes!=null?'\nVRAM '+systemBytes(g.vram_used_bytes)+' / '+systemBytes(g.vram_total_bytes):''}`).join('\n\n'):'No readable GPU telemetry.');
+  systemText('system-storage',disk.free_bytes==null?'Unavailable':`${systemBytes(disk.free_bytes)} free`);
+  systemText('system-disk-detail',(data.disks||[]).map(item=>`${item.name}: read ${systemRate(item.read_bytes_per_second)}, write ${systemRate(item.write_bytes_per_second)}`).join('\n')||'Disk I/O unavailable');
+  $('system-network').replaceChildren();
+  for(const item of (data.network||[]).slice(0,6)){const line=document.createElement('p');line.textContent=`${item.name}: ↓ ${systemRate(item.receive_bytes_per_second)} · ↑ ${systemRate(item.send_bytes_per_second)}`;$('system-network').append(line);}
+  if(!data.network?.length)systemText('system-network','Network counters unavailable');
+  const pressure=data.pressure||{};
+  systemText('system-pressure',`10s stalls — CPU ${pressure.cpu??'—'}%, RAM ${pressure.memory??'—'}%, I/O ${pressure.io??'—'}%`);
+  $('system-models').replaceChildren();
+  if(!data.ollama?.available)systemText('system-models',data.ollama?.error||'Model telemetry unavailable');
+  else if(!data.ollama.models.length)systemText('system-models','No model loaded, or a model is still loading.');
+  else for(const model of data.ollama.models){
+    const row=document.createElement('div');row.className='system-model';
+    const name=document.createElement('b');name.textContent=model.name;row.append(name);
+    const detail=document.createElement('p');
+    detail.textContent=`Reported allocation ${systemBytes(model.memory_bytes)} · VRAM ${systemBytes(model.vram_bytes)} · Context ${model.context_tokens?.toLocaleString()||'—'}${model.quantization?' · '+model.quantization:''}`;
+    row.append(detail);$('system-models').append(row);
+  }
+  systemText('system-requests',`Active requests ${data.active_requests??'—'} · Waiting for context ${data.waiting_for_context??'—'} · Model allocation is not GPU utilization.`);
+  systemMonitor.updated=data.timestamp;
+  systemText('system-status',`Live · updated ${new Date(data.timestamp).toLocaleTimeString()}${cpu.busy_percent==null?' · CPU rate needs a second sample':''}`);
+  systemPanel.classList.remove('stale');
+}
+function renderBenchmark(job,activeRequests=0){
+  state.benchmarkRunning=job.state==='running';state.benchmarkId=job.id||null;state.benchmarkModel=job.configuration?.model;
+  updateBackgroundGeneration();
+  $('benchmark-start').disabled=state.benchmarkRunning||state.busy||activeRequests>0||!$('model').value;
+  $('benchmark-stop').classList.toggle('hidden',!state.benchmarkRunning);
+  const model=job.configuration?.model;
+  systemText('benchmark-status',job.state==='idle'?'Not running.':`${model||''} · ${job.message||job.state}`);
+  $('benchmark-results').replaceChildren();
+  const summary=job.report?.summary;
+  if(summary){
+    for(const mode of ['cpu','gpu']){
+      const row=summary[mode],p=document.createElement('p');
+      p.textContent=`${mode.toUpperCase()}: ${row?.generation_tokens_per_second?.toFixed(2)??'—'} tokens/s · ${row?.runs||0} trials · first token ${row?.first_token_seconds?.toFixed(2)??'—'} s`;
+      $('benchmark-results').append(p);
+    }
+    if(job.state==='complete'&&summary.gpu_speedup){
+      const p=document.createElement('p');p.textContent=`GPU / CPU speed: ${summary.gpu_speedup.toFixed(2)}×. ${summary.scope}`;$('benchmark-results').append(p);
+    }
+    if(job.report_file){const p=document.createElement('p');p.textContent=`Saved: benchmark_results/${job.report_file}`;$('benchmark-results').append(p);}
+  }
+  clearTimeout(state.benchmarkTimer);
+  if(state.benchmarkRunning)state.benchmarkTimer=setTimeout(refreshBenchmark,2000);
+  updateComposer();
+}
+async function refreshBenchmark(){
+  try{renderBenchmark(await api('/api/benchmarks/current'));}
+  catch(err){if(state.benchmarkRunning){systemText('benchmark-status',`Cannot refresh benchmark: ${err.message}`);state.benchmarkTimer=setTimeout(refreshBenchmark,3000);}}
+}
+$('benchmark-start').onclick=async()=>{
+  $('benchmark-start').disabled=true;
+  try{renderBenchmark(await api('/api/benchmarks',{method:'POST',body:JSON.stringify({model:$('model').value,context_tokens:4096,tokens:64,repeats:3})}));}
+  catch(err){systemText('benchmark-status',err.message);$('benchmark-start').disabled=state.busy||state.benchmarkRunning;}
+};
+$('benchmark-stop').onclick=async()=>{
+  $('benchmark-stop').disabled=true;
+  try{await api(`/api/benchmarks/${encodeURIComponent(state.benchmarkId)}/cancel`,{method:'POST',body:'{}'});await refreshBenchmark();}
+  catch(err){systemText('benchmark-status',err.message);}
+  finally{$('benchmark-stop').disabled=false;}
+};
+function stopSystemPolling(){
+  systemMonitor.epoch++;clearTimeout(systemMonitor.timer);systemMonitor.timer=null;
+  systemMonitor.controller?.abort();systemMonitor.controller=null;
+}
+async function pollSystemMetrics(epoch){
+  if(!systemMonitor.open||document.hidden||epoch!==systemMonitor.epoch)return;
+  const controller=new AbortController();systemMonitor.controller=controller;
+  const timeout=setTimeout(()=>controller.abort(),4500);let delay=1000;
+  try{
+    const result=await api('/api/system/metrics',{signal:controller.signal});
+    if(systemMonitor.open&&epoch===systemMonitor.epoch)renderSystemMetrics(result);
+  }catch(err){
+    if(systemMonitor.open&&epoch===systemMonitor.epoch){systemPanel.classList.add('stale');systemText('system-status',`Monitoring unavailable; retrying.${systemMonitor.updated?' Last update '+new Date(systemMonitor.updated).toLocaleTimeString()+'.':''}`);delay=2000;}
+  }finally{
+    clearTimeout(timeout);if(systemMonitor.controller===controller)systemMonitor.controller=null;
+    if(systemMonitor.open&&epoch===systemMonitor.epoch&&!document.hidden&&$('auth').classList.contains('hidden'))systemMonitor.timer=setTimeout(()=>pollSystemMetrics(epoch),delay);
+  }
+}
+function resumeSystemPolling(){stopSystemPolling();if(systemMonitor.open&&!document.hidden)pollSystemMetrics(systemMonitor.epoch);}
+function closeSystemDashboard(){
+  systemMonitor.open=false;stopSystemPolling();systemPanel.classList.add('hidden');monitorTrigger.setAttribute('aria-expanded','false');monitorTrigger.focus({preventScroll:true});
+}
+function openSystemDashboard(){
+  if(systemMonitor.open)return;
+  systemMonitor.open=true;systemMonitor.history=[];$('system-cpu-history').querySelector('polyline').setAttribute('points','');systemPanel.classList.remove('hidden');monitorTrigger.setAttribute('aria-expanded','true');
+  systemText('system-status','Connecting…');$('system-close').focus({preventScroll:true});resumeSystemPolling();
+}
+monitorTrigger.onclick=()=>systemMonitor.open?closeSystemDashboard():openSystemDashboard();
+$('system-close').onclick=closeSystemDashboard;
+systemPanel.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeSystemDashboard();}});
+document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!event.target.closest('#image-viewer,#context-dialog,#auth')&&systemMonitor.open&&$('context-dialog').classList.contains('hidden')&&$('image-viewer').classList.contains('hidden'))closeSystemDashboard();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){stopSystemPolling();}else if(systemMonitor.open)resumeSystemPolling();});
+
+function renderGenerationControls() {
+  const running=state.generating,meter=$('context-meter');
+  $('device').disabled=state.busy||running;
+  $('send').classList.toggle('hidden',running);
+  $('stop').classList.toggle('hidden',!running);
+  meter.classList.toggle('generating',running);
+  meter.setAttribute('aria-busy',String(running));
+  if(running){
+    meter.removeAttribute('aria-valuenow');meter.setAttribute('aria-label','Generating answer');
+    meter.setAttribute('aria-valuetext','Generating an answer. A dark-green Chevrolet Niva is driving past Ararat.');
+    meter.title='Generating an answer';
+  }else{
+    const usage=state.lastContextUsage||{used_tokens:0,context_tokens:state.contextLimit,estimated:false};
+    const used=usage.used_tokens||0,limit=usage.context_tokens||state.contextLimit;
+    meter.setAttribute('aria-label','Context tokens used');meter.setAttribute('aria-valuenow',Math.min(used,limit));
+    meter.setAttribute('aria-valuetext',`${usage.estimated?'Estimated ':''}${used} used, ${Math.max(0,limit-used)} free of ${limit} tokens`);
+    meter.title=`${usage.estimated?'Estimated usage. ':''}${Math.max(0,limit-used).toLocaleString()} tokens free`;
+  }
+}
+
+function imageError(text) {
+  if(!text){$('image-errors').textContent='';return;}
+  $('image-errors').textContent+=($('image-errors').textContent?'\n':'')+text;
+}
+function updateComposer() {
+  renderGenerationControls();
+  const blocked=state.busy||state.benchmarkRunning||state.modelSaving;
+  $('coding-mode').disabled=blocked||!state.codingAvailable;
+  $('enable-router').disabled=blocked;
+  document.querySelectorAll('#generation-settings input').forEach(input=>input.disabled=blocked);
+  const pending=state.attachments.some(a=>a.loading);
+  $('model').disabled=blocked;
+  const supportsImages=state.capabilities?.includes('vision')===true;
+  $('attach-images').classList.toggle('hidden',!supportsImages);
+  $('show-image-link').classList.toggle('hidden',!supportsImages);
+  $('image-capability').classList.toggle('hidden',!supportsImages);
+  if(!supportsImages)$('image-link-row').classList.add('hidden');
+  const unsupported=(state.attachments.length||state.hasHistoryImages) && !state.capabilities?.includes('vision');
+  $('send').disabled=!state.chat||blocked||state.deletingChats||pending||!!unsupported;
+  for(const id of ['attach-images','show-image-link','add-image-link']) $(id).disabled=!state.chat||blocked||state.deletingChats||!!state.editing;
+  $('image-url').disabled=blocked;
+  $('think').disabled=blocked||!state.capabilities?.includes('thinking');
+  document.querySelectorAll('.remove-image').forEach(button=>button.disabled=blocked);
+  document.querySelectorAll('.answer-retry').forEach(button=>button.disabled=blocked||state.deletingChats||(state.hasHistoryImages&&!state.capabilities?.includes('vision')));
+  document.querySelectorAll('.user-edit').forEach(button=>button.disabled=blocked||state.deletingChats);
+}
+function renderAttachments() {
+  $('image-attachments').replaceChildren();
+  for(const item of state.attachments){
+    const card=document.createElement('div');card.className='attachment-card';
+    if(item.thumbnail){
+      const preview=document.createElement('button');preview.type='button';preview.className='attachment-preview';
+      preview.setAttribute('aria-label',`Preview ${item.name}`);
+      const img=document.createElement('img');img.src=item.thumbnail;img.alt=item.name;preview.append(img);
+      preview.onclick=()=>openImagePreview(async()=>{
+        const response=await fetch('data:image/jpeg;base64,'+item.data);return response.blob();
+      },preview);
+      card.append(preview);
+    }
+    const name=document.createElement('span');name.className='attachment-name';
+    name.textContent=item.loading?'Loading image…':item.name;name.title=item.name;card.append(name);
+    const remove=document.createElement('button');remove.type='button';remove.className='remove-image';remove.textContent='×';remove.setAttribute('aria-label',`Remove ${item.name}`);
+    remove.onclick=()=>{item.controller?.abort();state.attachments=state.attachments.filter(a=>a.id!==item.id);renderAttachments();};
+    card.append(remove);$('image-attachments').append(card);
+  }
+  updateComposer();
+}
+function clearAttachments() {
+  state.attachments.forEach(item=>item.controller?.abort());state.attachments=[];renderAttachments();
+}
+async function attachImage(source,name) {
+  if(!state.chat||state.busy){imageError('Select a chat and wait for the current generation before adding images.');return false;}
+  if(state.attachments.length>=4){imageError('Attach at most four images per message.');return false;}
+  const controller=new AbortController(),id=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`;
+  const pending={id,name:name||'Online image',loading:true,controller};
+  state.attachments.push(pending);renderAttachments();
+  try {
+    const data=await api('/api/images',{method:'POST',body:JSON.stringify(source),signal:controller.signal});
+    if(!state.attachments.some(item=>item.id===id))return null;
+    if(state.attachments.some(item=>item.id!==id&&item.data===data.image.data))throw new Error('This image is already attached.');
+    const index=state.attachments.findIndex(item=>item.id===id);
+    state.attachments[index]={...data.image,id,loading:false};renderAttachments();return true;
+  } catch(err) {
+    state.attachments=state.attachments.filter(item=>item.id!==id);renderAttachments();
+    if(err.name==='AbortError')return null;
+    imageError(`${name||'Image'}: ${err.message}`);
+    return false;
+  }
+}
+async function addFiles(files) {
+  imageError('');const chatAtStart=state.chat;
+  for(const file of files){
+    if(file.size>32*1024*1024){imageError(`${file.name}: each image must be at most 32 MiB.`);continue;}
+    if(file.type&&!['image/jpeg','image/png','image/webp'].includes(file.type)){imageError(`${file.name}: use JPEG, PNG or WebP.`);continue;}
+    try {
+      const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('The file could not be read.'));reader.readAsDataURL(file);});
+      if(chatAtStart!==state.chat)return;
+      await attachImage({data,name:file.name},file.name);
+    } catch(err){imageError(`${file.name}: ${err.message}`);}
+  }
+}
+async function refreshCapabilities() {
+  const request=++state.capabilityRequest;state.capabilities=null;updateComposer();
+  $('image-capability').textContent='';
+  try {
+    const result=await api(`/api/models/capabilities?model=${encodeURIComponent($('model').value)}`);
+    if(request!==state.capabilityRequest)return;
+    state.capabilities=result.capabilities;
+    $('image-capability').textContent=state.capabilities.includes('vision')?'Images supported · drop files or paste an image link':'';
+  } catch(_err){if(request===state.capabilityRequest)$('image-capability').textContent='';}
+  updateComposer();
+}
+async function changeModel(){
+  const epoch=state.viewEpoch,chatId=state.chat,selected=$('model').value,previous=state.savedModel;
+  state.modelSaving=true;updateComposer();modelStatus.textContent=chatId?'Saving model…':'';
+  try{
+    if(chatId){
+      await api(`/api/chats/${encodeURIComponent(chatId)}/model`,{method:'PATCH',body:JSON.stringify({model:selected})});
+    }
+    if(epoch!==state.viewEpoch||chatId!==state.chat)return;
+    state.savedModel=selected;
+    state.lastModel=selected;localStorage.setItem('ollamaLastModel',selected);
+    const current=state.historyChats.find(chat=>chat.id===chatId);
+    if(current){current.model=selected;renderChatList();$('chat-meta').textContent=`${current.turns} turns`;}
+    modelStatus.textContent=chatId?`Using ${selected} for the next message.`:'';
+  }catch(err){
+    if(epoch!==state.viewEpoch||chatId!==state.chat)return;
+    if(previous)$('model').value=previous;
+    modelStatus.textContent=err.message;
+  }finally{
+    if(epoch===state.viewEpoch&&chatId===state.chat){
+      await refreshCapabilities();
+      if(epoch===state.viewEpoch&&chatId===state.chat){state.modelSaving=false;updateComposer();}
+    }
+  }
+}
+$('model').addEventListener('change',changeModel);
+async function changeThinking(){
+  const epoch=state.viewEpoch,chatId=state.chat,selected=$('think').value,previous=state.savedThinking||'auto';
+  state.modelSaving=true;updateComposer();
+  try{
+    if(chatId)await api(`/api/chats/${encodeURIComponent(chatId)}/thinking`,{method:'PATCH',body:JSON.stringify({thinking:selected})});
+    if(epoch!==state.viewEpoch||chatId!==state.chat)return;
+    state.savedThinking=selected;state.lastThinking=selected;
+    localStorage.setItem('ollamaLastThinking',selected);
+    const current=state.historyChats.find(chat=>chat.id===chatId);if(current)current.thinking=selected;
+  }catch(err){
+    if(epoch===state.viewEpoch&&chatId===state.chat){$('think').value=previous;modelStatus.textContent=err.message;}
+  }finally{
+    if(epoch===state.viewEpoch&&chatId===state.chat){state.modelSaving=false;updateComposer();}
+  }
+}
+$('think').addEventListener('change',changeThinking);
+showGenerationSettings(state.lastGenerationSettings);
+document.querySelectorAll('#generation-settings input').forEach(input=>input.addEventListener('change',()=>{
+  state.lastGenerationSettings=readGenerationSettings();
+  localStorage.setItem('ollamaLastGenerationSettings',JSON.stringify(state.lastGenerationSettings));
+}));
+$('attach-images').onclick=()=>$('image-files').click();
+$('image-files').onchange=()=>{addFiles([...$('image-files').files]);$('image-files').value='';};
+$('show-image-link').onclick=()=>{$('image-link-row').classList.toggle('hidden');if(!$('image-link-row').classList.contains('hidden'))$('image-url').focus();};
+async function addImageURL(){imageError('');const url=$('image-url').value.trim();if(!url){imageError('Paste a direct image link first.');return;}if(await attachImage({url},'Online image'))$('image-url').value='';}
+$('add-image-link').onclick=addImageURL;
+$('image-url').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();addImageURL();}};
+$('prompt').addEventListener('paste',e=>{
+  const files=[...(e.clipboardData?.files||[])];
+  if(files.length){e.preventDefault();addFiles(files);return;}
+  const text=e.clipboardData?.getData('text/plain').trim();
+  if(!state.busy&&!$('prompt').value.trim()&&text&&/^https?:\/\/\S+$/i.test(text)){
+    e.preventDefault();imageError('');attachImage({url:text},'Pasted image link').then(ok=>{if(ok===false&&!$('prompt').value)$('prompt').value=text;});
+  }
+});
+function hasImageDrop(e){return [...(e.dataTransfer?.types||[])].some(type=>['Files','text/uri-list'].includes(type));}
+document.addEventListener('dragover',e=>{if(hasImageDrop(e)){e.preventDefault();document.querySelector('.composer').classList.add('drag-over');}});
+document.addEventListener('dragleave',e=>{if(!e.relatedTarget)document.querySelector('.composer').classList.remove('drag-over');});
+document.addEventListener('drop',e=>{
+  document.querySelector('.composer').classList.remove('drag-over');
+  if(!hasImageDrop(e))return;e.preventDefault();
+  if(e.dataTransfer.files.length){addFiles([...e.dataTransfer.files]);return;}
+  const url=(e.dataTransfer.getData('text/uri-list')||e.dataTransfer.getData('text/plain')).split('\n').find(line=>line&&!line.startsWith('#'));
+  if(url){imageError('');attachImage({url:url.trim()},'Dropped image link');}
+});
+let viewerURL=null,viewerFocus=null;
+function closeImageViewer(){ $('image-viewer').classList.add('hidden');$('full-image').removeAttribute('src');if(viewerURL)URL.revokeObjectURL(viewerURL);viewerURL=null;viewerFocus?.focus(); }
+async function openImagePreview(load,origin) {
+  try{
+    const blob=await load();if(viewerURL)URL.revokeObjectURL(viewerURL);
+    viewerFocus=origin;viewerURL=URL.createObjectURL(blob);$('full-image').src=viewerURL;
+    $('image-viewer').classList.remove('hidden');$('close-image-viewer').focus();
+  }catch(err){imageError(err.message);}
+}
+$('close-image-viewer').onclick=closeImageViewer;
+$('image-viewer').onkeydown=e=>{if(e.key==='Escape')closeImageViewer();if(e.key==='Tab'){e.preventDefault();$('close-image-viewer').focus();}};
+function savedImages(container,attachments,load){
+  if(!attachments?.length)return;
+  const group=document.createElement('div');group.className='saved-images';
+  attachments.forEach((item,index)=>{
+    const button=document.createElement('button');button.type='button';button.className='saved-image';button.title=item.name||'Image';
+    const img=document.createElement('img');img.alt=item.name||'Image';
+    if(item.thumbnail?.startsWith('data:image/jpeg;base64,'))img.src=item.thumbnail;
+    button.append(img);button.onclick=()=>openImagePreview(()=>load(index),button);group.append(button);
+  });container.prepend(group);
+}
+
+function updateContext(usage) {
+  if (!usage) usage={used_tokens:0,context_tokens:state.contextLimit,estimated:false};
+  state.lastContextUsage=usage;
+  state.contextLimit=usage.context_tokens||state.contextLimit;
+  const used=Math.max(0,usage.used_tokens||0), limit=state.contextLimit;
+  $('context-used').style.width=`${Math.min(100,100*used/limit)}%`;
+  $('context-label').textContent=`${usage.estimated?'≈ ':''}${used.toLocaleString()} / ${limit.toLocaleString()} tokens`;
+  $('context-meter').setAttribute('aria-valuemax',limit);
+  $('context-meter').setAttribute('aria-valuenow',Math.min(used,limit));
+  $('context-meter').setAttribute('aria-valuetext',`${usage.estimated?'Estimated ':''}${used} used, ${Math.max(0,limit-used)} free of ${limit} tokens`);
+  renderGenerationControls();
+}
+function contextDialog(data) {
+  updateContext(data);
+  state.contextDecision=data;
+  $('context-details').textContent=`${data.estimated?'Estimated ':''}tokens used: ${data.used_tokens.toLocaleString()} / ${data.context_tokens.toLocaleString()}.`+
+    (data.required_tokens?` Input plus reserved output needs approximately ${data.required_tokens.toLocaleString()} tokens.`:'');
+  const gib=value=>value==null?'unavailable':`${(value/1073741824).toFixed(2)} GiB`;
+  $('context-memory').textContent=`RAM used: ${gib(data.memory.used_bytes)} · Available: ${gib(data.memory.free_bytes)} · Total: ${gib(data.memory.total_bytes)}`;
+  $('context-double').textContent=`×2 — ${(data.context_tokens*2).toLocaleString()} tokens`;
+  $('context-half').textContent=`×1.5 — ${Math.ceil(data.context_tokens*1.5).toLocaleString()} tokens`;
+  $('context-error').textContent='';
+  document.querySelectorAll('.context-choices button').forEach(b=>b.disabled=false);
+  $('context-dialog').classList.remove('hidden');
+  $('context-double').focus();
+}
+async function chooseContext(factor) {
+  if(!state.contextDecision)return;
+  document.querySelectorAll('.context-choices button').forEach(b=>b.disabled=true);
+  try {
+    if(factor===null) await api(`/api/chats/${encodeURIComponent(state.chat)}/cancel`,{method:'POST',body:'{}'});
+    else {
+      const result=await api(`/api/chats/${encodeURIComponent(state.chat)}/context`,{
+        method:'POST',body:JSON.stringify({factor,request_id:state.contextDecision.request_id})});
+      state.contextLimit=result.context_tokens;
+    }
+    state.contextDecision=null;
+    $('context-dialog').classList.add('hidden');
+  } catch(err) {
+    $('context-error').textContent=err.message;
+    document.querySelectorAll('.context-choices button').forEach(b=>b.disabled=false);
+  }
+}
+$('context-double').onclick=()=>chooseContext(2);
+$('context-half').onclick=()=>chooseContext(1.5);
+$('context-cancel').onclick=()=>chooseContext(null);
+$('context-dialog').onkeydown=e=>{
+  if(e.key==='Escape'){e.preventDefault();chooseContext(null);}
+  if(e.key==='Tab'){
+    const buttons=[...document.querySelectorAll('.context-choices button:not(:disabled)')];
+    if(!buttons.length){e.preventDefault();return;}
+    if(e.shiftKey&&document.activeElement===buttons[0]){e.preventDefault();buttons.at(-1).focus();}
+    else if(!e.shiftKey&&document.activeElement===buttons.at(-1)){e.preventDefault();buttons[0].focus();}
+  }
+};
+
+const historyToggle=document.createElement('button');
+historyToggle.id='history-toggle'; historyToggle.className='history-toggle';
+historyToggle.type='button';
+const historyToggleText=document.createElement('span');historyToggleText.textContent='☰ Chats';
+const historyToggleArrow=document.createElement('span');historyToggleArrow.className='history-toggle-arrow';historyToggleArrow.textContent='→';
+historyToggle.append(historyToggleText,historyToggleArrow);
+historyToggle.setAttribute('aria-label','Open chat history');
+historyToggle.setAttribute('aria-expanded','false');
+document.querySelector('header').prepend(historyToggle);
+const historyOverlay=document.createElement('button');
+historyOverlay.type='button'; historyOverlay.className='history-overlay hidden';
+historyOverlay.setAttribute('aria-label','Close chat history'); document.body.append(historyOverlay);
+const historySwipeEdge=document.createElement('div');historySwipeEdge.className='history-swipe-edge';
+historySwipeEdge.setAttribute('aria-hidden','true');document.body.append(historySwipeEdge);
+function setHistoryMenu(open) {
+  document.querySelector('aside').classList.toggle('open',open);
+  historyOverlay.classList.toggle('hidden',!open);
+  historyToggle.setAttribute('aria-expanded',String(open));
+  historyToggle.setAttribute('aria-label',open?'Close chat history':'Open chat history');
+  historyToggleArrow.textContent=open?'←':'→';
+}
+historyToggle.onclick=()=>setHistoryMenu(!document.querySelector('aside').classList.contains('open'));
+historyOverlay.onclick=()=>setHistoryMenu(false);
+document.addEventListener('keydown',event=>{if(event.key==='Escape')setHistoryMenu(false);});
+
+let historySwipe=null;
+function startHistorySwipe(event,opening){
+  if(event.pointerType==='mouse'||!matchMedia('(max-width:720px)').matches)return;
+  historySwipe={id:event.pointerId,x:event.clientX,y:event.clientY,opening};
+  event.currentTarget.setPointerCapture?.(event.pointerId);
+}
+function moveHistorySwipe(event){
+  if(!historySwipe||event.pointerId!==historySwipe.id)return;
+  const dx=event.clientX-historySwipe.x,dy=event.clientY-historySwipe.y;
+  if(Math.abs(dx)>12&&Math.abs(dx)>Math.abs(dy)*1.25)event.preventDefault();
+}
+function finishHistorySwipe(event){
+  if(!historySwipe||event.pointerId!==historySwipe.id)return;
+  const gesture=historySwipe;historySwipe=null;
+  const dx=event.clientX-gesture.x,dy=event.clientY-gesture.y;
+  if(Math.abs(dx)<36||Math.abs(dx)<Math.abs(dy)*1.15)return;
+  if(gesture.opening&&dx>0)setHistoryMenu(true);
+  else if(!gesture.opening&&dx<0)setHistoryMenu(false);
+}
+historySwipeEdge.addEventListener('pointerdown',event=>startHistorySwipe(event,true));
+document.querySelector('main').addEventListener('pointerdown',event=>startHistorySwipe(event,true));
+document.querySelector('aside').addEventListener('pointerdown',event=>startHistorySwipe(event,false));
+historyOverlay.addEventListener('pointerdown',event=>startHistorySwipe(event,false));
+document.addEventListener('pointermove',moveHistorySwipe,{passive:false});
+document.addEventListener('pointerup',finishHistorySwipe);
+document.addEventListener('pointercancel',()=>{historySwipe=null;});
+
+// Android WebView versions vary in Pointer Events delivery. Keep a direct
+// touch fallback so the same gesture works in the native client.
+let historyTouchSwipe=null;
+function startHistoryTouch(event,opening){
+  if(event.touches.length!==1||!matchMedia('(max-width:720px)').matches)return;
+  const touch=event.touches[0];historyTouchSwipe={x:touch.clientX,y:touch.clientY,opening};
+}
+function moveHistoryTouch(event){
+  if(!historyTouchSwipe||event.touches.length!==1)return;
+  const touch=event.touches[0],dx=touch.clientX-historyTouchSwipe.x,dy=touch.clientY-historyTouchSwipe.y;
+  if(Math.abs(dx)>10&&Math.abs(dx)>Math.abs(dy)*1.15)event.preventDefault();
+}
+function finishHistoryTouch(event){
+  if(!historyTouchSwipe)return;
+  const gesture=historyTouchSwipe;historyTouchSwipe=null;
+  const touch=event.changedTouches[0];if(!touch)return;
+  const dx=touch.clientX-gesture.x,dy=touch.clientY-gesture.y;
+  if(Math.abs(dx)<36||Math.abs(dx)<Math.abs(dy)*1.15)return;
+  if(gesture.opening&&dx>0)setHistoryMenu(true);
+  else if(!gesture.opening&&dx<0)setHistoryMenu(false);
+}
+for(const [target,opening] of [[document.querySelector('main'),true],[document.querySelector('aside'),false],[historyOverlay,false]]){
+  target.addEventListener('touchstart',event=>startHistoryTouch(event,opening),{passive:true});
+  target.addEventListener('touchmove',moveHistoryTouch,{passive:false});
+  target.addEventListener('touchend',finishHistoryTouch,{passive:true});
+  target.addEventListener('touchcancel',()=>{historyTouchSwipe=null;},{passive:true});
+}
+
+function encodedToken() {
+  const bytes = new TextEncoder().encode(state.token);
+  let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+const authHeaders = () => ({ 'X-Ollama-Token': encodedToken(), 'Content-Type': 'application/json' });
+
+async function api(path, options={}) {
+  const response = await fetch(path, { ...options, headers: { ...authHeaders(), ...(options.headers||{}) } });
+  if (response.status === 401) { $('auth').classList.remove('hidden'); throw new Error('Invalid access token'); }
+  const contentType=response.headers.get('content-type')||'';
+  let data;
+  if(contentType.includes('application/json')){
+    try{data=await response.json();}catch(_error){throw new Error(`Server returned invalid JSON (HTTP ${response.status}).`);}
+  }else{
+    // Flask's default 404/500 pages are HTML. Do not expose their markup or a
+    // misleading JSON parser error when browser and backend versions differ.
+    await response.text();
+    throw new Error(response.status===404
+      ?'This setting is not supported by the running server yet. Please retry after the server updates.'
+      :`Server returned an unexpected response (HTTP ${response.status}).`);
+  }
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+function followsLatest(){const box=$('messages');return box.scrollHeight-box.scrollTop-box.clientHeight<96;}
+function growStream(node,text){
+  const follow=followsLatest();node.textContent+=text;
+  if(follow)$('messages').scrollTop=$('messages').scrollHeight;
+}
+
+function message(kind, text, label, target=$('messages')) {
+  const node = document.createElement('div'); node.className = `message ${kind}`;
+  if (label) { const tag=document.createElement('span'); tag.className='label'; tag.textContent=label; node.append(tag); }
+  const content=document.createElement('span'); content.textContent=text || ''; node.append(content);
+  target.append(node); $('messages').scrollTop=$('messages').scrollHeight;
+  return content;
+}
+
+function thinkingMessage(text='',expanded=true,target=$('messages')) {
+  const details=document.createElement('details');details.className='message thinking thinking-disclosure';details.open=expanded;details.dataset.live=expanded?'true':'false';
+  const summary=document.createElement('summary');summary.textContent=expanded?'Hide thinking':'Show thinking';
+  const content=document.createElement('div');content.className='thinking-content';content.textContent=text;
+  details.append(summary,content);details.addEventListener('toggle',()=>{summary.textContent=details.open?'Hide thinking':'Show thinking';});
+  target.append(details);$('messages').scrollTop=$('messages').scrollHeight;
+  return {details,content};
+}
+function fallbackCopy(text) {
+  const field=document.createElement('textarea');field.value=text;field.readOnly=true;
+  field.style.position='fixed';field.style.left='-9999px';field.setAttribute('aria-hidden','true');
+  const focus=document.activeElement;document.body.append(field);field.focus({preventScroll:true});field.select();
+  let copied=false;try{copied=document.execCommand('copy');}finally{field.remove();focus?.focus({preventScroll:true});}
+  if(!copied)throw new Error('Automatic copy failed. Select the answer and copy it manually.');
+}
+function answerActions(content,retry) {
+  const actions=document.createElement('div');actions.className='answer-actions';
+  const copy=document.createElement('button');copy.type='button';copy.className='answer-copy';copy.textContent='Copy';
+  const again=document.createElement('button');again.type='button';again.className='answer-retry';again.textContent='Retry';
+  const feedback=document.createElement('span');feedback.className='answer-action-feedback';feedback.setAttribute('role','status');
+  copy.onclick=async()=>{
+    const text=content.textContent;if(!text){feedback.textContent='No answer to copy yet.';return;}
+    try{
+      if(navigator.clipboard?.writeText&&window.isSecureContext){
+        try{await navigator.clipboard.writeText(text);}catch(_){fallbackCopy(text);}
+      }else fallbackCopy(text);
+      feedback.textContent='Copied';
+      setTimeout(()=>{feedback.textContent='';},2000);
+    }catch(err){feedback.textContent=err.message;}
+  };
+  again.onclick=()=>retry();actions.append(copy,again,feedback);content.parentElement.append(actions);
+  updateComposer();return {copy,again};
+}
+function workspaceMetric(turn){
+  if(!turn.workspace_status)return '';
+  const count=turn.workspace_files_changed?.length||0;
+  if(turn.workspace_status==='changed')return ` · ${count} file${count===1?'':'s'} changed`;
+  if(turn.workspace_status==='inspected')return ' · workspace inspected; no files changed';
+  return ` · workspace incomplete${count?`; ${count} file${count===1?'':'s'} changed`:''}`;
+}
+function persistedRetry(turn,turnIndex,chatId) {
+  return ()=>{
+    if(state.chat!==chatId||state.busy||state.deletingChats)return;
+    generateTurn({text:turn.instruction,previews:turn.attachments||[],
+      coding_mode:!!turn.coding_mode,router_disabled:!!turn.router_disabled,
+      retry:{retry_turn:turnIndex,retry_key:turn.retry_key},
+      imageLoader:async index=>{
+        const response=await fetch(`/api/chats/${encodeURIComponent(chatId)}/images/${turnIndex}/${index}`,{headers:authHeaders()});
+        if(!response.ok)throw new Error('Saved image is unavailable.');return response.blob();
+      }});
+  };
+}
+function cancelEditing(clearPrompt=true){
+  state.editing=null;$('edit-status').classList.add('hidden');
+  if(clearPrompt)$('prompt').value='';updateComposer();
+}
+$('cancel-edit').onclick=()=>{cancelEditing();$('prompt').focus();};
+function beginEditing(turn,turnIndex,chatId){
+  if(state.busy||state.deletingChats||state.chat!==chatId)return;
+  clearAttachments();state.editing={turnIndex,retryKey:turn.retry_key,attachments:turn.attachments||[]};
+  $('prompt').value=turn.instruction;$('edit-status').classList.remove('hidden');updateComposer();$('prompt').focus();
+  $('prompt').setSelectionRange($('prompt').value.length,$('prompt').value.length);
+}
+
+function attemptGroups(turns) {
+  const roots=[];
+  const byRoot=new Map();
+  turns.forEach((turn,index)=>{
+    let root=index,seen=new Set();
+    while(Number.isInteger(turns[root]?.retry_of?.turn_index)&&turns[root].retry_of.turn_index>=0
+          &&turns[root].retry_of.turn_index<turns.length&&!seen.has(root)){
+      seen.add(root);root=turns[root].retry_of.turn_index;
+    }
+    if(!byRoot.has(root)){byRoot.set(root,[]);roots.push(root);}
+    byRoot.get(root).push({turn,index});
+  });
+  return roots.map(root=>byRoot.get(root));
+}
+
+function renderStoredAttempt(group,selected,chat,id,host) {
+  host.replaceChildren();
+  const {turn,index:turnIndex}=group[selected];
+  const user=message('user',turn.instruction,'You',host);
+  savedImages(user.parentElement,turn.attachments,async imageIndex=>{
+    const response=await fetch(`/api/chats/${encodeURIComponent(id)}/images/${turnIndex}/${imageIndex}`,{headers:authHeaders()});
+    if(!response.ok)throw new Error('Saved image is unavailable.');return response.blob();
+  });
+  const edit=document.createElement('button');edit.type='button';edit.className='user-edit';edit.textContent='Edit';
+  edit.onclick=()=>beginEditing(turn,turnIndex,id);user.parentElement.append(edit);
+  if(turn.thinking)thinkingMessage(turn.thinking,false,host);
+  const answer=message('assistant',turn.answer,'Assistant',host);
+  answerActions(answer,persistedRetry(turn,turnIndex,id));
+  if(turn.tool_trace?.length)message('tool',turn.tool_trace.map(t=>`${t.tool}: ${t.status}`).join('\n'),'Tool history',host);
+  for(const entry of turn.tool_trace||[]){
+    if(entry.page_check){
+      const check=entry.page_check;
+      message('tool',`${check.site||'Page'} / ${check.path||''} at ${check.viewport_width||'?'}px: ${check.checks_passed?'checks passed':'issues found'}\n${JSON.stringify(check,null,2)}`,'Page check',host);
+    }
+    const result=entry.workspace;if(!result)continue;
+    const summary=`${result.operation||'Workspace'} ${result.path||''}: ${result.ok?'OK':result.message||'Failed'}`;
+    message('tool',summary+(result.diff?'\n'+result.diff:'')+(result.diff_truncated?'\nDiff preview truncated.':''),'Workspace',host);
+  }
+  if(turn.success===false)message('tool',`${turn.error||'This run was interrupted or unsuccessful.'} The answer may be partial; use Retry for a new attempt.`,'Incomplete answer',host);
+  else message('metrics',`${turn.model||chat.model} · ${turn.elapsed_seconds||0}s · input ${turn.prompt_tokens||0} · generated ${turn.generated_tokens||0}${workspaceMetric(turn)}`,'Metrics',host);
+  if(group.length>1){
+    const nav=document.createElement('div');nav.className='attempt-nav';nav.setAttribute('aria-label','Answer attempts');
+    const previous=document.createElement('button');previous.type='button';previous.textContent='‹';previous.title='Previous attempt';previous.disabled=selected===0;
+    const count=document.createElement('span');count.textContent=`${selected+1} / ${group.length} attempts`;
+    const next=document.createElement('button');next.type='button';next.textContent='›';next.title='Next attempt';next.disabled=selected===group.length-1;
+    const branch=document.createElement('button');branch.type='button';branch.className='attempt-branch';
+    branch.textContent=turn.active_branch?'Active branch':'Continue from here';branch.disabled=!!turn.active_branch;
+    branch.title=turn.active_branch?'New messages already continue from this attempt':'Use this attempt as context for future messages';
+    const remove=document.createElement('button');remove.type='button';remove.className='attempt-delete';remove.textContent='×';
+    remove.title='Delete this retry attempt';remove.setAttribute('aria-label',`Delete attempt ${selected+1} of ${group.length}`);
+    previous.onclick=()=>renderStoredAttempt(group,selected-1,chat,id,host);
+    next.onclick=()=>renderStoredAttempt(group,selected+1,chat,id,host);
+    branch.onclick=async()=>{
+      if(state.busy||state.deletingChats||state.chat!==id)return;
+      branch.disabled=true;state.busy=true;updateComposer();
+      try{
+        await api(`/api/chats/${encodeURIComponent(id)}/branch`,{method:'PATCH',body:JSON.stringify({turn_index:turnIndex,retry_key:turn.retry_key})});
+        await openChat(id,false);await loadChats();
+      }catch(err){state.busy=false;branch.disabled=false;modelStatus.textContent=err.message;updateComposer();}
+    };
+    remove.onclick=async()=>{
+      if(state.busy||state.deletingChats||state.chat!==id||!confirm(`Delete attempt ${selected+1} of ${group.length}? This cannot be undone.`))return;
+      previous.disabled=next.disabled=remove.disabled=true;state.busy=true;updateComposer();
+      try{
+        await api(`/api/chats/${encodeURIComponent(id)}/attempts/${turnIndex}`,{method:'DELETE',body:JSON.stringify({retry_key:turn.retry_key})});
+        await openChat(id,false);await loadChats();
+      }catch(err){state.busy=false;modelStatus.textContent=err.message;updateComposer();}
+    };
+    nav.append(previous,count,next,branch,remove);host.append(nav);
+  }
+}
+
+async function connect() {
+  const config = await api('/api/config');
+  state.codingAvailable=!!config.coding_workspace;
+  if(!state.codingAvailable)$('coding-mode').checked=false;
+  $('model').replaceChildren(...config.models.map(name => { const o=document.createElement('option'); o.value=o.textContent=name; return o; }));
+  if (!config.models.length) { const o=document.createElement('option'); o.value=o.textContent=config.default_model; $('model').append(o); }
+  const available=[...$('model').options].map(option=>option.value);
+  if(available.includes(state.lastModel))$('model').value=state.lastModel;
+  else {state.lastModel=$('model').value;localStorage.setItem('ollamaLastModel',state.lastModel);}
+  $('think').value=state.lastThinking;
+  state.contextLimit=config.default_context_tokens||16384; updateContext();
+  $('auth').classList.add('hidden'); await loadChats();refreshBenchmark();if(systemMonitor.open)resumeSystemPolling();
+}
+
+function updateHistorySelection() {
+  const total=state.historyChats.length, selected=state.selectedChats.size;
+  $('select-chats').textContent=state.selectingChats?'Done':'Select';
+  $('select-chats').setAttribute('aria-pressed',String(state.selectingChats));
+  $('select-chats').disabled=state.deletingChats;
+  $('new-chat').disabled=state.deletingChats;
+  $('history-selection').classList.toggle('hidden',!state.selectingChats);
+  $('selected-chat-count').textContent=`${selected} selected`;
+  $('select-all-chats').checked=total>0&&selected===total;
+  $('select-all-chats').indeterminate=selected>0&&selected<total;
+  $('select-all-chats').disabled=state.deletingChats||!total;
+  $('delete-selected-chats').disabled=state.deletingChats||!selected;
+  $('delete-all-chats').disabled=state.deletingChats||!total;
+  document.querySelectorAll('.chat-selection-checkbox').forEach(box=>box.disabled=state.deletingChats);
+}
+function renderChatList() {
+  $('chat-list').replaceChildren();
+  document.querySelector('.brand').textContent=`Ollama Chat · ${state.historyChats.length} chats`;
+  state.historyChats.forEach(chat=>{
+    const row=document.createElement(state.selectingChats?'label':'button');
+    row.className=`chat-item ${state.chat===chat.id?'active':''} ${state.selectingChats?'selection-item':''} ${state.selectedChats.has(chat.id)?'checked':''}`;
+    row.title=`${chat.id}\nUpdated: ${chat.updated_at}\n${chat.turns} turns · ${chat.model}`;
+    if(state.selectingChats){
+      const box=document.createElement('input');box.type='checkbox';box.className='chat-selection-checkbox';box.checked=state.selectedChats.has(chat.id);
+      box.setAttribute('aria-label',`Select ${chat.title||chat.id}`);
+      box.onchange=()=>{if(box.checked)state.selectedChats.add(chat.id);else state.selectedChats.delete(chat.id);row.classList.toggle('checked',box.checked);updateHistorySelection();};
+      row.append(box);
+    } else {row.type='button';row.onclick=()=>openChat(chat.id).catch(err=>{$('history-status').textContent=err.message;});}
+    const content=document.createElement('span');content.className='chat-item-content';content.textContent=chat.title||chat.id;
+    const small=document.createElement('small');
+    const updated=chat.updated_at&&chat.updated_at!=='?'?new Date(chat.updated_at).toLocaleString():'';
+    small.textContent=`${chat.generating?'Generating · ':''}${chat.turns} turns · ${chat.model}${updated?` · ${updated}`:''}`;
+    content.append(small);row.append(content);$('chat-list').append(row);
+  });
+  updateHistorySelection();updateBackgroundGeneration();
+}
+async function loadChats(selectId) {
+  const { chats } = await api('/api/chats');
+  state.historyChats=chats;
+  const present=new Set(chats.map(chat=>chat.id));
+  state.selectedChats=new Set([...state.selectedChats].filter(id=>present.has(id)));
+  if(state.chat&&!present.has(state.chat)&&!state.busy)clearCurrentChat();
+  renderChatList();
+  const current=chats.find(chat=>chat.id===state.chat);
+  if(current)$('chat-title').textContent=current.title||current.id;
+  if(current)$('chat-meta').textContent=`${current.turns} turns`;
+  if(selectId) await openChat(selectId,false);
+  else if(!state.chat&&chats.length&&!state.selectingChats){
+    const remembered=localStorage.getItem('ollamaLastChat');
+    await openChat(chats.some(chat=>chat.id===remembered)?remembered:chats[0].id,false);
+  }
+}
+function clearCurrentChat() {
+  state.modelSaving=false;modelStatus.textContent='';
+  state.chat=null;state.hasHistoryImages=false;state.capabilities=null;$('coding-mode').checked=false;$('enable-router').checked=false;cancelEditing(false);
+  closeImageViewer();clearAttachments();imageError('');
+  $('messages').replaceChildren();$('prompt').value='';$('prompt').disabled=true;
+  $('delete-chat').disabled=true;$('chat-title').textContent='Select or create a chat';$('chat-meta').textContent='';
+  state.contextLimit=16384;updateContext();updateComposer();
+  showGenerationSettings(state.lastGenerationSettings);
+  localStorage.removeItem('ollamaLastChat');
+}
+$('select-chats').onclick=()=>{
+  state.selectingChats=!state.selectingChats;state.selectedChats.clear();$('history-status').textContent='';renderChatList();
+};
+$('select-all-chats').onchange=e=>{state.selectedChats=e.target.checked?new Set(state.historyChats.map(chat=>chat.id)):new Set();renderChatList();};
+async function deleteHistoryChats(all=false) {
+  if(state.deletingChats)return;
+  let ids;
+  try{
+    if(all){await loadChats();ids=state.historyChats.map(chat=>chat.id);}
+    else ids=[...state.selectedChats];
+    if(!ids.length)return;
+    if(state.busy&&ids.includes(state.chat)){$('history-status').textContent='Stop the active generation before deleting this chat.';return;}
+    const question=all?`Delete ALL ${ids.length} chat${ids.length===1?'':'s'} and their saved images? This cannot be undone.`:
+      `Delete ${ids.length} selected chat${ids.length===1?'':'s'} and their saved images? This cannot be undone.`;
+    if(!confirm(question))return;
+    state.deletingChats=true;updateHistorySelection();updateComposer();$('history-status').textContent='Deleting chats…';
+    const result={deleted:[],missing:[],failed:[]};
+    for(let offset=0;offset<ids.length;offset+=500){
+      const batch=await api('/api/chats/delete',{method:'POST',body:JSON.stringify({ids:ids.slice(offset,offset+500)})});
+      result.deleted.push(...batch.deleted);result.missing.push(...batch.missing);result.failed.push(...batch.failed);
+    }
+    const removed=new Set([...result.deleted,...result.missing]);
+    removed.forEach(id=>state.selectedChats.delete(id));
+    if(removed.has(state.chat))clearCurrentChat();
+    await loadChats();
+    $('history-status').textContent=`Deleted ${result.deleted.length} chat${result.deleted.length===1?'':'s'}.`+
+      (result.missing.length?` ${result.missing.length} already removed.`:'')+
+      (result.failed.length?'\n'+result.failed.map(failure=>`${failure.id}: ${failure.error}`).join('\n'):'');
+  }catch(err){
+    const failure=`Deletion failed: ${err.message}.`;
+    $('history-status').textContent=failure+' Refreshing history…';
+    try{await loadChats();$('history-status').textContent=failure+' Remaining chats are shown below; you can retry.';}
+    catch(refreshError){$('history-status').textContent=failure+' Could not refresh history. Reload the page before retrying.';}
+  }
+  finally{state.deletingChats=false;updateHistorySelection();updateComposer();}
+}
+$('delete-selected-chats').onclick=()=>deleteHistoryChats(false);
+$('delete-all-chats').onclick=()=>deleteHistoryChats(true);
+
+async function openChat(id, refreshList=true) {
+  if(state.deletingChats)return;
+  const epoch=++state.viewEpoch;
+  state.modelSaving=false;modelStatus.textContent='';
+  cancelEditing(false);
+  state.streamReader?.cancel().catch(()=>{});state.streamReader=null;
+  state.busy=true;state.generating=false;state.contextDecision=null;
+  $('context-dialog').classList.add('hidden');$('model').disabled=false;
+  updateComposer();
+  let chat;
+  try{chat=await api(`/api/chats/${encodeURIComponent(id)}`);}
+  catch(err){if(epoch===state.viewEpoch){state.busy=false;updateComposer();}throw err;}
+  if(epoch!==state.viewEpoch)return;
+  clearAttachments();imageError(''); state.chat=id;
+  setHistoryMenu(false);
+  localStorage.setItem('ollamaLastChat',id);
+  const groups=attemptGroups(chat.turns),extraAttempts=chat.turns.length-groups.length;
+  $('chat-title').textContent=chat.title||id;
+  $('chat-meta').textContent=`${groups.length} turns${extraAttempts?` · ${extraAttempts} earlier attempt${extraAttempts===1?'':'s'}`:''}`;
+  state.contextLimit=chat.context_tokens||16384; updateContext(chat.context_usage);
+  $('coding-mode').checked=!!chat.coding_mode;
+  $('enable-router').checked=!chat.router_disabled;
+  showGenerationSettings(chat.generation_settings);
+  state.toolIterationsExplicit=chat.tool_iterations_explicit===true;
+  if(!chat.generation)applyCodingRoundDefault();
+  state.hasHistoryImages=chat.turns.some(turn=>turn.attachments?.length);
+  $('model').value=chat.model;state.savedModel=chat.model; $('messages').replaceChildren();
+  $('think').value=['auto','on','off'].includes(chat.thinking)?chat.thinking:'auto';state.savedThinking=$('think').value;
+  groups.forEach(group=>{
+    const host=document.createElement('section');host.className='attempt-group';$('messages').append(host);
+    renderStoredAttempt(group,group.length-1,chat,id,host);
+  });
+  $('prompt').disabled=$('delete-chat').disabled=false; await refreshCapabilities();
+  if(epoch!==state.viewEpoch)return;
+  state.busy=false;updateComposer();
+  if(chat.generation){
+    $('model').value=chat.generation.model;
+    generateTurn({...chat.generation,resume:chat.generation.id,consumeDraft:false});
+  }
+  if(refreshList) await loadChats();
+}
+
+$('auth-form').onsubmit=async e => { e.preventDefault(); state.token=$('token').value.trim(); localStorage.setItem('ollamaToken',state.token);
+  try { $('auth-error').textContent=''; await connect(); } catch(err) { $('auth-error').textContent=err.message; } };
+$('logout').onclick=()=>{ localStorage.removeItem('ollamaToken'); state.token=''; $('auth').classList.remove('hidden'); };
+$('new-chat').onclick=async()=>{ const id=prompt('Chat name (letters, numbers, . _ -), or leave blank for automatic:',''); if(id===null)return;
+  const available=[...$('model').options].map(option=>option.value);
+  const model=available.includes(state.lastModel)?state.lastModel:$('model').value;
+  try { const c=await api('/api/chats',{method:'POST',body:JSON.stringify({id:id||undefined,model,thinking:state.lastThinking,generation_settings:state.lastGenerationSettings,tool_iterations_explicit:state.toolIterationsExplicit})}); await loadChats(c.id); } catch(e){alert(e.message);} };
+$('delete-chat').onclick=async()=>{
+  if(!state.chat||state.busy||state.deletingChats||!confirm(`Delete ${state.chat} and its saved images? This cannot be undone.`))return;
+  try{await api(`/api/chats/${encodeURIComponent(state.chat)}`,{method:'DELETE'});clearCurrentChat();await loadChats();}
+  catch(err){$('history-status').textContent=err.message;}
+};
+
+$('stop').onclick=async()=>{
+  if(!state.busy||!state.chat)return;
+  $('stop').disabled=true;
+  try { await api(`/api/chats/${encodeURIComponent(state.chat)}/cancel`,{method:'POST',body:'{}'});
+    state.stopGeneration?.();
+    const current=document.querySelector('.thinking-disclosure[data-live="true"]');if(current)current.open=false; }
+  catch(err) { message('tool',err.message,'Stop'); }
+};
+
+async function generateTurn(options) {
+  if(!state.chat||state.busy||state.modelSaving||state.benchmarkRunning||state.deletingChats)return;
+  const {text,images=[],previews=[],retry=null,consumeDraft=false,resume=null}=options;
+  if(resume)$('device').value=options.device||'cpu';
+  if(resume||retry||options.isRetry){
+    $('coding-mode').checked=!!options.coding_mode;
+    // Retry uses the control's current value so the user can compare an answer
+    // with and without the router. A resumed in-flight request restores the
+    // value that request actually started with.
+    if(resume)$('enable-router').checked=!options.router_disabled;
+  }
+  const requestCodingMode=$('coding-mode').checked;
+  const requestRouterDisabled=!$('enable-router').checked;
+  state.lastModel=$('model').value;localStorage.setItem('ollamaLastModel',state.lastModel);
+  const epoch=state.viewEpoch;
+  const chatId=state.chat,draft=consumeDraft?$('prompt').value.trim():null;
+  const imageLoader=options.imageLoader|| (async index=>{
+    const response=await fetch('data:image/jpeg;base64,'+previews[index].data);return response.blob();
+  });
+  let saved=false,savedReference=null,thought=null,answer=null,actions=null;
+  let generationId=resume,lastEvent=0,terminal=false,streamTimer=null;
+  state.busy=true;state.generating=true;$('delete-chat').disabled=true;$('stop').disabled=false;$('stop').classList.remove('hidden');
+  if(consumeDraft)$('prompt').value='';
+  const user=message('user',text,options.isEdit?'Edited prompt':retry||options.isRetry?'Retry':'You');
+  savedImages(user.parentElement,previews,imageLoader);
+  updateComposer();$('model').disabled=true;
+  const streamStatus=message('tool',previews.length?'Processing image… Waiting for model output.':'Waiting for model output…','Generation status');
+  let stopRequested=false;
+  const requestStreamStop=()=>{
+    stopRequested=true;
+    streamStatus.textContent='Stopping generation…';
+    state.streamReader?.cancel().catch(()=>{});
+  };
+  state.stopGeneration=requestStreamStop;
+  const retryThis=()=>{
+    if(savedReference)persistedRetry({instruction:text,attachments:previews,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,retry_key:savedReference.retry_key},savedReference.turn_index,chatId)();
+    else {
+      const unchangedDraft=consumeDraft&&$('prompt').value.trim()===draft&&state.attachments.length===previews.length
+        &&previews.every((item,index)=>state.attachments[index]?.data===item.data);
+      generateTurn({...options,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,resume:null,images:images.length?images:previews.map(({data,name,source_url})=>({data,name,source_url})),consumeDraft:!!unchangedDraft,isRetry:true});
+    }
+  };
+  function ensureAnswer(){if(!answer){answer=message('assistant','','Assistant');actions=answerActions(answer,retryThis);}return answer;}
+  try {
+    if(!resume)applyCodingRoundDefault();
+    const requestGenerationSettings=readGenerationSettings();state.lastGenerationSettings=requestGenerationSettings;
+    localStorage.setItem('ollamaLastGenerationSettings',JSON.stringify(requestGenerationSettings));
+    const payload={...(retry||{message:text,images}),model:$('model').value,device:$('device').value,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,context_tokens:state.contextLimit,
+                   think:$('think').value==='auto'?undefined:$('think').value==='on',generation_settings:requestGenerationSettings,tool_iterations_explicit:state.toolIterationsExplicit};
+    let response=await fetch(resume
+      ?`/api/chats/${encodeURIComponent(chatId)}/generation/${encodeURIComponent(resume)}`
+      :`/api/chats/${encodeURIComponent(chatId)}/messages`,{
+      method:resume?'GET':'POST',headers:authHeaders(),...(resume?{}:{body:JSON.stringify(payload)})});
+    if(epoch!==state.viewEpoch){await response.body?.cancel();return;}
+    if(!response.ok)throw new Error((await response.json()).error||`HTTP ${response.status}`);
+    generationId=response.headers.get('X-Generation-ID')||generationId;
+    function handle(ev){
+      if(epoch!==state.viewEpoch)return;
+      if(ev.id){if(ev.id<=lastEvent)return;lastEvent=ev.id;}
+      if(['done','cancelled','error'].includes(ev.type))terminal=true;
+      if(['done','cancelled','error'].includes(ev.type)&&ev.data.persisted){
+        saved=true;savedReference=ev.data;
+      }
+      if(ev.type==='status'&&ev.data.message==='coding_recovery')streamStatus.textContent='Recovering workspace action…';
+      else if(ev.type==='status'&&ev.data.message==='routing_tools')streamStatus.textContent='Choosing a tool…';
+      else if(ev.type==='status'&&ev.data.message==='routed_tool')streamStatus.textContent=`Using ${ev.data.tool}…`;
+      else if(ev.type==='context_usage')updateContext(ev.data);
+      else if(ev.type==='context_required')contextDialog(ev.data);
+      else if(ev.type==='context_resolved'){state.contextDecision=null;$('context-dialog').classList.add('hidden');}
+      else if(ev.type==='generation_restart'){if(thought)thought.content.textContent='';if(answer)answer.textContent='';if(ev.data.message)message('tool',ev.data.message,'Generation restarted');}
+      else if(ev.type==='thinking'){streamStatus.textContent='Thinking…';if(!thought)thought=thinkingMessage();growStream(thought.content,ev.data);}
+      else if(ev.type==='content'){streamStatus.textContent='Writing answer…';growStream(ensureAnswer(),ev.data);}
+      else if(ev.type==='tool')message('tool',ev.data.preview,'Tool');
+      else if(ev.type==='metrics')message('metrics',`${ev.data.model} · ${ev.data.elapsed_seconds}s · input ${ev.data.prompt_tokens} · generated ${ev.data.generated_tokens}${workspaceMetric(ev.data)}`,'Metrics');
+      else if(ev.type==='done'){
+        saved=ev.data.persisted;state.generating=false;renderGenerationControls();if(thought)thought.details.open=false;
+        if(saved&&Number.isInteger(ev.data.turn_index)&&ev.data.retry_key)savedReference=ev.data;
+        if(typeof ev.data.answer==='string')ensureAnswer().textContent=ev.data.answer;
+        if(ev.data.success===false)message('tool','Incomplete attempt saved. Use Retry to try again.','History');
+      }
+      else if(ev.type==='cancelled'){state.generating=false;renderGenerationControls();message('tool',ev.data.message,'Stopped');}
+      else if(ev.type==='error')throw new Error(ev.data.message);
+    }
+    let reconnects=0;
+    while(!terminal){
+      const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';
+      state.streamReader=reader;
+      try{
+        while(true){
+          // The server sends heartbeats during image processing. A silent
+          // connection can be replaced without cancelling the server worker.
+          streamTimer=setTimeout(()=>reader.cancel().catch(()=>{}),45000);
+          const {value,done}=await reader.read();clearTimeout(streamTimer);
+          if(epoch!==state.viewEpoch)return;
+          buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});
+          const lines=buffer.split('\n');buffer=lines.pop();for(const line of lines)if(line)handle(JSON.parse(line));
+          if(done){if(buffer.trim())handle(JSON.parse(buffer));break;}
+        }
+        if(terminal)break;
+        throw new Error('Generation connection ended before completion.');
+      }catch(err){
+        clearTimeout(streamTimer);await reader.cancel().catch(()=>{});
+        if(epoch!==state.viewEpoch)return;
+        if(terminal||!generationId||reconnects++>=3)throw err;
+        streamStatus.textContent=stopRequested?'Stopping generation…':'Reconnecting to generation…';
+        response=await fetch(`/api/chats/${encodeURIComponent(chatId)}/generation/${encodeURIComponent(generationId)}?after=${lastEvent}`,{headers:authHeaders()});
+        if(!response.ok)throw new Error('Could not reconnect. Reopen this chat to restore its current state.');
+      }
+    }
+    await loadChats();
+  }catch(err){if(epoch===state.viewEpoch)message('tool',err.message,'Error');}
+  finally{
+    clearTimeout(streamTimer);
+    if(epoch!==state.viewEpoch)return;
+    streamStatus.parentElement.remove();
+    state.streamReader=null;
+    if(state.stopGeneration===requestStreamStop)state.stopGeneration=null;
+    if(thought){thought.details.open=false;thought.details.dataset.live='false';}
+    // A stopped or failed request still has a retry action, even before any answer text.
+    ensureAnswer();actions.copy.disabled=!answer.textContent;
+    state.contextDecision=null;$('context-dialog').classList.add('hidden');state.busy=false;state.generating=false;$('model').disabled=false;
+    if(saved){
+      imageError('');if(previews.length)state.hasHistoryImages=true;
+      if(consumeDraft)clearAttachments();
+      if(options.isEdit)cancelEditing(false);
+      if(savedReference&&!user.parentElement.querySelector('.user-edit')){
+        const edit=document.createElement('button');edit.type='button';edit.className='user-edit';edit.textContent='Edit';
+        edit.onclick=()=>beginEditing({instruction:text,retry_key:savedReference.retry_key,attachments:previews},savedReference.turn_index,chatId);
+        user.parentElement.append(edit);
+      }
+    }else if(consumeDraft&&!$('prompt').value)$('prompt').value=draft;
+    updateComposer();$('delete-chat').disabled=!state.chat;$('stop').classList.add('hidden');$('stop').disabled=false;
+    if(saved&&retry){await openChat(chatId,false);return;}
+    $('prompt').focus();
+  }
+}
+$('prompt-form').onsubmit=e=>{
+  e.preventDefault();const draft=$('prompt').value.trim();
+  if((!draft&&!state.attachments.length)||!state.chat||state.busy||$('send').disabled)return;
+  if(state.editing){
+    const editing={...state.editing};
+    generateTurn({text:draft,consumeDraft:true,isEdit:true,previews:editing.attachments,
+      retry:{retry_turn:editing.turnIndex,retry_key:editing.retryKey,edited_message:draft},
+      imageLoader:async index=>{
+        const response=await fetch(`/api/chats/${encodeURIComponent(state.chat)}/images/${editing.turnIndex}/${index}`,{headers:authHeaders()});
+        if(!response.ok)throw new Error('Saved image is unavailable.');return response.blob();
+      }});
+    return;
+  }
+  generateTurn({text:draft||'Describe these images.',consumeDraft:true,
+                images:state.attachments.map(({data,name,source_url})=>({data,name,source_url})),
+                previews:[...state.attachments]});
+};
+$('prompt').onkeydown=e=>{
+  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){
+    e.preventDefault();
+    $('prompt-form').requestSubmit();
+  }
+};
+connect().catch(e=>{$('auth-error').textContent=e.message;});
+
+// Keep the preview list in the history drawer so the mobile chat header fits.
+let sitesButton=$('sites-button');
+if(!sitesButton){sitesButton=document.createElement('button');sitesButton.id='sites-button';sitesButton.type='button';sitesButton.textContent='Sites';}
+document.querySelector('aside .history-actions').after(sitesButton);
+sitesButton.onclick=async()=>{
+  setHistoryMenu(false);
+  try {
+    const response=await fetch('/api/sites',{headers:authHeaders()});
+    if(!response.ok)throw new Error('Could not load sites.');
+    const data=await response.json();
+    const dialog=document.createElement('dialog');
+    const title=document.createElement('h3');title.textContent='Site previews';dialog.append(title);
+    const note=document.createElement('p');note.textContent='Generated pages run on a separate preview port. Create sites/<name>/index.html in Coding workspace.';dialog.append(note);
+    for(const site of data.sites){
+      const row=document.createElement('p'),link=document.createElement('a');
+      const url=new URL(location.origin);url.port=String(data.preview_port);url.pathname=site.path;
+      link.href=url.href;link.target='_blank';link.rel='noopener noreferrer';link.textContent=site.name;
+      row.append(link);dialog.append(row);
+    }
+    if(!data.sites.length){const empty=document.createElement('p');empty.textContent='No sites yet.';dialog.append(empty);}
+    const close=document.createElement('button');close.textContent='Close';close.onclick=()=>dialog.close();dialog.append(close);
+    dialog.addEventListener('close',()=>dialog.remove());
+    dialog.addEventListener('click',event=>{if(event.target===dialog){const r=dialog.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)dialog.close();}});
+    document.body.append(dialog);dialog.showModal();
+  } catch(error){alert(error.message);}
+};
