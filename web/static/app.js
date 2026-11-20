@@ -1043,10 +1043,33 @@ async function generateTurn(options) {
   savedImages(user.parentElement,previews,imageLoader);
   updateComposer();$('model').disabled=true;
   const streamStatus=message('tool',previews.length?'Processing image… Waiting for model output.':'Waiting for model output…','Generation status');
+  const statusStarted=performance.now();
+  let statusPhase={title:'Preparing request',detail:`${$('model').value} · ${$('device').value.toUpperCase()}`,key:'prepare',started:statusStarted};
+  let currentRound=null;
+  const durationLabel=milliseconds=>{
+    const seconds=Math.max(0,Math.floor(milliseconds/1000));
+    if(seconds<60)return `${seconds}s`;
+    const minutes=Math.floor(seconds/60),remaining=seconds%60;
+    return `${minutes}m ${String(remaining).padStart(2,'0')}s`;
+  };
+  const renderStreamStatus=()=>{
+    const now=performance.now(),total=durationLabel(now-statusStarted),phase=durationLabel(now-statusPhase.started);
+    const timing=now-statusPhase.started>=10000?`${phase} in this step · ${total} total`:`${total} elapsed`;
+    streamStatus.textContent=statusPhase.title+'\n'+[statusPhase.detail,timing].filter(Boolean).join(' · ');
+  };
+  const setStreamStatus=(title,detail='',key=title)=>{
+    if(statusPhase.key!==key)statusPhase={title,detail,key,started:performance.now()};
+    else {statusPhase.title=title;statusPhase.detail=detail;}
+    renderStreamStatus();
+  };
+  const roundLabel=data=>Number.isInteger(data.round)?`Round ${data.round}${Number.isInteger(data.max_rounds)?` of ${data.max_rounds}`:''}`:'';
+  const toolLabel=name=>({workspace_files:'workspace',page_check:'browser check',wikipedia_search:'Wikipedia',weather_forecast:'weather service',calculator:'calculator',get_current_datetime:'date and time'}[name]||name||'tool');
+  renderStreamStatus();
+  const statusTimer=setInterval(renderStreamStatus,1000);
   let stopRequested=false;
   const requestStreamStop=()=>{
     stopRequested=true;
-    streamStatus.textContent='Stopping generation…';
+    setStreamStatus('Stopping generation','Waiting for the current model or tool operation to acknowledge cancellation.','stopping');
     state.streamReader?.cancel().catch(()=>{});
   };
   state.stopGeneration=requestStreamStop;
@@ -1079,16 +1102,38 @@ async function generateTurn(options) {
       if(['done','cancelled','error'].includes(ev.type)&&ev.data.persisted){
         saved=true;savedReference=ev.data;
       }
-      if(ev.type==='status'&&ev.data.message==='coding_recovery')streamStatus.textContent='Recovering workspace action…';
-      else if(ev.type==='status'&&ev.data.message==='routing_tools')streamStatus.textContent='Choosing a tool…';
-      else if(ev.type==='status'&&ev.data.message==='routed_tool')streamStatus.textContent=`Using ${ev.data.tool}…`;
+      if(ev.type==='status'&&ev.data.message==='coding_recovery'){
+        const reasons={empty_response:'The model returned no usable file action.',workspace_write_failed:'The attempted file change was rejected; current files remain safe.',workspace_write_required:'The model answered without making the requested file change.',workspace_not_used:'The model did not inspect or modify the workspace.'};
+        setStreamStatus('Retrying with a stricter workspace instruction',`${reasons[ev.data.reason]||'The coding task is not yet complete.'} Next is round ${ev.data.next_round||'?'} of ${ev.data.max_rounds||'?'}.`,'coding-recovery');
+      }
+      else if(ev.type==='status'&&ev.data.message==='site_check_recovery'){
+        setStreamStatus('Preparing fixes for browser-check findings',`${ev.data.failed_checks||'Some'} check${ev.data.failed_checks===1?'':'s'} still need attention · next is round ${ev.data.next_round||'?'} of ${ev.data.max_rounds||'?'}.`,'site-check-recovery');
+      }
+      else if(ev.type==='status'&&ev.data.message==='model_round'){
+        currentRound=ev.data.round;
+        const detail=[roundLabel(ev.data),ev.data.recovery?'Corrective pass; earlier confirmed file changes are preserved.':ev.data.thinking?'Thinking is enabled for this call.':'Waiting for a direct action or answer.'].filter(Boolean).join(' · ');
+        setStreamStatus(ev.data.recovery_kind==='workspace_action'?'Waiting for the model to choose a workspace action':ev.data.recovery_kind==='site_check'?'Waiting for the model to fix the checked page':'Waiting for the model',detail,`model-${ev.data.round}`);
+      }
+      else if(ev.type==='status'&&ev.data.message==='tool_start'){
+        currentRound=ev.data.round;
+        let title=`Running ${toolLabel(ev.data.tool)}`;
+        if(ev.data.tool==='workspace_files')title=ev.data.operation==='read'?'Reading workspace file':ev.data.operation==='list'?'Listing workspace files':ev.data.operation==='edit'?'Applying file edit':ev.data.operation==='create'?'Creating workspace file':title;
+        else if(ev.data.tool==='page_check')title='Checking the page in an isolated browser';
+        const target=ev.data.path||ev.data.site||'',width=ev.data.width?`${ev.data.width}px viewport`:'';
+        setStreamStatus(title,[target,width,roundLabel(ev.data)].filter(Boolean).join(' · '),`tool-${ev.data.round}-${ev.data.tool}-${ev.data.operation||''}-${target}-${width}`);
+      }
+      else if(ev.type==='status'&&ev.data.message==='routing_tools')setStreamStatus('Deciding whether a tool is needed','A small routing pass is inspecting the request.','routing');
+      else if(ev.type==='status'&&ev.data.message==='routed_tool')setStreamStatus(`Preparing ${toolLabel(ev.data.tool)}`,roundLabel(ev.data),'routed-tool');
+      else if(ev.type==='status'&&ev.data.message==='text_tool_call_recovered')setStreamStatus('Interpreting the model’s workspace request',`The model returned a valid ${toolLabel(ev.data.tool)} call as text; it will use the normal validated tool path.`,'text-tool-recovery');
+      else if(ev.type==='status'&&ev.data.message==='required_tool_retry')setStreamStatus('Asking the model to use the required tool',`The previous response skipped it · round ${ev.data.round}.`,'required-tool-retry');
+      else if(ev.type==='status'&&ev.data.message==='selection_retry')setStreamStatus('Resolving which source result was intended',`The previous tool result was ambiguous · round ${ev.data.round}.`,'selection-retry');
       else if(ev.type==='context_usage')updateContext(ev.data);
       else if(ev.type==='context_required')contextDialog(ev.data);
       else if(ev.type==='context_resolved'){state.contextDecision=null;$('context-dialog').classList.add('hidden');}
       else if(ev.type==='generation_restart'){if(thought)thought.content.textContent='';if(answer)answer.textContent='';if(ev.data.message)message('tool',ev.data.message,'Generation restarted');}
-      else if(ev.type==='thinking'){streamStatus.textContent='Thinking…';if(!thought)thought=thinkingMessage();growStream(thought.content,ev.data);}
-      else if(ev.type==='content'){streamStatus.textContent='Writing answer…';growStream(ensureAnswer(),ev.data);}
-      else if(ev.type==='tool')message('tool',ev.data.preview,'Tool');
+      else if(ev.type==='thinking'){setStreamStatus('Model is reasoning',currentRound?`Model call round ${currentRound}.`:'Waiting for a usable answer or tool action.','thinking');if(!thought)thought=thinkingMessage();growStream(thought.content,ev.data);}
+      else if(ev.type==='content'){setStreamStatus('Receiving the answer',currentRound?`Model call round ${currentRound}.`:'The model is streaming text.','content');growStream(ensureAnswer(),ev.data);}
+      else if(ev.type==='tool'){setStreamStatus(`${toolLabel(ev.data.name)} finished`,`Result received from round ${ev.data.round}; preparing the next step.`,`tool-result-${ev.data.round}-${ev.data.name}`);message('tool',ev.data.preview,'Tool');}
       else if(ev.type==='metrics')message('metrics',`${ev.data.model} · ${ev.data.elapsed_seconds}s · input ${ev.data.prompt_tokens} · generated ${ev.data.generated_tokens}${workspaceMetric(ev.data)}`,'Metrics');
       else if(ev.type==='done'){
         saved=ev.data.persisted;state.generating=false;renderGenerationControls();if(thought)thought.details.open=false;
@@ -1121,7 +1166,7 @@ async function generateTurn(options) {
         clearTimeout(streamTimer);await reader.cancel().catch(()=>{});
         if(epoch!==state.viewEpoch)return;
         if(terminal||!generationId||reconnects++>=3)throw err;
-        streamStatus.textContent=stopRequested?'Stopping generation…':'Reconnecting to generation…';
+        setStreamStatus(stopRequested?'Stopping generation':'Reconnecting to generation',stopRequested?'The server is still finishing cancellation.':`The model keeps running on the PC; reconnect attempt ${reconnects} of 3.`,stopRequested?'stopping':`reconnect-${reconnects}`);
         response=await fetch(`/api/chats/${encodeURIComponent(chatId)}/generation/${encodeURIComponent(generationId)}?after=${lastEvent}`,{headers:authHeaders()});
         if(!response.ok)throw new Error('Could not reconnect. Reopen this chat to restore its current state.');
       }
@@ -1129,7 +1174,7 @@ async function generateTurn(options) {
     await loadChats();
   }catch(err){if(epoch===state.viewEpoch)message('tool',err.message,'Error');}
   finally{
-    clearTimeout(streamTimer);
+    clearTimeout(streamTimer);clearInterval(statusTimer);
     if(epoch!==state.viewEpoch)return;
     streamStatus.parentElement.remove();
     state.streamReader=null;

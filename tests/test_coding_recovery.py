@@ -56,6 +56,19 @@ class CodingRecoveryTests(unittest.TestCase):
         self.assertIn(('thinking', 'Planning the code.'), events)
         self.assertEqual(sum(kind == 'status' and data.get('message') == 'coding_recovery'
                              for kind, data in events if isinstance(data, dict)), 1)
+        recovery = next(data for kind, data in events
+                        if kind == 'status' and data.get('message') == 'coding_recovery')
+        self.assertEqual(recovery['reason'], 'empty_response')
+        self.assertEqual((recovery['round'], recovery['next_round'], recovery['max_rounds']), (1, 2, 12))
+        corrective_call = next(data for kind, data in events
+                               if kind == 'status' and data.get('message') == 'model_round'
+                               and data.get('round') == 2)
+        self.assertTrue(corrective_call['recovery'])
+        self.assertEqual(corrective_call['recovery_kind'], 'workspace_action')
+        tool_start = next(data for kind, data in events
+                          if kind == 'status' and data.get('message') == 'tool_start')
+        self.assertEqual((tool_start['tool'], tool_start['operation'], tool_start['path']),
+                         ('workspace_files', 'create', 'game.py'))
         self.assertTrue(any(m.get('thinking') == 'Planning the code.' for m in details['messages']))
         self.assertFalse(any('Coding recovery:' in m.get('content', '') for m in details['messages']))
 

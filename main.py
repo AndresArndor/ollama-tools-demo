@@ -1040,7 +1040,10 @@ def run(instruction: str, model_name: str, *, think: bool | None = None,
         messages.append(correction)
         internal_message_ids.add(id(correction))
         trace.append({'round': iteration, 'tool': 'protocol', 'status': 'site_check_recovery'})
-        emit('status', {'message': 'site_check_recovery'})
+        emit('status', {'message': 'site_check_recovery', 'round': iteration,
+                        'next_round': iteration + 1, 'max_rounds': max_tool_iterations,
+                        'pending_sites': sorted(pending_site_checks),
+                        'failed_checks': len(failed_checks)})
         diagnostic.event('site_check_recovery', pending_sites=sorted(pending_site_checks))
         return True
 
@@ -1096,6 +1099,14 @@ def run(instruction: str, model_name: str, *, think: bool | None = None,
                 payload = {**base_payload, "messages": request_messages, **({"tools": request_schemas} if request_schemas else {})}
                 if (coding_recovery_used or site_recovery_states) and (model_capabilities is None or 'thinking' in model_capabilities):
                     payload['think'] = False
+                emit('status', {
+                    'message': 'model_round', 'round': iteration,
+                    'max_rounds': max_tool_iterations, 'coding_mode': coding_mode,
+                    'recovery': bool(coding_recovery_used or site_recovery_states),
+                    'recovery_kind': ('site_check' if site_recovery_states else
+                                      'workspace_action' if coding_recovery_used else None),
+                    'thinking': bool(payload.get('think')),
+                })
                 data = _ollama_chat(
                     session, payload, timeout,
                     printer.thinking,
@@ -1163,11 +1174,17 @@ def run(instruction: str, model_name: str, *, think: bool | None = None,
                         internal_message_ids.add(id(correction))
                         coding_recovery_used = True
                         trace.append({'round': iteration, 'tool': 'protocol', 'status': 'coding_recovery'})
-                        diagnostic.event('coding_recovery', reason=('empty_response' if not str(message.get('content') or '').strip()
-                                         else 'workspace_write_failed' if workspace_write_failures
-                                         else 'workspace_write_required' if workspace_write_required and not workspace_changes
-                                         else 'workspace_not_used'))
-                        emit('status', {'message': 'coding_recovery'})
+                        recovery_reason = ('empty_response' if not str(message.get('content') or '').strip()
+                                           else 'workspace_write_failed' if workspace_write_failures
+                                           else 'workspace_write_required' if workspace_write_required and not workspace_changes
+                                           else 'workspace_not_used')
+                        diagnostic.event('coding_recovery', reason=recovery_reason)
+                        emit('status', {'message': 'coding_recovery', 'reason': recovery_reason,
+                                        'round': iteration, 'next_round': iteration + 1,
+                                        'max_rounds': max_tool_iterations,
+                                        'workspace_operations': workspace_operations,
+                                        'files_changed': sorted(workspace_changes),
+                                        'write_failures': sorted(workspace_write_failures)})
                         continue
                     stop_reason = ('page_check_failed' if pending_site_checks else
                                    'workspace_write_failed' if workspace_write_failures else
@@ -1271,6 +1288,10 @@ def run(instruction: str, model_name: str, *, think: bool | None = None,
                         raise ValueError('Fix the reported browser findings with workspace_files before checking again; unchanged checks cannot improve the page.')
                     if coding_mode and name == 'page_check' and not inspected_site_html:
                         raise ValueError('First use workspace_files to create or read the requested sites/<name>/<page>.html; page_check becomes available after that.')
+                    progress = {key: arguments[key] for key in ('operation', 'path', 'site', 'width')
+                                if key in arguments and isinstance(arguments[key], (str, int, float, bool))}
+                    emit('status', {'message': 'tool_start', 'tool': name, 'round': iteration,
+                                    'max_rounds': max_tool_iterations, **progress})
                     if name == "weather_forecast":
                         corrected = prepare_weather_arguments(arguments, instruction)
                         if corrected != arguments:
