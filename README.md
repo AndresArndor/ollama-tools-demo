@@ -670,6 +670,13 @@ server credentials. Android 12 is within the supported API range; physical MIUI
 behavior must still be checked on the user's device. Native changes do not
 require restarting this web service.
 
+The shared web interface plays a short, locally synthesized two-note chime when
+a generation completes successfully. The first keyboard or pointer interaction
+unlocks audio under browser/WebView autoplay rules. Cancelled, failed and
+incomplete attempts remain silent, and replayed terminal events cannot ring the
+same generation twice. Because this behavior is served by the PC, the Android
+client receives it without an APK rebuild after refreshing the page.
+
 
 ## Integrated GPU activity and CPU/GPU benchmarks
 

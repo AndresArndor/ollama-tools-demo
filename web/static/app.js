@@ -6,6 +6,45 @@ const state = { token: localStorage.getItem('ollamaToken') || '', lastModel: loc
 state.lastGenerationSettings={...defaultGenerationSettings,...storedGenerationSettings};
 state.editing=null;
 state.toolIterationsExplicit=localStorage.getItem('ollamaToolIterationsExplicit')==='true';
+
+// Browsers and Android WebView require audio to be unlocked by a user gesture.
+// Synthesizing the short chime keeps it local and avoids loading an audio asset.
+let completionAudioContext=null;
+function unlockCompletionAudio(){
+  const AudioContext=window.AudioContext||window.webkitAudioContext;
+  if(!AudioContext)return;
+  try{
+    if(!completionAudioContext)completionAudioContext=new AudioContext();
+    if(completionAudioContext.state==='suspended')completionAudioContext.resume().catch(()=>{});
+  }catch(_error){/* Completion sound is optional; chat must keep working. */}
+}
+function playCompletionChime(){
+  unlockCompletionAudio();
+  const context=completionAudioContext;
+  if(!context)return;
+  const ring=()=>{
+    if(context.state!=='running')return;
+    const start=context.currentTime+0.015;
+    const tone=(frequency,offset,duration,volume,type='sine')=>{
+      const oscillator=context.createOscillator(),gain=context.createGain();
+      oscillator.type=type;oscillator.frequency.setValueAtTime(frequency,start+offset);
+      gain.gain.setValueAtTime(0.0001,start+offset);
+      gain.gain.exponentialRampToValueAtTime(volume,start+offset+0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001,start+offset+duration);
+      oscillator.connect(gain);gain.connect(context.destination);
+      oscillator.start(start+offset);oscillator.stop(start+offset+duration+0.02);
+    };
+    // A restrained rising bell: clear enough to notice, short enough not to jar.
+    tone(659.25,0,0.22,0.035);
+    tone(1318.5,0,0.14,0.009);
+    tone(880,0.16,0.30,0.04);
+    tone(1760,0.16,0.18,0.008);
+  };
+  if(context.state==='running')ring();else context.resume().then(ring).catch(()=>{});
+}
+document.addEventListener('pointerdown',unlockCompletionAudio,{passive:true});
+document.addEventListener('keydown',unlockCompletionAudio,{passive:true});
+
 $('setting-tool-iterations').addEventListener('input',()=>{
   state.toolIterationsExplicit=true;localStorage.setItem('ollamaToolIterationsExplicit','true');
 });
@@ -997,7 +1036,7 @@ async function generateTurn(options) {
     const response=await fetch('data:image/jpeg;base64,'+previews[index].data);return response.blob();
   });
   let saved=false,savedReference=null,thought=null,answer=null,actions=null;
-  let generationId=resume,lastEvent=0,terminal=false,streamTimer=null;
+  let generationId=resume,lastEvent=0,terminal=false,streamTimer=null,completionChimed=false;
   state.busy=true;state.generating=true;$('delete-chat').disabled=true;$('stop').disabled=false;$('stop').classList.remove('hidden');
   if(consumeDraft)$('prompt').value='';
   const user=message('user',text,options.isEdit?'Edited prompt':retry||options.isRetry?'Retry':'You');
@@ -1056,6 +1095,7 @@ async function generateTurn(options) {
         if(saved&&Number.isInteger(ev.data.turn_index)&&ev.data.retry_key)savedReference=ev.data;
         if(typeof ev.data.answer==='string')ensureAnswer().textContent=ev.data.answer;
         if(ev.data.success===false)message('tool','Incomplete attempt saved. Use Retry to try again.','History');
+        else if(!completionChimed){completionChimed=true;playCompletionChime();}
       }
       else if(ev.type==='cancelled'){state.generating=false;renderGenerationControls();message('tool',ev.data.message,'Stopped');}
       else if(ev.type==='error')throw new Error(ev.data.message);
