@@ -21,6 +21,7 @@ weather_location.json
 
 # Private chat/runtime data
 chats/
+.telegram/
 debug.log
 debug_traces/
 history.log
