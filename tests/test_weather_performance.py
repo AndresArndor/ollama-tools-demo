@@ -90,3 +90,81 @@ class WeatherPerformanceTests(unittest.TestCase):
         self.assertIsNone(main.parse_args(['weather tomorrow']).no_think)
         self.assertFalse(main.parse_args(['--think', 'weather tomorrow']).no_think)
         self.assertTrue(main.parse_args(['--no-think', 'weather tomorrow']).no_think)
+
+
+class CurrentWeatherTests(unittest.TestCase):
+    question = 'What is the weather like in Yerevan, Margahovit (Armenia) and Saratov (Russia)?'
+    places = ('Yerevan', 'Margahovit (Armenia)', 'Saratov (Russia)')
+
+    def run_weather(self, router_disabled, failing_place=None, question=None):
+        details = {}
+        events = []
+
+        def execute(location, days):
+            self.assertEqual(days, 1)
+            if location == failing_place:
+                return {'ok': False, 'error_code': 'location_unavailable'}
+            result = forecast(location)
+            result['forecast']['current']['temperature_2m'] = 5
+            return result
+
+        tool = unittest.mock.Mock(side_effect=execute)
+        with patch.object(main, 'load_tools', return_value=([weather.SCHEMA], {'weather_forecast': tool})), \
+             patch.object(main, 'plan_tool_route', return_value={
+                 'mode': 'reasoning', 'tool': 'weather_forecast', 'arguments': {'location': '?'}}) as router, \
+             patch.object(main, '_ollama_chat') as model:
+            answer = main.run(question or self.question, 'test', router_disabled=router_disabled,
+                              run_details=details, log_enabled=False, console_output=False,
+                              event_callback=lambda kind, data: events.append((kind, data)))
+        model.assert_not_called()
+        self.assertEqual(''.join(data for kind, data in events if kind == 'content'), answer)
+        return answer, details, tool, router
+
+    def test_three_city_coverage_is_identical_in_both_router_modes(self):
+        answers = []
+        for router_disabled in (False, True):
+            answer, details, tool, router = self.run_weather(router_disabled)
+            router.assert_not_called()
+            self.assertCountEqual(tool.call_args_list, [
+                unittest.mock.call(location=place, days=1) for place in self.places])
+            for place in self.places:
+                self.assertIn(f'| {place} | 5 °C', answer)
+            self.assertTrue(details['success'])
+            self.assertTrue(details['answer_validated'])
+            answers.append(answer)
+        self.assertEqual(*answers)
+
+    def test_failed_city_is_visible_and_turn_is_partial(self):
+        for router_disabled in (False, True):
+            with self.subTest(router_disabled=router_disabled):
+                answer, details, _, _ = self.run_weather(router_disabled, self.places[1])
+                self.assertIn('| Margahovit (Armenia) | Location could not be verified', answer)
+                self.assertIn('| Saratov (Russia) | 5 °C', answer)
+                self.assertFalse(details['success'])
+                self.assertFalse(details['evidence_sufficient'])
+                self.assertEqual(details['stop_reason'], 'weather_partial')
+
+    def test_contradictory_router_result_recovers_literal_location(self):
+        answer, details, tool, router = self.run_weather(False, question='Weather in Yerevan?')
+        router.assert_called_once()
+        tool.assert_called_once_with(location='Yerevan', days=1)
+        self.assertIn('| Yerevan | 5 °C', answer)
+        self.assertTrue(details['success'])
+
+    def test_ambiguity_prompts_for_a_region_without_displaying_a_forecast(self):
+        result = forecast('Springfield')
+        result['location'].update(admin1='Illinois', country_code='US', alternatives=[
+            {'name': 'Springfield', 'admin1': 'Missouri', 'country_code': 'US'},
+        ])
+        ambiguous = main.current_weather_evidence(result, 'Springfield')
+        answer, complete = main.render_current_weather([ambiguous])
+        self.assertFalse(complete)
+        self.assertIn('Which region or country', answer)
+        self.assertTrue(main.current_weather_evidence(result, 'Springfield (Illinois)')['ok'])
+
+    def test_weather_calls_cannot_invent_coordinates(self):
+        args = {'location': 'Margahovit', 'latitude': 39, 'longitude': 44}
+        self.assertEqual(main.prepare_weather_arguments(args, self.question), {'location': 'Margahovit'})
+        self.assertEqual(main.prepare_weather_arguments(args, 'Weather at (39.0, 44.0)?'), args)
+        with self.assertRaises(ValueError):
+            main.prepare_weather_arguments({'latitude': 39, 'longitude': 44}, self.question)

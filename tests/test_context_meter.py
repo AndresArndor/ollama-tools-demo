@@ -73,10 +73,15 @@ class ContextDecisionApiTests(unittest.TestCase):
         self.run_patch.start()
         self.addCleanup(self.run_patch.stop)
         response = self.client.post('/api/chats/context-wait/messages', headers=self.headers,
-                                    json={'message': 'test'}, buffered=False)
+                                    json={'message': 'test', 'raw_mode': True}, buffered=False)
         iterator = iter(response.response)
-        pending = json.loads(next(iterator))
-        self.assertEqual(pending['type'], 'context_required')
+        for line in iterator:
+            pending = json.loads(line)
+            if pending.get('type') == 'context_required':
+                break
+            self.assertNotIn(pending.get('type'), ('error', 'done', 'cancelled'))
+        else:
+            self.fail('Generation ended without a context decision.')
         return response, iterator, pending['data']
 
     def test_expansion_resumes_and_persists_limit(self):

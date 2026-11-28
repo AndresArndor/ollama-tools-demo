@@ -24,7 +24,7 @@ def generate_title(model, instruction, answer, ollama_url, device="cpu"):
     """Best effort; bounded, non-thinking request using the already selected model."""
     try:
         response = requests.post(ollama_url, json={
-            'model': model, 'stream': False, 'think': False, 'keep_alive': '5m',
+            'model': model, 'stream': False, 'think': False, 'keep_alive': '15m',
             'options': {'temperature': 0, 'num_predict': 32, 'num_ctx': 2048, 'num_gpu': gpu_layers(device)},
             'messages': [
                 {'role': 'system', 'content': 'Output only a 3-8 word topic title in the user\'s language. '

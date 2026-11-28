@@ -25,6 +25,7 @@
         <button id="select-chats" type="button" aria-pressed="false">Select</button>
       </div>
       <button id="sites-button" type="button">Sites</button>
+      <button id="telegram-button" type="button">Telegram bot</button>
       <div id="history-selection" class="history-selection hidden">
         <label><input id="select-all-chats" type="checkbox"> Select all</label>
         <span id="selected-chat-count" aria-live="polite">0 selected</span>
@@ -48,21 +49,34 @@
         <button id="delete-chat" class="danger" disabled>Delete</button>
       </header>
       <section id="messages" class="messages"></section>
+      <details id="task-results" class="task-results hidden">
+        <summary id="task-results-label">Scheduled task results</summary>
+        <div id="task-results-list" aria-live="polite"></div>
+      </details>
       <form id="prompt-form" class="composer">
         <div class="attachment-toolbar">
           <button id="attach-images" class="hidden" type="button" disabled>Attach images</button>
           <input id="image-files" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+          <button id="attach-audio" class="hidden" type="button" disabled>Attach audio</button>
+          <input id="audio-file" type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac" hidden>
+          <button id="record-audio" class="hidden" type="button" disabled>Record audio</button>
+          <button id="cancel-recording" class="hidden" type="button">Cancel recording</button>
+          <span id="recording-status" class="hidden" role="status"></span>
+          <span id="recording-time" class="hidden" aria-hidden="true"></span>
+          <button id="attach-video" class="hidden" type="button" disabled>Attach video</button>
+          <input id="video-file" type="file" accept="video/*,.mp4,.webm,.mov" hidden>
           <button id="show-image-link" class="hidden" type="button" disabled>Image link</button>
           <span id="image-capability" class="hidden" aria-live="polite"></span>
           <label class="coding-mode-control"><input id="coding-mode" type="checkbox"> Coding workspace</label>
           <label class="coding-mode-control"><input id="enable-router" type="checkbox"> Enable router</label>
+          <label class="coding-mode-control"><input id="disable-tools" type="checkbox"> Disable tools</label>
         </div>
         <div id="image-link-row" class="image-link-row hidden">
           <input id="image-url" type="url" placeholder="Paste a direct https:// image link" aria-label="Image URL">
           <button id="add-image-link" type="button">Add image</button>
         </div>
         <div id="image-errors" class="image-errors" role="alert"></div>
-        <div id="image-attachments" class="image-attachments" aria-label="Attached images"></div>
+        <div id="image-attachments" class="image-attachments" aria-label="Attachments"></div>
         <details id="generation-settings" class="generation-settings">
           <summary>Generation settings</summary>
           <div class="generation-settings-grid">
@@ -70,15 +84,21 @@
             <label>Maximum output tokens <input id="setting-max-output" type="number" min="1" max="8192" step="1" value="2048"></label>
             <label>Tool iterations <input id="setting-tool-iterations" type="number" min="1" max="12" step="1" value="4"></label>
             <label>Timeout, seconds <input id="setting-timeout" type="number" min="10" max="3600" step="1" value="600"></label>
-            <label>Model keep-alive <input id="setting-keep-alive" type="text" value="5m" placeholder="5m"></label>
+            <label>Model keep-alive <input id="setting-keep-alive" type="text" value="15m" placeholder="15m"></label>
+            <label id="speech-voice-setting" class="hidden">Read-aloud voice <select id="setting-speech-voice"><option value="auto">Auto</option></select></label>
           </div>
           <p>Temperature 0 is deterministic. Larger output limits and more tool iterations may take longer.</p>
+          <label>Pending tasks limit <input id="task-limit" type="number" min="0" max="50" step="1" disabled></label>
+          <button id="save-task-limit" type="button" disabled>Save task limit</button>
+          <span id="task-limit-status" role="status"></span>
+          <button id="unload-models" type="button">Unload all models</button>
+          <p id="unload-models-status" role="status"></p>
         </details>
         <div id="edit-status" class="edit-status hidden"><span>Editing a previous message · its attachments will be preserved</span><button id="cancel-edit" type="button">Cancel</button></div>
         <textarea id="prompt" rows="2" placeholder="Write a message…" disabled></textarea>
         <div class="composer-actions">
           <label>Run on <select id="device"><option value="cpu">CPU (default)</option><option value="gpu">GPU</option></select></label>
-          <label>Thinking <select id="think"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select></label>
+          <label>Thinking <select id="think"><option value="auto">Auto</option></select></label>
           <div id="context-meter" class="context-meter" role="progressbar" aria-label="Context tokens used" aria-valuemin="0" aria-valuemax="16384" aria-valuenow="0">
             <div id="context-used" class="context-used"></div>
             <span id="context-label">0 / 16,384 tokens</span>
@@ -103,12 +123,39 @@
       <div id="context-error" class="error"></div>
     </div>
   </div>
-  <div id="image-viewer" class="modal hidden" role="dialog" aria-modal="true" aria-label="Image preview">
+  <div id="image-viewer" class="modal hidden" role="dialog" aria-modal="true" aria-label="Attachment preview">
     <div class="dialog image-viewer-dialog">
-      <button id="close-image-viewer" type="button">Close image</button>
+      <button id="close-image-viewer" type="button">Close preview</button>
       <img id="full-image" alt="Attached image">
+      <audio id="full-audio" class="hidden" controls preload="none"></audio>
     </div>
   </div>
+  <dialog id="telegram-dialog" class="telegram-dialog" aria-labelledby="telegram-heading">
+    <form id="telegram-form">
+      <h2 id="telegram-heading">Telegram bot</h2>
+      <p id="telegram-status" role="status"></p>
+      <fieldset id="telegram-fields" disabled>
+        <label>Bot token <input id="telegram-token" type="password" autocomplete="new-password"></label>
+        <div class="telegram-actions">
+          <button id="telegram-test" type="button">Test connection</button>
+          <button id="telegram-remove" type="button">Remove saved token</button>
+        </div>
+        <label>Model <select id="telegram-model"></select></label>
+        <label>Run on <select id="telegram-device"><option value="auto">Auto (Ollama default)</option><option value="cpu">CPU</option><option value="gpu">GPU</option></select></label>
+        <label>Thinking <select id="telegram-thinking"><option value="auto">Auto</option></select></label>
+        <label>Bot instructions <textarea id="telegram-instructions" rows="3" maxlength="4000"></textarea></label>
+        <label>Access <select id="telegram-access"><option value="restricted">Allowed users only</option><option value="anyone">Anyone in a private chat</option></select></label>
+        <label id="telegram-allowlist">Allowed Telegram user IDs <textarea id="telegram-users" rows="2" placeholder="Separate numeric IDs with commas or spaces"></textarea></label>
+        <label>Clear context after idle minutes <input id="telegram-idle" type="number" min="1" max="1440" required></label>
+        <label>Maximum reply tokens <input id="telegram-output" type="number" min="32" max="2048" required></label>
+        <label class="telegram-enabled"><input id="telegram-enabled" type="checkbox"> Enable bot</label>
+      </fieldset>
+      <div class="telegram-actions">
+        <button id="telegram-close" type="button">Close</button>
+        <button id="telegram-save" class="primary" type="submit" disabled>Save</button>
+      </div>
+    </form>
+  </dialog>
   <script src="{{ url_for('static', filename='app.js', v=asset_version) }}"></script>
 </body>
 </html>

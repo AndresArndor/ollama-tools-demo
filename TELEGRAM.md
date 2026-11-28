@@ -1,0 +1,151 @@
+# Telegram bot
+
+The local Ollama web service runs one Telegram bot. Configure it in the desktop sidebar or the mobile history drawer under **Telegram bot**. The bot handles text, photos, audio, and short videos in private Telegram conversations and uses its own model, instructions, access policy, and conversation memory.
+
+## Set up the bot
+
+1. Create a bot with Telegram’s BotFather and copy its token.
+2. On the server PC, open `http://localhost:8080`. From another device, sign in with the web app token. If web authentication is off, set `OLLAMA_WEB_TOKEN` in the web service environment and restart the service when it is idle. The web token controls access to the app. The BotFather token connects the app to Telegram.
+3. Open **Telegram bot**, paste the BotFather token, and select **Test connection**. Confirm the displayed username. If the test reports an existing webhook, remove it before using polling. Testing leaves the token in the form until you save it.
+4. Select an installed model, choose a Thinking mode, and set **Run on** to **Auto**, **CPU**, or **GPU**. Auto lets Ollama choose the device. Optionally add bot instructions. Under **Access**, enter numeric Telegram user IDs for **Allowed users only**, or choose **Anyone in a private chat** to accept messages from anyone who finds the bot.
+5. Set the inactivity timeout and reply limit. Check **Enable bot**, select **Save**, and send the bot a private text message.
+
+The worker polls Telegram over outbound HTTPS. The web app can stay on the local network.
+
+## Conversations and replies
+
+- Each private Telegram conversation has its own local memory. It keeps up to six recent successful exchanges and drops the oldest exchanges when the next request needs more context.
+- Local memory clears after 30 minutes of inactivity by default. You can set the timeout from 1 to 1,440 minutes. Use `/reset` to clear the current conversation’s memory immediately. Previously delivered messages remain in Telegram.
+- `/start` and `/help` show the bot’s basic commands. Regular web chat commands such as `/context` and `/compact` are outside the bot’s command set.
+- The reply setting ranges from 32 to 2,048 tokens and defaults to 512. **Auto** leaves the thinking mode at the model default. With Auto or an enabled mode, the bot adds 1,024 tokens to the combined Ollama generation budget and applies an estimated token cap to visible text. Ollama can still use the combined budget on thinking. With **Off**, the configured reply budget is the entire generation ceiling.
+- If Ollama emits thinking, the bot sends one short status line such as “Let me think…”. This also happens when a model emits thinking despite **Off**. The status line contains a stock phrase. The reply is delivered as plain text, split across Telegram messages when needed.
+
+## Photos, audio, and video
+
+Send a photo to a vision-capable model, or a Telegram voice note or audio file
+to an audio-capable model. A caption tells the model what to do. With no caption,
+the bot describes the photo or listens and responds to the audio. If the clip
+contains no request, the bot asks the model to transcribe it.
+
+Regular Telegram videos and video circles work with vision-capable models.
+The bot samples up to three frames in chronological order across a clip of
+up to 30 seconds. With a model that also supports audio, it includes the
+soundtrack when present. Actions between frames may be missed. Video decoding
+uses `ffprobe` and `ffmpeg` on the server.
+
+The bot checks model capabilities before downloading. Each file is capped at
+8 MiB. Telegram audio is capped at 30 seconds and requires `ffmpeg` on the
+server to convert it to the 16 kHz mono PCM WAV used by Ollama. Attachment bytes
+are passed to the model for that reply. The bot retains the caption, attachment
+type, and answer in ordinary expiring conversation history.
+
+## Telegram compared with the web chat
+
+| Area | Telegram bot | Main web chat |
+|---|---|---|
+| Model selection | Installed Ollama model and bot-wide instructions. The profile applies to all Telegram conversations. | Model and settings per saved chat. |
+| Thinking controls | Same model-specific options and validation. Telegram shows a stock status line when it receives thinking chunks. | Shows streamed thinking and answer text in the browser. |
+| Repetition protection | Same streaming loop detector for thinking and answer text. A detected loop ends the run and the bot sends its generic failure message. | Shares that detector. The web flow can also save partial output and apply its existing targeted recovery paths. |
+| Context and RAM | Shared prompt estimation and RAM preflight. Context is automatically sized up to 8,192 tokens, or 12,288 for video if the RAM check allows it. The bot drops old exchanges to fit and returns a failure if the request still exceeds limits. | App context policy, context compaction, and interactive context expansion where available. |
+| History | Separate, expiring memory per Telegram conversation. Bot conversations stay outside the browser’s saved chat history and app inference traces. | Persistent chats with saved attempts, titles, branches, and diagnostic traces. |
+| Tools and input | Private text, photos, voice notes, audio files, and short videos or video circles with model capability checks. Models that support tool calling get calculator, date/time, ham-radio reference, and weather. | App tools, coding workspace, and model-supported photo, audio, and video attachments. |
+| Reply delivery and recovery | Final plain-text replies, plus the optional thinking status. The worker deduplicates incoming Telegram updates and can retry a queued outgoing answer without running the model again. If a restart interrupts inference, the bot reports a failure and the user can resend. | Live answer streaming, cursor-based reconnect, saved attempts, Retry, Stop, prompt editing, and read-aloud. |
+
+## Workload and local storage
+
+Telegram uses a fixed server-side tool allowlist. Each reply can execute up to
+three tool requests in one round. The bot validates calls against the tool
+schemas and gives the results to Ollama for a final answer. Date/time defaults
+to UTC when the request omits a time zone. File access, workspace actions,
+Wikipedia, and browser checks are outside the Telegram tool set.
+
+Telegram weather requires a city or coordinates. It uses Open-Meteo geocoding
+without a server-country hint, then gets the forecast from Open-Meteo or MET
+Norway. The bot skips configured server location and IP geolocation. The bot
+allows one weather lookup per reply with a six-second provider request budget.
+Weather providers see the server IP and the lookup location.
+
+The worker handles one bot generation at a time. A separate poller receives
+Telegram updates in batches of up to eight while the current reply runs. The
+local inbox holds up to 32 messages, with further updates held by Telegram
+until space opens. The worker waits for web generation, title generation,
+model preload, or a benchmark to finish. While it generates, new web sends
+receive a busy response. The access list controls who can use this capacity.
+Per-user throttling is outside the current bot feature set.
+
+The bot token, queued updates, unsent replies, and conversation memory live in the private SQLite file `.telegram/bot.sqlite3`. Set `OLLAMA_TELEGRAM_DB` to use a different local path. **Remove saved token** disables the bot and clears its local conversation memory and queue. The browser never receives the stored token back from the settings API.
+
+If the connection test succeeds but the bot stays silent, check **Enable bot**, the saved token indicator, the access list, and whether you are messaging it privately. If the bot says it could not finish, try a lower Thinking mode or **Off** where supported. That message also covers failures such as insufficient context or RAM, repeated output, or an unavailable Ollama response.
+
+The browser settings endpoints are listed in the [OpenAPI spec](openapi.yaml).
+
+## Usage counters
+
+Open **Computer load → Telegram bot usage** to see messages waiting locally
+for a generation slot, users active within the
+configured idle timeout, plus total connections and unique users for all time,
+this month, this week, today, and this hour. A connection starts when the bot
+accepts a user’s first private text message or their first one after the idle
+timeout. Follow-up messages within that session keep the user active. Unique
+users count each sender once per period in which they started a connection.
+
+Time windows follow the server’s local calendar and weeks start on Monday.
+Counting begins when this feature is installed. The counters survive restarts
+and conversation expiry. Usage records contain sender identifiers and timestamps,
+and the dashboard exposes aggregate counts.
+
+## Debugging
+
+On the machine running the app, follow the Telegram worker’s structured logs:
+
+```sh
+journalctl --user -u ollama-chat.service -o cat --grep='^telegram_bot ' -f
+```
+
+Events for a message share the same `update_id`. Check `ollama_finished` for the
+stop reason, output counts, and number of tool calls. A `tool_executed` event shows
+which allowed tool ran and whether it succeeded. `generation_failed` records
+errors such as an empty reply, repetition, or context rejection.
+`reply_delivered` and `delivery_failed` show what happened after generation.
+Logs contain metadata only. The bot token, Telegram account and chat IDs,
+prompts, replies, thinking text, and tool arguments and results stay out of
+the journal.
+
+## Scheduled tasks
+
+Send `/task` for the format, `/task list` to list pending tasks, or
+`/task cancel ID` to cancel before a result is ready. The bot accepts one-shot
+reminders and weather lookups triggered by a future time with a timezone offset,
+a relative delay such as `/task in 20m | remind | Почистить зубы`, or the next
+ordinary message. The delay starts when you send the command. Each sender has a separate quota and task list.
+Send `/task` followed by natural language to authorize one task directly. The
+bot parses common English and Russian requests directly and uses its configured
+model as a fallback. It saves the task only after validating the action, time,
+and details. If a recognized request is missing its time, reply with the time
+alone within 15 minutes, or send `/task cancel draft` to discard it. A normal chat message can still produce a draft
+for you to review and submit.
+Scheduled results are separate from bot conversation memory, so `/reset`
+clears conversation context and leaves schedules in place. A paused bot
+retries delivery after it is enabled, provided the original bot credentials
+and sender authorization still match.
+
+To debug a task, follow the structured task and Telegram logs together:
+
+```sh
+journalctl --user -u ollama-chat.service -o cat --grep='^(scheduled_task|telegram_bot) ' -f
+```
+
+For a model draft, look for `task_draft_prepared` or `task_draft_rejected`
+with the Telegram update ID. For a submitted command, the same update ID is
+the task log's `trace_id` (web commands use the HTTP request ID). Follow
+`task_id` from `task_created` through the execution and delivery events.
+The task records include validation reason codes, argument types and lengths,
+and action names from the allowlist. Reminder text, locations, expressions,
+chat and sender IDs, and tokens are excluded from these task records.
+
+For free-form commands, `task_interpretation_finished` records the model's
+outcome. If its proposed task fails verification, `task_grounding_failed`
+lists the specific action, timing, or details checks that failed. Correlate
+these events with `command_rejected` using the same `trace_id`.
+`task_model_output_invalid` identifies malformed structured responses without
+logging their values or unexpected keys.

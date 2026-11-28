@@ -1,7 +1,9 @@
 """Bounded raster attachments and public image downloads for Ollama vision."""
 import base64
 import binascii
-from functools import lru_cache
+from collections import OrderedDict
+import hashlib
+import threading
 import http.client
 import io
 import ipaddress
@@ -9,6 +11,7 @@ import math
 import socket
 import ssl
 import time
+import wave
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -26,7 +29,7 @@ class ImageInputError(ValueError):
     pass
 
 
-def normalize_image(data, name='image', source_url=None):
+def normalize_image(data, name='image', source_url=None, *, max_edge=MAX_EDGE):
     if not isinstance(data, bytes) or not data:
         raise ImageInputError('The image is empty.')
     if len(data) > MAX_IMAGE_BYTES:
@@ -41,7 +44,7 @@ def normalize_image(data, name='image', source_url=None):
                 raise ImageInputError('Animated images are not supported. Attach a still frame.')
             image.load()
             image = ImageOps.exif_transpose(image)
-            image.thumbnail((MAX_EDGE, MAX_EDGE), Image.Resampling.LANCZOS)
+            image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
             if image.mode in ('RGBA', 'LA') or 'transparency' in image.info:
                 rgba = image.convert('RGBA')
                 background = Image.new('RGBA', rgba.size, 'white')
@@ -167,6 +170,47 @@ def download_image(url):
     raise ImageInputError('Image link redirected too many times.')
 
 
+def attachment_capability(encoded):
+    """Ollama carries WAV and raster bytes in the same message field."""
+    try:
+        header = base64.b64decode(encoded[:16], validate=True)
+    except (TypeError, ValueError):
+        return 'vision'
+    return 'audio' if header[:4] == b'RIFF' and header[8:12] == b'WAVE' else 'vision'
+
+
+def prepare_audio(original, name):
+    try:
+        with wave.open(io.BytesIO(original)) as audio:
+            rate, frames = audio.getframerate(), audio.getnframes()
+            channels, width = audio.getnchannels(), audio.getsampwidth()
+            if rate != 16000 or channels != 1 or width != 2:
+                raise ImageInputError('Use a 16 kHz mono, 16-bit PCM WAV file.')
+            if not 0 < frames <= rate * 30:
+                raise ImageInputError('Audio clips must be between 0 and 30 seconds.')
+            samples = audio.readframes(frames)
+            if len(samples) != frames * width:
+                raise ImageInputError('The WAV file is incomplete.')
+    except (wave.Error, EOFError, OSError) as exc:
+        raise ImageInputError('Use a valid PCM WAV file.') from exc
+    output = io.BytesIO()
+    with wave.open(output, 'wb') as normalized:
+        normalized.setparams((channels, width, rate, 0, 'NONE', 'not compressed'))
+        normalized.writeframes(samples)
+    original = output.getvalue()
+    return {'data': base64.b64encode(original).decode('ascii'),
+            'name': str(name or 'Audio')[:160], 'mime_type': 'audio/wav',
+            'duration_seconds': frames / rate, 'size_bytes': len(original)}
+
+
+def attachment_prompt(items):
+    if all(item.get('mime_type') == 'audio/wav' for item in items):
+        return 'Transcribe the attached audio.'
+    if any(item.get('mime_type') == 'audio/wav' for item in items):
+        return 'Describe the attached images and transcribe the audio.'
+    return 'Describe these images.'
+
+
 def prepare_attachment(item):
     if not isinstance(item, dict):
         raise ImageInputError('Each attachment must be an image object.')
@@ -174,12 +218,15 @@ def prepare_attachment(item):
         if item.get('data'):
             raise ImageInputError('Supply image data or a URL, not both.')
         return download_image(item['url'])
-    return normalize_image(decode_image(item.get('data')), item.get('name', 'image'), item.get('source_url')[:4096] if isinstance(item.get('source_url'), str) else None)
+    original = decode_image(item.get('data'))
+    if original[:4] == b'RIFF' and original[8:12] == b'WAVE':
+        return prepare_audio(original, item.get('name'))
+    return normalize_image(original, item.get('name', 'image'), item.get('source_url')[:4096] if isinstance(item.get('source_url'), str) else None)
 
 
 def prepare_attachments(items):
     if not isinstance(items, list) or len(items) > MAX_IMAGES:
-        raise ImageInputError('Attach at most four images per message.')
+        raise ImageInputError('Attach at most four media items per message.')
     return [prepare_attachment(item) for item in items]
 
 
@@ -187,11 +234,36 @@ def image_metadata(items):
     return [{key: value for key, value in item.items() if key != 'data'} for item in items]
 
 
-@lru_cache(maxsize=32)
+_TOKEN_ESTIMATES = OrderedDict()
+_TOKEN_ESTIMATES_LOCK = threading.Lock()
+
+
 def image_token_reserve(encoded):
-    """Resolution-based safety allowance; base64 is never counted as text tokens."""
+    """Cache the small estimate, without retaining the base64 attachment."""
     try:
-        with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
+        digest = hashlib.sha256(encoded.encode('ascii')).digest()
+    except (AttributeError, UnicodeError):
+        return 8192
+    with _TOKEN_ESTIMATES_LOCK:
+        if digest in _TOKEN_ESTIMATES:
+            _TOKEN_ESTIMATES.move_to_end(digest)
+            return _TOKEN_ESTIMATES[digest]
+    estimate = _estimate_media_tokens(encoded)
+    with _TOKEN_ESTIMATES_LOCK:
+        _TOKEN_ESTIMATES[digest] = estimate
+        _TOKEN_ESTIMATES.move_to_end(digest)
+        if len(_TOKEN_ESTIMATES) > 32:
+            _TOKEN_ESTIMATES.popitem(last=False)
+    return estimate
+
+
+def _estimate_media_tokens(encoded):
+    try:
+        media = io.BytesIO(base64.b64decode(encoded))
+        if attachment_capability(encoded) == 'audio':
+            with wave.open(media) as audio:
+                return 256 + math.ceil(audio.getnframes() / audio.getframerate() * 64)
+        with Image.open(media) as image:
             # Deliberately padded for image patches/crops; model-specific costs differ.
             return 512 + math.ceil(image.width / 28) * math.ceil(image.height / 28) * 2
     except Exception:
@@ -217,6 +289,9 @@ def saved_attachments(turn):
     for index, encoded in enumerate(encoded_images):
         original = decode_image(encoded)
         meta = metadata[index] if index < len(metadata) and isinstance(metadata[index], dict) else {}
+        if attachment_capability(encoded) == 'audio':
+            output.append(prepare_audio(original, meta.get('name')))
+            continue
         item = normalize_image(original, meta.get('name', 'saved image'), meta.get('source_url'))
         # New chats contain canonical JPEGs. Preserve bytes on each retry, without recompression.
         with Image.open(io.BytesIO(original)) as image:

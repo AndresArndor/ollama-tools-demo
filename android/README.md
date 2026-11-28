@@ -33,8 +33,9 @@ Unsent drafts are not guaranteed to survive page reload or process termination.
 ## Features and handling
 
 - Existing chat UI, history, live output, retry/copy, context meter and dashboard.
-- Android document picker for JPEG/PNG/WebP, including multiple selection, without
-  broad storage permission. Cancelling the picker sends no attachment.
+- Android document picker follows the web attachment control for images, audio,
+  or video. Image selection supports multiple files. The picker uses no broad
+  storage permission, and cancelling it sends no attachment.
 - Image previews and pasted image URLs use the existing web UI.
 - Native support for JavaScript confirmations/prompts used by chat creation and
   deletion. External HTTP/HTTPS links open in another app.

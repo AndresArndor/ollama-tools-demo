@@ -52,6 +52,33 @@ class WorkspaceTests(unittest.TestCase):
         wrong = workspace.execute('history', 'other.py', revision=edit['revision'])
         self.assertFalse(wrong['ok'])
 
+    def test_hash_guarded_whole_file_replacement_is_recoverable(self):
+        created = self.create('whole.py', 'before\n')
+        replaced = workspace.execute('edit', 'whole.py', new_text='after\n',
+                                     expected_sha256=created['sha256'])
+        self.assertTrue(replaced['ok'], replaced)
+        self.assertIn('Whole-file replacement', replaced['input_note'])
+        self.assertEqual(workspace.execute('read', 'whole.py')['content'], 'after\n')
+        history = workspace.execute('history', 'whole.py', revision=replaced['revision'])
+        self.assertEqual(history['content'], 'before\n')
+        stale = workspace.execute('edit', 'whole.py', new_text='unsafe\n',
+                                  expected_sha256=created['sha256'])
+        self.assertEqual(stale['error_code'], 'stale_file')
+        self.assertEqual(workspace.execute('read', 'whole.py')['content'], 'after\n')
+
+    def test_find_returns_bounded_recursive_paths_without_internal_history(self):
+        self.create('sites/snake/index.html', '<h1>Snake</h1>')
+        self.create('sites/demo/app.js', 'start()')
+        first = workspace.execute('find', '.', limit=2)
+        self.assertTrue(first['ok'], first)
+        self.assertEqual(len(first['entries']), 2)
+        self.assertIsNotNone(first['next_offset'])
+        rest = workspace.execute('find', '.', offset=first['next_offset'], limit=200)
+        paths = {item['path'] for item in first['entries'] + rest['entries']}
+        self.assertIn('sites/snake/index.html', paths)
+        self.assertIn('sites/demo/app.js', paths)
+        self.assertFalse(any('.history' in path for path in paths))
+
     def test_create_accepts_complete_new_text_without_overwrite(self):
         result = workspace.execute('create', 'site/index.html', new_text='<h1>New</h1>', expected_sha256='invented')
         self.assertTrue(result['ok'], result)
@@ -259,6 +286,35 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(details['success'])
         self.assertTrue(details['coding_mode'])
         self.assertEqual((self.root / 'file.py').read_text(), 'after')
+
+    def test_missing_guessed_path_triggers_root_discovery_then_requires_read(self):
+        self.create('snake_game.py', 'print("snake")\n')
+        model_calls = []
+        def answer(session, payload, *args, **kwargs):
+            model_calls.append(payload)
+            if len(model_calls) == 1:
+                return {'message': {'role': 'assistant', 'content': '', 'tool_calls': [
+                    {'function': {'name': 'workspace_files', 'arguments': {
+                        'operation': 'read', 'path': 'snake_game/snake.py'}}}]}}
+            if len(model_calls) == 2:
+                root_lists = [json.loads(message['content']) for message in payload['messages']
+                              if message.get('role') == 'tool'
+                              and isinstance(json.loads(message['content']).get('entries'), list)]
+                self.assertIn('snake_game.py', {entry['name'] for entry in root_lists[-1]['entries']})
+                return {'message': {'role': 'assistant', 'content': '', 'tool_calls': [
+                    {'function': {'name': 'workspace_files', 'arguments': {
+                        'operation': 'read', 'path': 'snake_game.py'}}}]}}
+            return {'message': {'role': 'assistant', 'content': 'Reviewed snake_game.py.'}}
+        with patch.object(main, '_ollama_chat', side_effect=answer):
+            details = {}
+            result = main.run('Review the snake app', 'test', coding_mode=True,
+                              router_disabled=True, log_enabled=False, console_output=False,
+                              model_capabilities={'completion', 'tools'}, run_details=details)
+        self.assertEqual(result, 'Reviewed snake_game.py.')
+        self.assertTrue(details['success'])
+        self.assertEqual(len(model_calls), 3)
+        self.assertTrue(any(item['status'] == 'workspace_discovery_recovery'
+                            for item in details['tool_trace']))
 
     def test_stop_prevents_later_writes_in_same_tool_batch(self):
         cancel = threading.Event()

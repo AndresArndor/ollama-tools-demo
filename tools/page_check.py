@@ -50,25 +50,87 @@ def _kill_worker(process):
     except ProcessLookupError:
         pass
 
+MAX_ACTIONS = 5
+AUDIO_ASSERTIONS = ('assert_audio', 'assert_audio_replaced')
+ACTION_TYPES = ('click', 'fill', 'assert_text', 'wait', *AUDIO_ASSERTIONS)
+
+
+def normalize_actions(actions):
+    if actions is None:
+        return []
+    if not isinstance(actions, list):
+        raise ValueError('actions must be an array.')
+    errors = []
+    if len(actions) > MAX_ACTIONS:
+        errors.append(f'Use at most {MAX_ACTIONS} actions per check')
+    normalized = []
+    total_wait = 0
+    for index, action in enumerate(actions[:MAX_ACTIONS + 3], 1):
+        label = f'actions[{index - 1}]'
+        if not isinstance(action, dict):
+            errors.append(f'{label} must be an object')
+            continue
+        kind = action.get('action', action.get('type'))
+        if kind not in ACTION_TYPES or ('action' in action and 'type' in action and action['action'] != action['type']):
+            errors.append(f'{label} needs one supported action name')
+            continue
+        allowed = {'action', 'type'}
+        if kind in ('click', 'fill', 'assert_text'):
+            allowed.add('selector')
+            selector = action.get('selector')
+            if not isinstance(selector, str) or not 1 <= len(selector) <= 200:
+                errors.append(f'{label} needs a CSS selector (1–200 characters)')
+        if kind in ('fill', 'assert_text'):
+            allowed.add('value')
+            value = action.get('value', '')
+            if not isinstance(value, str) or len(value) > 1000:
+                errors.append(f'{label}.value must be text of at most 1000 characters')
+            elif kind == 'assert_text' and not value.strip():
+                errors.append(f'{label} assert_text requires nonempty expected text in value')
+        if kind == 'wait':
+            allowed.add('ms')
+            ms = action.get('ms', 0)
+            if type(ms) is not int or not 0 <= ms <= 2000:
+                errors.append(f'{label}.ms must be an integer from 0 to 2000')
+            else:
+                total_wait += ms
+        unknown = set(action) - allowed
+        if unknown:
+            errors.append(f'{label} unsupported fields: {", ".join(sorted(unknown))}')
+        normalized.append({**{k: v for k, v in action.items() if k not in ('action', 'type')},
+                           'action': kind})
+    if total_wait > 5000:
+        errors.append('Total page interaction wait must not exceed 5000 ms')
+    if errors:
+        raise ValueError('. '.join(errors) + '.')
+    return normalized
+
+
 SCHEMA = {'type': 'function', 'function': {
     'name': 'page_check',
     'description': ('FIRST create or read sites/<site>/index.html using workspace_files. Then inspect that existing site in a real isolated browser. '
                     'Returns rendered text, controls, JS errors, missing assets, accessibility basics, overflow and '
                     'interaction results. External network is blocked. After edits, check again. '
-                    'Try width 390 for mobile and 1024 for desktop. No arbitrary URL or code execution.'),
+                    'Widths through 720 use mobile viewport and touch emulation. Try 390 for mobile and 1024 for desktop. '
+                    'No arbitrary URL or code execution.'),
     'parameters': {'type': 'object', 'properties': {
         'site': {'type': 'string', 'description': 'Site basename; may be omitted when path is sites/<name>/<page>.html. Keep the requested name.'},
         'path': {'type': 'string', 'default': 'index.html', 'description': 'HTML path within site, or full relative workspace path sites/<name>/<page>.html.'},
         'width': {'type': 'integer', 'default': 1024},
         'screenshot': {'type': 'boolean', 'default': False, 'description': 'Request a viewport screenshot for visual review. Vision models only; image processing can be slow on CPU. DOM/layout/interaction checks do not need this.'},
-        'actions': {'type': 'array', 'maxItems': 5, 'items': {'type': 'object', 'properties': {
-            'action': {'type': 'string', 'enum': ['click', 'fill', 'assert_text']},
+        'actions': {'type': 'array', 'maxItems': MAX_ACTIONS, 'items': {'type': 'object', 'properties': {
+            'action': {'type': 'string', 'enum': list(ACTION_TYPES),
+                       'description': 'assert_audio checks for a Web Audio source start. assert_audio_replaced checks that active audio before the last click stopped and new audio started. Both take only the action name.'},
+            'type': {'type': 'string', 'enum': list(ACTION_TYPES), 'description': 'Alias for action.'},
             'selector': {'type': 'string', 'description': 'CSS selector.'},
-            'value': {'type': 'string'}}, 'required': ['action', 'selector'], 'additionalProperties': False}},
+            'value': {'type': 'string'},
+            'ms': {'type': 'integer', 'description': 'For wait only, 0-2000 milliseconds.'}},
+            'additionalProperties': False}},
     }, 'anyOf': [{'required': ['site']}, {'required': ['path']}], 'additionalProperties': False}}}
 
 
-def execute(site='', path='index.html', width=1024, actions=None, screenshot=False, *, _cancel_event=None, _screenshot=None):
+def execute(site='', path='index.html', width=1024, actions=None, screenshot=False, *,
+            _cancel_event=None, _screenshot=None, _seen_checks=None):
     try:
         if isinstance(site, str) and site.startswith('sites/') and site.count('/') == 1:
             site = site[len('sites/'):]
@@ -85,15 +147,7 @@ def execute(site='', path='index.html', width=1024, actions=None, screenshot=Fal
             raise ValueError('Use an HTML path and viewport width 320–1440.')
         if not isinstance(screenshot, bool):
             raise ValueError('screenshot must be a boolean.')
-        actions = [] if actions is None else actions
-        if not isinstance(actions, list) or len(actions) > 5:
-            raise ValueError('Use at most five interactions per check.')
-        for action in actions:
-            if (not isinstance(action, dict) or set(action) - {'action', 'selector', 'value'}
-                    or action.get('action') not in ('click', 'fill', 'assert_text')
-                    or not isinstance(action.get('selector'), str) or not 1 <= len(action['selector']) <= 200
-                    or not isinstance(action.get('value', ''), str) or len(action.get('value', '')) > 1000):
-                raise ValueError('Invalid page interaction.')
+        actions = normalize_actions(actions)
         files, digest = snapshot(site)
         if path not in files:
             raise FileNotFoundError('HTML page not found in site.')
@@ -104,8 +158,16 @@ def execute(site='', path='index.html', width=1024, actions=None, screenshot=Fal
                            'Do not switch to another site name.',
                 'next_tool': 'workspace_files', 'workspace_path': f'sites/{site}/{path}'}
     except (OSError, ValueError, UnicodeError) as exc:
-        return {'ok': False, 'error_code': 'invalid_site', 'message': str(exc)[:300]}
-    base = {'site': site, 'path': path, 'snapshot_sha256': digest, 'page_exists': True}
+        return {'ok': False, 'error_code': 'invalid_site', 'site': site, 'path': path,
+                'message': str(exc)[:300]}
+    base = {'site': site, 'path': path, 'snapshot_sha256': digest, 'page_exists': True,
+            'viewport_width': width}
+    capture = screenshot if _screenshot is None else _screenshot
+    key = (site, path, digest, width, capture, json.dumps(actions, sort_keys=True))
+    if _seen_checks is not None and key in _seen_checks:
+        return {**base, 'ok': False, 'error_code': 'duplicate_page_check',
+                'message': 'This exact browser check already ran on the current snapshot. '
+                           'Reuse its result, use a different viewport or action sequence, or fix the page before retrying.'}
     from context_runtime import memory_usage
     available = memory_usage().get('free_bytes')
     if available is not None and available < 512 * 1024 * 1024:
@@ -114,7 +176,7 @@ def execute(site='', path='index.html', width=1024, actions=None, screenshot=Fal
     if not _LOCK.acquire(blocking=False):
         return {**base, 'ok': False, 'error_code': 'browser_busy', 'message': 'Another page check is active. Try again.'}
     try:
-        payload = dict(site=site, files=files, path=path, width=width, actions=actions, screenshot=(screenshot if _screenshot is None else _screenshot))
+        payload = dict(site=site, files=files, path=path, width=width, actions=actions, screenshot=capture)
         worker = str(Path(__file__).resolve().parent.parent / 'site_browser.py')
         with subprocess.Popen(_worker_command(worker), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, start_new_session=True,
@@ -152,6 +214,8 @@ def execute(site='', path='index.html', width=1024, actions=None, screenshot=Fal
                       limitation='Automated checks are partial evidence, not proof of visual quality or complete correctness.')
         if result['stale']:
             result['checks_passed'] = False
+        elif _seen_checks is not None:
+            _seen_checks.add(key)
         return result
     except InterruptedError:
         raise

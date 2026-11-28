@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import difflib
 import fcntl
 import hashlib
+from html.parser import HTMLParser
 import itertools
 import json
 import os
@@ -20,11 +21,13 @@ import uuid
 
 PROJECT_PARENT = Path(__file__).parent.resolve()
 ROOT_NAME = 'coding_workspace'
+WORKSPACE_READ_LIMIT = 4000
 MAX_FILE_BYTES = 128 * 1024
 MAX_TOTAL_BYTES = 16 * 1024 * 1024  # Includes recoverable revisions.
 MAX_FILES = 512
 MAX_DIRECTORIES = 512
 MAX_HISTORY_BYTES = MAX_FILE_BYTES * 6 + 4096
+_DEFAULT_LIMIT = object()
 _LOCK = threading.RLock()
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -34,6 +37,50 @@ class WorkspaceError(ValueError):
     def __init__(self, code, message):
         self.code = code
         super().__init__(message)
+
+
+class _BrowserBehavior(HTMLParser):
+    def __init__(self, source):
+        super().__init__()
+        self.signals = []
+        self.in_script = False
+        self.feed(source)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'script':
+            script_type = (attrs.get('type') or '').lower().split(';', 1)[0].strip()
+            self.in_script = script_type in ('', 'module') or script_type.endswith(('javascript', 'ecmascript'))
+            if self.in_script:
+                self.signals.append(('script', tuple(sorted(attrs.items()))))
+        behavior = tuple(sorted((key, value) for key, value in attrs.items()
+                                if key.startswith('on') or key in ('href', 'action', 'formaction')
+                                and (value or '').lstrip().lower().startswith('javascript:')))
+        if behavior:
+            self.signals.append((tag, behavior))
+
+    def handle_endtag(self, tag):
+        if tag == 'script':
+            self.in_script = False
+
+    def handle_data(self, data):
+        if self.in_script:
+            self.signals.append(data)
+
+
+def _browser_behavior_changed(path, before, after):
+    if not path.startswith('sites/') or path.count('/') < 2:
+        return False
+    suffix = Path(path).suffix.lower()
+    if suffix in ('.js', '.mjs'):
+        return before != after
+    if suffix in ('.html', '.htm', '.svg'):
+        try:
+            return _BrowserBehavior(before).signals != _BrowserBehavior(after).signals
+        except (AssertionError, ValueError):
+            return before != after
+    return False
 
 
 def _parts(path, *, directory=False):
@@ -182,8 +229,8 @@ def _publish(parent, name, data, *, replace=False):
 
 def _page(text, path, offset, limit, **extra):
     if (isinstance(offset, bool) or not isinstance(offset, int) or offset < 0
-            or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 4000):
-        raise WorkspaceError('invalid_range', 'offset must be non-negative; limit must be 1-4000 characters.')
+            or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= WORKSPACE_READ_LIMIT):
+        raise WorkspaceError('invalid_range', f'offset must be non-negative; limit must be 1-{WORKSPACE_READ_LIMIT} characters.')
     content = text[offset:offset + limit]
     start_line = text.count('\n', 0, min(offset, len(text))) + 1
     while True:
@@ -220,6 +267,36 @@ def _list(root, parts, path, offset):
                 'next_offset': end if end < len(names) else None}
 
 
+def _find(root, parts, path, offset, limit):
+    """Return a bounded recursive tree without following links."""
+    if (isinstance(offset, bool) or not isinstance(offset, int) or offset < 0
+            or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 4000):
+        raise WorkspaceError('invalid_range', 'find offset must be non-negative and limit must be 1-4000.')
+    limit = min(limit, 200)
+    entries = []
+    with _directory(root, parts) as start:
+        def walk(directory, prefix, depth):
+            if depth > 8 or len(entries) >= offset + limit + 1:
+                return
+            for name in sorted(os.listdir(directory)):
+                if name == '.history' or name.startswith('.tmp-'):
+                    continue
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                relative = '/'.join(filter(None, (prefix, name)))
+                kind = ('directory' if stat.S_ISDIR(info.st_mode) else
+                        'file' if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else 'excluded')
+                entries.append({'path': relative, 'name': name, 'type': kind})
+                if kind == 'directory':
+                    with _directory(directory, [name]) as child:
+                        walk(child, relative, depth + 1)
+                if len(entries) >= offset + limit + 1:
+                    return
+        walk(start, '' if path == '.' else path, len(parts))
+    page = entries[offset:offset + limit]
+    return {'ok': True, 'path': path, 'entries': page,
+            'next_offset': offset + len(page) if len(entries) > offset + len(page) else None}
+
+
 def _history(root, path, revision, offset, limit):
     try:
         history = os.open('.history', _DIR_FLAGS, dir_fd=root)
@@ -253,15 +330,19 @@ def _history(root, path, revision, offset, limit):
 
 
 def execute(operation, path='.', *, content=None, old_text=None, new_text=None,
-            expected_sha256=None, offset=0, limit=2000, revision=''):
+            expected_sha256=None, offset=0, limit=_DEFAULT_LIMIT, revision=''):
     """All external entry points pass through this same confinement boundary."""
     try:
-        if operation not in ('list', 'read', 'create', 'edit', 'history'):
-            raise WorkspaceError('invalid_operation', 'Choose list, read, create, edit or history.')
-        parts = _parts(path, directory=operation == 'list')
+        if operation not in ('list', 'find', 'read', 'create', 'edit', 'history'):
+            raise WorkspaceError('invalid_operation', 'Choose list, find, read, create, edit or history.')
+        if limit is _DEFAULT_LIMIT:
+            limit = WORKSPACE_READ_LIMIT if operation == 'read' else 2000
+        parts = _parts(path, directory=operation in ('list', 'find'))
         with _LOCK, _root() as root:
             if operation == 'list':
                 return _list(root, parts, path, offset)
+            if operation == 'find':
+                return _find(root, parts, path, offset, limit)
             if operation == 'history':
                 return _history(root, path, revision, offset, limit)
             if operation == 'create':
@@ -280,6 +361,7 @@ def execute(operation, path='.', *, content=None, old_text=None, new_text=None,
                 diff, truncated = _diff('', content, path)
                 return dict(ok=True, operation='create', path=path, sha256=_sha(content),
                             size_bytes=len(data), diff=diff, diff_truncated=truncated,
+                            browser_behavior_changed=_browser_behavior_changed(path, '', content),
                             input_note=('new_text used as complete create content; prefer content for create.' if used_alias else ''))
             with _directory(root, parts[:-1]) as parent:
                 before = _read(parent, parts[-1])
@@ -287,14 +369,33 @@ def execute(operation, path='.', *, content=None, old_text=None, new_text=None,
                     return _page(before, path, offset, limit)
                 if not isinstance(expected_sha256, str) or expected_sha256 != _sha(before):
                     raise WorkspaceError('stale_file', 'File version changed or hash missing. Read the current file before editing.')
-                if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
-                    raise WorkspaceError('invalid_edit', 'Supply nonempty old_text and a string new_text.')
-                if before.count(old_text) != 1:
-                    raise WorkspaceError('ambiguous_edit', 'old_text must match exactly once. Include more surrounding text.')
-                after = before.replace(old_text, new_text, 1)
+                full_replacement = old_text is None and isinstance(new_text, str)
+                if full_replacement:
+                    # A current hash makes whole-file replacement as race-safe
+                    # as an anchored edit while accommodating models that return
+                    # a complete corrected file rather than a substring patch.
+                    after = new_text
+                else:
+                    if not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
+                        raise WorkspaceError('invalid_edit',
+                            'Supply nonempty old_text and a string new_text, or omit old_text to replace the whole file using the latest expected_sha256.')
+                    anchor = before.find(old_text)
+                    if anchor < 0:
+                        return {'ok': False, 'error_code': 'anchor_not_found', 'path': path,
+                                'sha256': expected_sha256, 'matches': 0,
+                                'message': 'old_text occurs zero times. Copy a unique excerpt verbatim from the '
+                                           'existing read content, including whitespace. Read only if the '
+                                           'needed range was not returned.'}
+                    if before.find(old_text, anchor + 1) >= 0:
+                        return {'ok': False, 'error_code': 'ambiguous_edit', 'path': path,
+                                'sha256': expected_sha256,
+                                'message': 'old_text occurs more than once. Copy a longer exact excerpt with '
+                                           'surrounding text from the existing read content.'}
+                    after = before.replace(old_text, new_text, 1)
                 data = _encode(after)
                 if after == before:
-                    raise WorkspaceError('no_change', 'The replacement does not change the file.')
+                    raise WorkspaceError('no_change', 'The replacement does not change the file. Reuse the current '
+                                         'hash and exact anchor, and supply different new_text that implements the request.')
                 identifier = uuid.uuid4().hex
                 record = dict(revision=identifier, path=path, timestamp=datetime.now(timezone.utc).isoformat(),
                               sha256=_sha(before), result_sha256=_sha(after), content=before)
@@ -309,7 +410,10 @@ def execute(operation, path='.', *, content=None, old_text=None, new_text=None,
                 diff, truncated = _diff(before, after, path)
                 return dict(ok=True, operation='edit', path=path, sha256=_sha(after),
                             previous_sha256=_sha(before), revision=identifier, size_bytes=len(data),
-                            diff=diff, diff_truncated=truncated)
+                            diff=diff, diff_truncated=truncated,
+                            browser_behavior_changed=_browser_behavior_changed(path, before, after),
+                            input_note=('Whole-file replacement accepted with matching current hash.'
+                                        if full_replacement else 'Exact anchored replacement accepted.'))
     except WorkspaceError as exc:
         return {'ok': False, 'error_code': exc.code, 'message': str(exc)}
     except FileExistsError:

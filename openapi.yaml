@@ -1,0 +1,793 @@
+openapi: 3.0.3
+info:
+  title: Local Ollama Chat API
+  version: 1.0.0
+  description: Stateful chat API used by the web and Android clients. See README.md for the NDJSON recovery flow.
+servers:
+  - url: /
+security:
+  - BearerToken: []
+  - EncodedToken: []
+  - {}
+paths:
+  /health:
+    get:
+      summary: Check web and Ollama readiness
+      responses:
+        '200':
+          description: Ollama responded to its version probe
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+        '503':
+          description: Ollama probe failed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/chats/{chat_id}/messages:
+    parameters:
+      - $ref: '#/components/parameters/ChatId'
+    post:
+      summary: Submit a message or start a saved attempt retry
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          description: Keep this key and the same JSON body when retrying delivery of one submission.
+          schema: { type: string, pattern: '^[A-Za-z0-9._~-]{1,128}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Submission' }
+      responses:
+        '200': { $ref: '#/components/responses/Stream' }
+        '409':
+          description: Chat or model is busy, the key is already bound to another payload, or the original stream is unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/chats/{chat_id}/generation/{generation_id}:
+    parameters:
+      - $ref: '#/components/parameters/ChatId'
+      - in: path
+        name: generation_id
+        required: true
+        schema: { type: string }
+    get:
+      summary: Replay a generation stream after a cursor
+      parameters:
+        - in: query
+          name: after
+          description: Last processed event ID. Heartbeats do not advance this cursor.
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200': { $ref: '#/components/responses/Stream' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/config:
+    get:
+      summary: Get available models and application settings
+      responses:
+        '200':
+          description: Get available models and application settings
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/speech:
+    post:
+      summary: Synthesize speech with an installed Piper voice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: {type: string, maxLength: 32000}
+                voice:
+                  type: string
+                  enum: [auto, en, ru]
+              required: [text]
+      responses:
+        '200':
+          description: Synthesize speech with an installed Piper voice
+          content:
+            audio/wav:
+              schema: {type: string, format: binary}
+        default: {$ref: '#/components/responses/Error'}
+  /api/models/capabilities:
+    get:
+      summary: Get model capabilities and thinking options
+      parameters:
+      - in: query
+        name: model
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Get model capabilities and thinking options
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/models/preload:
+    get:
+      summary: Get resident models and preload status
+      responses:
+        '200':
+          description: Get resident models and preload status
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      summary: Load a model on the selected device
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model: {type: string}
+                device: {type: string}
+              required: [model]
+      responses:
+        '200':
+          description: Load a model on the selected device
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/models/unload:
+    post:
+      summary: Unload every resident Ollama model while the app is idle
+      responses:
+        '200':
+          description: Ollama confirmed that no models remain loaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unloaded: {type: array, items: {type: string}}
+                  resident_models: {type: array, items: {type: string}}
+        default: {$ref: '#/components/responses/Error'}
+  /api/images:
+    post:
+      summary: Normalize an attachment
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                data: {type: string}
+                url: {type: string}
+                name: {type: string}
+                source_url: {type: string}
+      responses:
+        '200':
+          description: Normalize an attachment
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/system/metrics:
+    get:
+      summary: Get host and generation metrics
+      responses:
+        '200':
+          description: Get host and generation metrics
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  telegram_usage:
+                    type: object
+                    nullable: true
+                    properties:
+                      active_users: { type: integer, minimum: 0 }
+                      queued_messages: { type: integer, minimum: 0, description: Accepted Telegram messages waiting to start generation. }
+                      idle_minutes: { type: integer, minimum: 1 }
+                      periods:
+                        type: object
+                        description: All-time and server-local calendar counts keyed by all_time, month, week, day, and hour.
+                        additionalProperties:
+                          type: object
+                          properties:
+                            connections: { type: integer, minimum: 0 }
+                            unique_users: { type: integer, minimum: 0 }
+        default: {$ref: '#/components/responses/Error'}
+  /api/benchmarks/models:
+    get:
+      summary: List eligible benchmark models and their capabilities
+      responses:
+        '200':
+          description: Benchmark model catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: {type: string}
+                  cases:
+                    type: object
+                    description: Case definitions grouped by benchmark and case ID
+                  models:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string}
+                        capabilities:
+                          type: array
+                          nullable: true
+                          items: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /api/benchmarks/fixtures/{filename}:
+    get:
+      summary: Read a bundled benchmark image or audio fixture
+      parameters:
+        - in: path
+          name: filename
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Bundled fixture
+          content:
+            image/png:
+              schema: {type: string, format: binary}
+            audio/wav:
+              schema: {type: string, format: binary}
+        default: {$ref: '#/components/responses/Error'}
+  /api/benchmarks/current:
+    get:
+      summary: Get the current benchmark state
+      responses:
+        '200':
+          description: Get the current benchmark state
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/benchmarks:
+    post:
+      summary: Start the benchmark suite or a speed-only benchmark
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model: {type: string, description: Model for the legacy speed-only test}
+                models:
+                  type: array
+                  description: Models for the speed and quality suite
+                  minItems: 1
+                  maxItems: 64
+                  items: {type: string}
+                retry_from: {type: string, description: Latest completed suite ID to retain results for other models}
+                new_only: {type: boolean, description: Run only cases added in the current suite version}
+                context_tokens: {type: integer}
+                tokens: {type: integer}
+                repeats: {type: integer}
+              oneOf:
+                - required: [model]
+                - required: [models]
+      responses:
+        '202':
+          description: Benchmark job accepted
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/benchmarks/{identifier}/cancel:
+    post:
+      summary: Cancel a running benchmark
+      parameters:
+      - in: path
+        name: identifier
+        required: true
+        schema: {type: string}
+      responses:
+        '200':
+          description: Cancel a running benchmark
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats:
+    get:
+      summary: List chats and active generation flags
+      responses:
+        '200':
+          description: List chats and active generation flags
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      summary: Create a chat
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id: {type: string}
+                model: {type: string}
+                thinking:
+                  oneOf:
+                  - {type: string}
+                  - {type: boolean}
+                router_disabled: {type: boolean}
+                tools_disabled: {type: boolean}
+                raw_mode: {type: boolean}
+                tool_iterations_explicit: {type: boolean}
+                generation_settings: {$ref: '#/components/schemas/GenerationSettings'}
+      responses:
+        '201':
+          description: Create a chat
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/{chat_id}:
+    get:
+      summary: Get chat history and the active generation if present
+      parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      responses:
+        '200':
+          description: Get chat history and the active generation if present
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      summary: Delete an idle chat
+      parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      responses:
+        '200':
+          description: Delete an idle chat
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/{chat_id}/thinking:
+    patch:
+      summary: Change the thinking setting
+      parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                thinking: {oneOf: [{type: string}, {type: boolean}]}
+              required: [thinking]
+      responses:
+        '200':
+          description: Change the thinking setting
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/{chat_id}/model:
+    patch:
+      summary: Change the model
+      parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model: {type: string}
+              required: [model]
+      responses:
+        '200':
+          description: Change the model
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/{chat_id}/images/{turn_index}/{image_index}:
+    get:
+      summary: Fetch saved attachment bytes
+      parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      - in: path
+        name: turn_index
+        required: true
+        schema: {type: integer}
+      - in: path
+        name: image_index
+        required: true
+        schema: {type: integer}
+      responses:
+        '200':
+          description: Fetch saved attachment bytes
+          content:
+            image/jpeg:
+              schema: {type: string, format: binary}
+            audio/wav:
+              schema: {type: string, format: binary}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/delete:
+    post:
+      summary: Delete a batch of idle chats
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 2000
+                  items: {type: string}
+              required: [ids]
+      responses:
+        '200':
+          description: Delete a batch of idle chats
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/{chat_id}/attempts/{turn_index}:
+    delete:
+      summary: Delete a saved alternate attempt
+      parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      - in: path
+        name: turn_index
+        required: true
+        schema: {type: integer}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                retry_key: {type: string, minLength: 64, maxLength: 64}
+              required: [retry_key]
+      responses:
+        '200':
+          description: Delete a saved alternate attempt
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/{chat_id}/branch:
+    patch:
+      summary: Select an attempt branch
+      parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                retry_key: {type: string, minLength: 64, maxLength: 64}
+                turn_index: {type: integer}
+              required: [retry_key, turn_index]
+      responses:
+        '200':
+          description: Select an attempt branch
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/{chat_id}/context:
+    post:
+      summary: Approve a pending context expansion
+      parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                request_id: {type: string}
+                factor:
+                  type: number
+                  enum: [1.5, 2]
+              required: [request_id, factor]
+      responses:
+        '200':
+          description: Approve a pending context expansion
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/{chat_id}/cancel:
+    post:
+      summary: Cancel the active generation
+      parameters:
+      - {$ref: '#/components/parameters/ChatId'}
+      responses:
+        '200':
+          description: Cancel the active generation
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/sites:
+    get:
+      summary: List locally previewable sites
+      responses:
+        '200':
+          description: List locally previewable sites
+          content:
+            application/json:
+              schema: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /api/tasks/settings:
+    get:
+      summary: Read the pending task limit and configuration permission
+      responses:
+        '200':
+          description: Current limit and configuration permission
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskSettings'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      summary: Set the pending task limit from localhost or with a web token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [limit]
+              properties:
+                limit: {type: integer, minimum: 0, maximum: 50}
+      responses:
+        '200':
+          description: Saved limit
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskSettings'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/chats/{chat_id}/tasks:
+    parameters:
+      - name: chat_id
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      summary: Read up to ten recent scheduled task results for this chat
+      responses:
+        '200':
+          description: Recent task results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: {type: string}
+                        result: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /api/telegram:
+    security:
+      - BearerToken: []
+      - EncodedToken: []
+      - {}
+    get:
+      summary: Read Telegram settings and worker status
+      responses:
+        '200':
+          description: Public settings, or configurable false for remote access without web authentication
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TelegramSettings' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      summary: Update Telegram bot settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TelegramSettingsUpdate' }
+      responses:
+        '200':
+          description: Saved settings without the bot token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TelegramSettings' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/telegram/test:
+    security:
+      - BearerToken: []
+      - EncodedToken: []
+      - {}
+    post:
+      summary: Test the supplied or saved Telegram bot token
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token: { type: string, writeOnly: true }
+      responses:
+        '200':
+          description: Telegram identity and webhook status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  username: { type: string }
+                  webhook_configured: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    BearerToken:
+      type: http
+      scheme: bearer
+      description: Required when token authentication is enabled unless X-Ollama-Token is supplied.
+    EncodedToken:
+      type: apiKey
+      in: header
+      name: X-Ollama-Token
+      description: Base64 encoding of the UTF-8 token. Takes precedence over Authorization.
+  parameters:
+    ChatId:
+      in: path
+      name: chat_id
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' }
+  responses:
+    Error:
+      description: API error
+      headers:
+        X-Request-ID:
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Stream:
+      description: UTF-8 JSON objects, one per line. See the README for cursor and terminal event semantics.
+      headers:
+        X-Generation-ID:
+          schema: { type: string }
+        X-Request-ID:
+          schema: { type: string }
+      content:
+        application/x-ndjson:
+          schema: { type: string }
+  schemas:
+    TaskSettings:
+      type: object
+      required: [limit, configurable]
+      properties:
+        limit: {type: integer, minimum: 0, maximum: 50}
+        configurable: {type: boolean}
+    TelegramSettings:
+      type: object
+      required: [configurable, generating]
+      properties:
+        configurable: { type: boolean }
+        generating: { type: boolean }
+        token_saved: { type: boolean }
+        status: { type: string }
+        enabled: { type: boolean }
+        model: { type: string }
+        device: { type: string, enum: [auto, cpu, gpu] }
+        thinking: { type: string, description: Auto or a thinking mode supported by the selected model }
+        instructions: { type: string }
+        allow_all: { type: boolean }
+        allowed_users:
+          type: array
+          items: { type: integer, format: int64 }
+        idle_minutes: { type: integer }
+        max_output_tokens: { type: integer }
+    TelegramSettingsUpdate:
+      type: object
+      properties:
+        token:
+          type: string
+          writeOnly: true
+          description: Omit to keep the saved token. Send an empty string with enabled false to remove it and clear conversations.
+        enabled: { type: boolean }
+        model: { type: string, maxLength: 200 }
+        device: { type: string, enum: [auto, cpu, gpu] }
+        thinking: { type: string, description: Auto is encoded as auto. Explicit modes are validated against the selected model. }
+        instructions: { type: string, maxLength: 4000 }
+        allow_all: { type: boolean }
+        allowed_users:
+          type: array
+          maxItems: 100
+          items: { type: integer, format: int64 }
+        idle_minutes: { type: integer, minimum: 1, maximum: 1440 }
+        max_output_tokens: { type: integer, minimum: 32, maximum: 2048 }
+    Health:
+      type: object
+      required: [status, checks]
+      properties:
+        status: { type: string, enum: [ok, unavailable] }
+        checks:
+          type: object
+          required: [web, ollama]
+          properties:
+            web: { type: string, enum: [ok] }
+            ollama: { type: string, enum: [ok, unavailable] }
+    Error:
+      type: object
+      required: [error, code, request_id]
+      properties:
+        error: { type: string }
+        code: { type: string }
+        request_id: { type: string }
+        generation_id: { type: string }
+        chat_url: { type: string }
+    Attachment:
+      type: object
+      description: JPEG, PNG or WebP image, or a 16 kHz mono 16-bit PCM WAV clip up to 30 seconds. Images are capped at 32 MiB and 64 megapixels before normalization. Video is sampled into image frames by the browser.
+      properties:
+        data: { type: string, description: Base64 file content or a corresponding data URL }
+        url: { type: string, description: Image URL to fetch instead of sending data }
+        name: { type: string }
+        source_url: { type: string }
+      oneOf:
+        - required: [data]
+        - required: [url]
+    GenerationSettings:
+      type: object
+      properties:
+        temperature: { type: number }
+        max_output_tokens: { type: integer }
+        max_tool_iterations: { type: integer }
+        timeout: { type: integer }
+        keep_alive: { type: string }
+    Submission:
+      type: object
+      description: Supply a message or attachments for a new turn. For a saved retry supply retry_turn and retry_key, with optional edited_message.
+      properties:
+        message: { type: string, maxLength: 20000 }
+        images:
+          type: array
+          maxItems: 4
+          items: { $ref: '#/components/schemas/Attachment' }
+        model: { type: string }
+        device: { type: string, enum: [cpu, gpu] }
+        think:
+          oneOf:
+            - type: boolean
+            - type: string
+        generation_settings: { $ref: '#/components/schemas/GenerationSettings' }
+        context_tokens: { type: integer }
+        coding_mode: { type: boolean }
+        raw_mode: { type: boolean }
+        tools_disabled: { type: boolean }
+        router_disabled: { type: boolean }
+        tool_iterations_explicit: { type: boolean }
+        retry_turn: { type: integer, minimum: 0 }
+        retry_key: { type: string, minLength: 64, maxLength: 64 }
+        edited_message: { type: string, minLength: 1, maxLength: 20000 }

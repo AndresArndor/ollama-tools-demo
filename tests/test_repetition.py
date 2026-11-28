@@ -4,9 +4,28 @@ import unittest
 from unittest.mock import Mock, patch
 import main
 from context_runtime import ACTIVE_CONTEXT, ContextControl
+from tools.workspace_files import SCHEMA as WORKSPACE_SCHEMA
+from tools.page_check import SCHEMA as PAGE_SCHEMA
 
 
 class RepetitionTests(unittest.TestCase):
+    def test_split_tool_protocol_is_excluded_from_stream_and_answer(self):
+        response = Mock(status_code=200, headers={}, reason='OK')
+        pieces = ['Weather result. 【ass', 'istant to=func', 'tions.weather_forecast ',
+                  '<|constrain|>json<|message|>{"private":"tool output"}']
+        response.iter_lines.return_value = [
+            json.dumps({'message': {'content': piece}, 'done': index == len(pieces) - 1})
+            for index, piece in enumerate(pieces)]
+        session = Mock()
+        session.post.return_value = response
+        emitted = []
+        result = main._ollama_chat_once(session, {'model': 'test', 'messages': [],
+                                                'options': {'num_ctx': 4096}}, 20,
+                                        on_content=emitted.append)
+        self.assertEqual(''.join(emitted), 'Weather result. ')
+        self.assertEqual(result['message']['content'], 'Weather result. ')
+        self.assertTrue(result['content_protocol_leak'])
+
     def test_prompt_processing_status_is_emitted_before_stream_output(self):
         response=Mock(status_code=200,headers={},reason='OK')
         response.iter_lines.return_value=[json.dumps({'message':{'content':'Ready'},'done':True})]
@@ -19,6 +38,30 @@ class RepetitionTests(unittest.TestCase):
         status=next(data for kind,data in events
                     if kind=='status' and data.get('message')=='prompt_processing')
         self.assertGreater(status['estimated_prompt_tokens'],0)
+
+    def test_reports_conservative_kv_cache_reuse_status(self):
+        main._PROMPT_TIMING_BASELINES.clear()
+        def run(duration):
+            response=Mock(status_code=200,headers={},reason='OK')
+            response.iter_lines.return_value=[json.dumps({
+                'message':{'content':'Ready'},'done':True,
+                'prompt_eval_count':1000,'prompt_eval_duration':duration})]
+            session=Mock();session.post.return_value=response
+            events=[];token=ACTIVE_CONTEXT.set(ContextControl(4096,emit=lambda k,d:events.append((k,d))))
+            try:
+                main._ollama_chat_once(session,{
+                    'model':'test','messages':[{'role':'user','content':'word '*800}],
+                    'options':{'num_ctx':8192}},20)
+            finally:
+                ACTIVE_CONTEXT.reset(token)
+            return next(data for kind,data in events
+                        if kind=='status' and data.get('message')=='kv_cache')
+
+        first=run(50_000_000_000)
+        self.assertEqual(first['state'],'uncertain')
+        self.assertFalse(first['baseline_available'])
+        self.assertEqual(run(5_000_000_000)['state'],'benefit_detected')
+        self.assertEqual(run(45_000_000_000)['state'],'not_detected')
 
     def test_detects_observed_loop_and_long_phrase_loops(self):
         self.assertTrue(main.repetitive_tail('Reading this: '+ '-1'*100))
@@ -44,9 +87,70 @@ class RepetitionTests(unittest.TestCase):
         response=Mock(status_code=200,headers={},reason='OK')
         response.iter_lines.return_value=[json.dumps({'message':{'thinking': '-1'*100}})]
         session=Mock();session.post.return_value=response
-        with self.assertRaises(main.RepetitionError):
+        with self.assertRaises(main.RepetitionError) as error:
             main._ollama_chat_once(session,{'model':'test','messages':[],'options':{'num_ctx':4096}},20)
+        self.assertEqual(error.exception.channel, 'thinking')
+        self.assertIn('try lowering it or turning it off', str(error.exception))
+        self.assertNotIn('image', str(error.exception))
         response.close.assert_called_once()
+
+    def test_answer_loop_only_suggests_image_advice_for_image_requests(self):
+        for has_image in (False, True):
+            with self.subTest(has_image=has_image):
+                response = Mock(status_code=200, headers={}, reason='OK')
+                repeated = 'The clocks are the pigeons. ' * 32
+                response.iter_lines.return_value = [json.dumps({'message': {'content': repeated}})]
+                session = Mock()
+                session.post.return_value = response
+                user = {'role': 'user', 'content': 'Tell a story.'}
+                if has_image:
+                    user['images'] = ['encoded-image']
+                with self.assertRaises(main.RepetitionError) as error:
+                    main._ollama_chat_once(session, {'model': 'test', 'messages': [user],
+                                                    'options': {'num_ctx': 16384}}, 20)
+                self.assertEqual(error.exception.channel, 'content')
+                self.assertEqual(error.exception.partial['content'], repeated)
+                self.assertEqual('clearer image' in str(error.exception), has_image)
+
+    def test_uniquely_valid_raw_ollama_tool_error_is_recovered(self):
+        raw='{"path":"sites/snake/index.html","operation":"read","offset":0,"limit":4000"}'
+        error=f"error parsing tool call: raw={raw!r}, err=invalid character"
+        call=main._recover_ollama_tool_parse_error(error,[PAGE_SCHEMA,WORKSPACE_SCHEMA])
+        self.assertEqual(call['function']['name'],'workspace_files')
+        self.assertEqual(call['function']['arguments']['path'],'sites/snake/index.html')
+        self.assertIsNone(main._recover_ollama_tool_parse_error(error,[WORKSPACE_SCHEMA,WORKSPACE_SCHEMA]))
+        self.assertIsNone(main._recover_ollama_tool_parse_error(
+            "error parsing tool call: raw='{bad'",[WORKSPACE_SCHEMA]))
+
+        response=Mock(status_code=200,headers={},reason='OK')
+        response.iter_lines.return_value=[
+            json.dumps({'message':{'thinking':'I will read it.'}}),
+            json.dumps({'error':error})]
+        session=Mock();session.post.return_value=response
+        result=main._ollama_chat_once(session,{
+            'model':'test','messages':[{'role':'user','content':'Fix the site'}],
+            'tools':[PAGE_SCHEMA,WORKSPACE_SCHEMA], 'options':{'num_ctx':8192}},20)
+        self.assertTrue(result['tool_call_parse_recovered'])
+        self.assertEqual(result['message']['tool_calls'][0]['function']['name'],'workspace_files')
+        response.close.assert_called_once()
+
+    def test_unrepairable_native_tool_error_gets_one_tool_free_protocol_retry(self):
+        payload={'model':'test','think':'high','_quiet_think':'low',
+                 'messages':[{'role':'user','content':'Fix app.py'}],
+                 'tools':[WORKSPACE_SCHEMA], 'options':{'num_ctx':8192}}
+        result={'message':{'role':'assistant','content':
+            '{"name":"workspace_files","arguments":{"operation":"read","path":"app.py"}}'}}
+        failure=main.OllamaError("Ошибка Ollama: error parsing tool call: raw='{definitely broken}'")
+        with patch.object(main,'_ollama_chat_once',side_effect=[failure,result]) as call:
+            self.assertEqual(main._ollama_chat(Mock(),payload,20),result)
+            retry=call.call_args_list[1].args[1]
+            self.assertNotIn('tools',retry)
+            self.assertEqual(retry['think'],'low')
+            self.assertIn('Native tool-call serialization failed',retry['messages'][-1]['content'])
+        with patch.object(main,'_ollama_chat_once',side_effect=failure) as call:
+            with self.assertRaises(main.OllamaError):
+                main._ollama_chat(Mock(),payload,20)
+            self.assertEqual(call.call_count,2)
 
     def test_image_recovery_once_preserves_image_and_clears_partial_output(self):
         payload={'model':'test','think':True,'messages':[{'role':'user','images':['photo'],'content':'Read it'}],
@@ -64,6 +168,30 @@ class RepetitionTests(unittest.TestCase):
                 with self.assertRaises(main.RepetitionError):main._ollama_chat(Mock(),payload,20)
                 self.assertEqual(call.call_count,2)
         finally:ACTIVE_CONTEXT.reset(token)
+
+    def test_coding_loop_gets_one_focused_tool_retry(self):
+        tools=[{'type':'function','function':{'name':'workspace_files','parameters':{}}}]
+        payload={'model':'test','think':'high','_quiet_think':'low',
+                 'messages':[{'role':'user','content':'Fix game.py'},
+                             {'role':'tool','content':'{"path":"game.py","sha256":"abc"}'}],
+                 'tools':tools}
+        result={'message':{'role':'assistant','content':'','tool_calls':[{'function':{
+            'name':'workspace_files','arguments':{'operation':'edit','path':'game.py'}}}]}}
+        events=[]; token=ACTIVE_CONTEXT.set(ContextControl(4096,emit=lambda k,d:events.append((k,d))))
+        try:
+            with patch.object(main,'_ollama_chat_once',side_effect=[main.RepetitionError('loop'),result]) as call:
+                self.assertEqual(main._ollama_chat(Mock(),payload,20),result)
+                retry=call.call_args_list[1].args[1]
+                self.assertEqual(retry['think'],'low')
+                self.assertEqual(retry['messages'][:-1],payload['messages'])
+                self.assertIn('NEXT response must be exactly one appropriate tool call',retry['messages'][-1]['content'])
+                self.assertIn(('generation_restart', {'message': 'Repeated coding reasoning detected. Retrying once for a concrete workspace action.'}),events)
+            with patch.object(main,'_ollama_chat_once',side_effect=main.RepetitionError('loop')) as call:
+                with self.assertRaises(main.RepetitionError):
+                    main._ollama_chat(Mock(),payload,20)
+                self.assertEqual(call.call_count,2)
+        finally:
+            ACTIVE_CONTEXT.reset(token)
 
     def test_thinking_off_loop_recovery_keeps_unverified_chinese_candidates(self):
         payload={'model':'test','think':False,'messages':[{'role':'user','images':['photo'],'content':'Read and translate'}]}

@@ -15,4 +15,5 @@ class LoggingOptionsTests(unittest.TestCase):
     def test_available_tools_exclude_removed_integration(self):
         schemas, dispatch = load_tools(diagnostics=False)
         self.assertEqual(set(dispatch), {'calculator', 'get_current_datetime', 'list_directory',
-                                        'read_file', 'weather_forecast', 'wikipedia_search'})
+                                        'ham_radio_reference', 'read_file', 'weather_forecast',
+                                        'wikipedia_search'})

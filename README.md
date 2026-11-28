@@ -17,7 +17,7 @@ python3 main.py "Какое сегодня число?"
 Thinking and answer text are streamed to the terminal as Ollama generates them.
 Thinking defaults to Auto (off for weather, on otherwise); pass `--think` or
 `--no-think` to override it. Keeping the default
-`--keep-alive 5m` avoids reloading the model between nearby invocations.
+`--keep-alive 15m` avoids reloading the model between nearby invocations.
 
 ## Persistent chats
 
@@ -90,9 +90,12 @@ Set `OLLAMA_DEBUG_LOG` to use another path.
 
 Diagnostic logging is independent of `--no-log`: it exists for debugging and can contain passwords, health information, complete
 file contents returned by tools, and private model reasoning. Do not share it
-without reviewing it first. Each request retains its own trace, and records are flushed incrementally so
-failures during model loading remain available. Traces are not automatically
-expired; remove old files when they are no longer needed.
+without reviewing it first. Each request retains its own trace. Raw stream
+chunks are written in short batches, and other events flush pending records.
+Terminal events flush immediately so failures remain available. Traces are not automatically
+expired; remove old files when they are no longer needed. The web UI shows the
+trace filename with failed attempts that reached generation. Repetition failures
+also record whether thinking or answer text looped.
 
 ## Reliability behavior
 
@@ -118,6 +121,18 @@ Apache and Nginx are not required for a small trusted home/office LAN. The web
 entry point uses Waitress and provides optional token-protected access, streamed thinking
 and answers, tool output, model selection, chat history, new chats, and confirmed
 chat deletion.
+
+Generation settings has separate **Enable router** and **Disable tools** controls.
+Disable tools sends the message without model tools and takes precedence over
+routing and Coding workspace. The selection is saved with the chat and each
+attempt. The message API accepts the boolean `tools_disabled`.
+
+**Raw context** checks and locks **Disable tools**. Clearing Raw context also
+clears Disable tools. In Raw context mode, Ollama receives the visible conversation turns and current
+message or attachments without app-added instructions, summary memory, tool
+schemas or tool results. Slash-prefixed text goes to the model as a message.
+Ollama still uses the selected model's chat template. The message API accepts
+the boolean `raw_mode`.
 
 On this Debian/Ubuntu machine, install virtual-environment support once, then set
 up the project:
@@ -152,7 +167,18 @@ properly configured HTTPS reverse proxy; that is when Nginx or Apache becomes
 useful. Deleting a chat from the GUI permanently removes its JSON file after a
 confirmation dialog.
 
+Use `GET /health` to check whether the web app can reach the configured
+Ollama API. It returns JSON with separate `web` and `ollama` statuses and
+responds with HTTP 200 when both are healthy or 503 when the Ollama probe
+fails. The probe calls Ollama's version endpoint without loading a model or
+running inference. If app authentication is enabled, send the usual API token.
+
 ## Change the model in an existing chat
+
+**Generation settings → Unload all models** releases the models currently
+resident in Ollama. The app blocks this operation during chat or Telegram
+generation, title generation, model preload, and benchmarks. Models can load
+again on the next request.
 
 Use the model selector beneath the chat name, including on mobile with history
 closed. Selecting an installed model saves it immediately for that chat; the
@@ -316,7 +342,15 @@ Thinking defaults to Auto: it is disabled for weather requests and enabled for
 other requests. Use `--think` or `--no-think` to override this in the CLI, or choose
 Auto/On/Off in the web composer. API clients may omit `think` for Auto.
 
-Independent weather calls in one model response are fetched concurrently with up
+Direct current-weather questions that list multiple places, such as “Weather in
+Paris (France) and Berlin (Germany)?”, use the same forecast path with either
+router setting. Use parentheses for location qualifiers. The app looks up each
+name and renders the returned current conditions and observation time in a table.
+An unresolved location gets its own row and the turn is marked partial.
+Coordinates proposed by the model must match a pair in the user request,
+otherwise the weather tool receives the place name for geocoding.
+
+Independent weather calls are fetched concurrently with up
 to three workers. Identical calls are fetched only once, and results are added to
 the conversation in the original call order. Non-weather tools retain their
 existing execution order. Cancellation stops waiting and prevents saving the
@@ -364,8 +398,8 @@ usage, reserved output when applicable, and host RAM used/available/total from
 Linux `/proc/meminfo`. Choose ×2, ×1.5, or cancel. The choice retries the current
 model call with the same transcript; tool calls already executed are retained.
 If text from that call had streamed, it is replaced when the call restarts.
-Successful turns retain the increased context limit for subsequent requests in
-that chat. A larger context may fail if the model or machine cannot support it;
+The increased context limit applies to the rest of the current turn. Auto sizes
+the next request from its contents. A larger context may fail if the model or machine cannot support it;
 that failure is reported and retained in diagnostics.
 
 An output-token cap is separate from a full context and does not open this dialog.
@@ -430,6 +464,28 @@ preparation requests before sending several large files.
 Protocol references: [Ollama vision](https://docs.ollama.com/capabilities/vision)
 and [Ollama chat API](https://docs.ollama.com/api/chat).
 
+The normal chat prompt tells models to inspect relevant attachments directly and
+label uncertain interpretations. When the prompt includes media, only tools
+selected by the router or explicitly requested by name are offered to the answer
+model. Coding workspace uses its own tool set.
+
+### Audio and video attachments
+
+The web composer shows **Attach audio** when Ollama reports `audio` for the
+selected model. The browser decodes supported audio files and sends mono 16 kHz
+PCM WAV. Clips are limited to 30 seconds each.
+
+**Record audio** uses the microphone on the device running the browser. Tap
+once to record and again to stop, or wait for the 30-second limit. Preview the
+clip in the composer and send it when ready. The browser needs microphone
+permission and a secure context (HTTPS or localhost). For plain HTTP over the
+LAN, use **Attach audio** with a file recorded on the device.
+
+**Attach video** appears for models with `vision`. The browser samples four
+evenly spaced frames from a clip of up to 60 seconds and sends them in order
+as images. The soundtrack is omitted. Video uses all four attachment slots.
+Both file pickers accept files up to 32 MiB that the browser can decode.
+
 ## Delete selected chats
 
 Click **Select** beside **New chat** to enter history selection mode. Check
@@ -452,11 +508,18 @@ large selections in batches of 500 IDs.
 
 ## Answer actions and thinking display
 
-Every assistant answer has **Copy** and **Retry** buttons. Copy copies only the
+Assistant answers have **Copy**, **Retry**, and, when Piper is available, **Read aloud**. Copy copies only the
 answer text, excluding thinking, labels, tools, metrics, and button captions. It
 uses the browser clipboard API where available and a user-initiated copy fallback
 for ordinary HTTP LAN access. If copying is blocked, the UI explains that manual
 copying is needed.
+
+Read aloud uses the project-local Piper installation in `.piper/.venv` and
+voices in `.piper/voices`. It plays on the device running the browser. Choose
+**Auto**, **English (Lessac)**, or **Russian (Irina)** under **Generation settings**.
+Auto chooses from the dominant English or Russian script in the answer. The
+voice choice is saved in that browser. Fenced code and link destinations are
+skipped during playback. The speech request stays within the local app.
 
 Retry uses the original request, its saved images, and only the conversation
 preceding that request, with the currently selected model and thinking setting.
@@ -597,11 +660,13 @@ GPUs, GPU allocations count as shared system RAM and the matching loaded model
 allocation is credited once. Mixed/unknown/discrete placement uses a conservative
 host estimate rather than assuming extra RAM.
 
-An unsafe context increase returns an explanation and leaves the context decision
-pending. A request using an unsafe saved context is preserved as an incomplete
-attempt; if a smaller estimated fit exists, the chat context is reset and the UI
-explains that Retry is available. If metadata is unavailable, increases beyond
-16,384 tokens are rejected instead of proceeding without a memory estimate.
+Auto sizes each request from its conversation, attachments, tool schemas and
+output allowance, with extra room for the prompt template and tools. It can
+reuse a suitable loaded context on the selected device. If memory limits rule
+out the preferred size, the server automatically uses a smaller safe size when
+the estimated request still fits. Requests that cannot fit are saved with an
+explanation. An unsafe context increase leaves the context decision pending.
+If metadata is unavailable, the conservative limit is 16,384 tokens.
 
 Connection and HTTP failures inspect the Ollama service log for OOM evidence,
 including Linux/systemd's “killed by the OOM killer” wording, and report memory
@@ -691,8 +756,34 @@ counters may require privileges; the app does not change kernel permissions.
 Optional `vulkaninfo --summary` metadata is cached to identify integrated/shared
 memory. Sampling still runs only while the dashboard is being polled.
 
-Use **Benchmark selected model** in the dashboard for the default short text
-test: 4,096-token context, up to 64 output tokens, three trials per mode.
+Open **Computer load → Benchmarks** to choose installed models and view the
+results in the same dashboard. **Run only the new cases** runs the additions
+from `local-v2`, skipping speed, voice and the original reasoning, tools and
+image cases. Those scores use only the new cases as their denominator. The
+graphs keep earlier speed and voice measurements visible, labeled by their
+source run. The downloaded report describes the selected run itself.
+The full suite runs models in this order:
+
+| Test | What it scores |
+| --- | --- |
+| Speed | Verified CPU and GPU text generation with warmed runs |
+| Reasoning precision | Twelve exact-answer tasks, including conditional probability, constrained paths, logic, scheduling, and arithmetic |
+| Fact-checking with sources | Five source packets graded on both the verdict and the supporting record IDs |
+| Self-correction | Five follow-ups graded on whether the model changes or keeps its prior answer and the final value |
+| Fixture tool tasks | Six tasks covering dependent lookups, calculation, unavailable records, stale data, and clarification |
+| Image recognition | Eight fixed images covering English and Russian OCR, similar-looking serial characters, table lookup, filtered counting, and route tracing |
+| Voice recognition | Four fixed English and Russian synthetic clips, clean and with background noise, scored by word error rate |
+
+The reasoning and recognition runs use CPU, a 4,096-token context by default,
+and no external services or saved chat contents. The tool tasks use local
+fixture records and a calculator. Capability checks leave unsupported tests
+blank in the graphs. The suite excludes `gemma3:270m`, `qwen3.5:0.8b`,
+`qwen2.5-coder`, and `all-minilm`. Image and voice fixtures are under
+`benchmark_fixtures/`. These are small repeatable test sets. The synthetic
+speech score covers these clips and does not characterize human accents or
+microphone quality.
+
+The speed portion defaults to 4,096-token context, up to 64 output tokens, three trials per mode.
 The test alternates CPU/GPU order, performs warm-up before every measured run,
 uses identical prompts per pair, and verifies placement with Ollama `/api/ps`.
 CPU requests use `num_gpu=0`; GPU requests use `num_gpu=999`. If those placements
@@ -720,7 +811,16 @@ For a coordinated command-line run through the same app API:
 Set `OLLAMA_WEB_TOKEN` if server authentication is enabled; use `--server` for a
 different app address. CLI Ctrl+C requests server-side cancellation. The API
 provides authenticated `POST /api/benchmarks`, `GET /api/benchmarks/current`,
-and `POST /api/benchmarks/<id>/cancel`. Benchmark creation validates model and
+and `POST /api/benchmarks/<id>/cancel`. Supply `models` as an array to run the
+full suite, or `model` as a string to run the speed-only comparison used by
+the CLI. Set `retry_from` to the latest completed suite ID and supply the
+selected models and identical settings to retry a subset while retaining the
+other scores. Each quality score shows its pass count. Open **Details** and
+select a case to see its prompt, expected result, model response, and grading
+checks. The suite releases its previous model when switching models to
+keep warm model allocations from blocking the next model’s RAM check. `GET /api/benchmarks/models` lists eligible models and capabilities.
+Reports keep their suite version. A subset retry requires the same version as
+the current suite, so older scores stay identifiable. Benchmark creation validates model and
 size limits and rejects overlapping jobs. The Android client gets these dashboard
 changes from the server without rebuilding its APK.
 
@@ -819,8 +919,17 @@ Install the checker dependency and browser once:
 ```
 
 The new **`page_check`** tool takes `site`, optional HTML `path`, viewport `width`
-(320–1440), and up to five `actions` (`click`, `fill`, `assert_text`, each with a
-CSS `selector` and optional `value`). It opens a bounded snapshot in a fresh
+(320–1440), and up to five `actions`. `click`, `fill`, and `assert_text` take a
+CSS `selector`. `wait` takes a bounded duration in milliseconds. After clicking a
+playback control, `assert_audio` can verify that a Web Audio source started on a
+running context. Audibility on the user's device requires a listening check.
+Widths up to 720 pixels use a touch-enabled mobile browser context. The report
+compares the page's actual layout width against the requested viewport, including
+when a missing viewport tag causes the browser to use a wider layout.
+Use `assert_audio_replaced` after a second click to check that previously active
+Web Audio stopped and a new source started. Audio assertions take only an action
+name.
+The tool opens a bounded snapshot in a fresh
 sandboxed Chromium context, intercepts all HTTP requests and serves only that
 site's snapshot. No arbitrary URL or JavaScript evaluation input is accepted.
 External navigation is blocked, service workers/downloads/popups are disabled,
@@ -858,6 +967,14 @@ is retained as incomplete with Retry. An edit invalidates previous checks for
 that site, including previously tested viewports; a desktop pass does not erase
 an unresolved mobile failure. Read-only tasks do not force site checks.
 
+Changes to executable browser code, including JavaScript files, inline scripts,
+and event handlers, also require a passing interaction followed by an assertion
+on the same saved snapshot. Choose the interaction and expected result from the
+original request. The app gives the model one focused chance to collect that
+evidence within the tool-round budget. If the check is still missing, the
+attempt stays incomplete and the edits remain saved. Layout edits that
+preserve executable code can pass with page-load checks.
+
 Verification: normal regressions use mocked inference and temporary workspaces.
 Run real-browser integration tests separately with no benchmark running:
 
@@ -881,8 +998,13 @@ force, including an explicitly chosen four. API clients can send
 clients that supply a limit without this flag retain that limit. The reader
 already applies its own coding default. Existing failed attempts are not rewritten.
 
-`page_check` becomes available after a successful HTML create/read/edit in the
-current coding run. A missing site returns the exact workspace path and guidance
+Workspace reads default to up to 4,000 characters. Set a smaller limit for a
+targeted slice and follow `next_offset` when more source is needed.
+
+Explicit site requests advertise `page_check` from the first round. Other coding
+requests advertise it after a successful site HTML create/read/edit. Execution
+requires that HTML step in the current run. Browser corrections append check
+findings while preserving the prompt prefix for cache reuse. A missing site returns the exact workspace path and guidance
 to create it first, without reserving unrelated nonexistent site names as failed
 checks. `site="sites/name"` is accepted as an alias of `site="name"`. A full relative
 `path="sites/name/index.html"` also identifies the site without a separate
@@ -898,6 +1020,93 @@ are rejected with a specific reason, preserving existing context and originals.
 Compaction request/response and terminal outcomes have their own diagnostic trace.
 
 Site validation additionally allows up to two focused corrections for distinct
-failed check states within the original tool-round limit. An early final answer
-with genuine browser findings receives those findings and an instruction to edit
-and recheck; repeated unchanged states do not trigger unlimited recovery.
+failed check states within the original tool-round limit. Failed actions report
+the selector and any available evidence about what intercepted the click.
+Identical checks on the same snapshot are skipped. Different viewports or
+actions can still be checked. Requests covering mobile and desktop require
+passes at both sizes on the final version of the same page. Reported behavior
+failures require a passing interaction followed by an assertion.
+
+## HTTP API and generation recovery
+
+The [OpenAPI contract](openapi.yaml) lists the available routes. Use `Authorization:
+Bearer TOKEN` when token authentication is enabled, or send the UTF-8 token
+encoded as base64 in `X-Ollama-Token`. The encoded header takes precedence.
+API calls return a server-assigned `X-Request-ID`. JSON errors include `error`,
+`code`, and `request_id`. A generation error or cancellation carries the
+accepting request's ID in its event data.
+
+To send a turn to an existing chat on a server with authentication disabled:
+
+```sh
+curl -iN http://localhost:8080/api/chats/my-chat/messages \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: example-send-1' \
+  -d '{"message":"Summarize our conversation."}'
+```
+
+Capture `X-Generation-ID` from the response headers. The HTTP 200 response
+streams UTF-8 newline-delimited JSON. Each numbered event has `id`, `type`,
+and `data`. Append `content` and `thinking` chunks in order. Heartbeats have
+no ID and keep the connection alive. Status, tool, and context events carry
+progress information. `context_required` contains the ID to send to
+`POST /api/chats/my-chat/context` when approving an expansion.
+`done`, `cancelled`, and `error` terminate the stream. Check
+`data.success` and `data.persisted` for the outcome and saved-attempt status.
+
+If the connection drops before the headers arrive, repeat the same POST with
+the same JSON body and idempotency key. After receiving the generation ID,
+resume after the last numbered event your client has already processed:
+
+```sh
+curl -iN 'http://localhost:8080/api/chats/my-chat/generation/GENERATION_ID?after=5'
+```
+
+A key belongs to one chat and one submission. Reusing it with different JSON
+returns HTTP 409 and `idempotency_conflict`. Rejections before acceptance,
+including a busy chat, leave the key available. Use a new key for each
+intentional new send, Retry, or edit. Keys associated with saved attempts are
+retained until the attempt or chat is deleted.
+
+Replay covers the latest generation per chat while the web process is running,
+for up to one hour after it finishes. If the original replay is gone, a
+duplicate POST returns HTTP 409 with `generation_replay_unavailable`,
+the generation ID, and `chat_url`. A resume GET for an unavailable buffer
+returns HTTP 404 with the same error code. Reload the chat and match the
+generation ID to the saved turn's `generation_id`. If it was interrupted by a restart, use the saved attempt's
+`retry_key` and index to start a deliberate retry.
+
+## Telegram bot
+
+See the [Telegram bot README](TELEGRAM.md) for setup, conversation expiry,
+reply limits, and how the bot compares with the main web chat.
+
+## Scheduled tasks
+
+Send `/task` in a web chat or the Telegram bot for examples. A free-form command
+such as `/task Remind me to stretch in 20 minutes` asks the selected model to
+extract one task. The app validates and saves it immediately when the details
+are complete. Common English and Russian phrasing is parsed directly. If a
+recognized task is missing only its trigger, reply with the time alone, such as
+`in 20 minutes` or `через 20 минут`, within 15 minutes. Use `/task cancel draft`
+to discard it. For other clarifications, send an updated `/task` command.
+To create a task without model interpretation, send `/task WHEN | ACTION | DETAILS`. Use a future ISO timestamp with a timezone
+offset, such as `YYYY-MM-DDT09:00+04:00`, a delay such as `in 20m`, or `next-message` to trigger once
+when the next ordinary message is accepted in that conversation. Use
+`/task list` to get pending task IDs and `/task cancel ID` to cancel a task
+before its result is prepared. On a tool-capable model, a natural-language
+request can produce a command to review and send. Relative delays count from
+command submission and accept seconds (`s`), minutes (`m`), hours (`h`), or days
+(`d`), up to 365 days.
+
+Both modes support `remind` with reminder text and `weather` with a city.
+Web chat also supports `calculate` with an expression. The scheduler executes
+these actions directly. It stores schedules and recent results in SQLite under
+`.telegram/tasks.sqlite3` by default, or at `OLLAMA_TASK_DB` if configured.
+Due tasks resume when the app comes back online. Web results appear under
+**Scheduled task results** in the originating chat. Telegram results arrive
+as private bot messages.
+
+**Generation settings → Pending tasks limit** defaults to 5 and applies across
+web chats and separately to each Telegram sender. An administrator can set it
+from 0 to 50. Setting 0 stops new tasks while existing tasks finish.

@@ -26,6 +26,7 @@ Verify these settings rather than assuming they cannot change.
 
 - Check authenticated `GET /api/chats`; `generating: true` identifies active chats.
   Also check `/api/benchmarks/current` for `state=running`.
+  On builds with Telegram support, check `/api/telegram` for `generating: true`.
   Follow the configured authentication policy; never print or hardcode tokens.
 - If API access is unavailable, inspect the current web service MainPID and
   diagnostic traces whose `dialog_start.process.pid` matches it. A started run

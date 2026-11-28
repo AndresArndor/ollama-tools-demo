@@ -22,7 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 public final class MainActivity extends Activity {
-    private static final int PICK_IMAGES = 10;
+    private static final int PICK_FILES = 10;
     private CredentialStore store;
     private WebView web;
     private ProgressBar progress;
@@ -188,17 +188,50 @@ public final class MainActivity extends Activity {
     private final class Chrome extends WebChromeClient {
         @Override public void onProgressChanged(WebView view,int value){progress.setProgress(value);}
         @Override public boolean onShowFileChooser(WebView view,ValueCallback<Uri[]> callback,FileChooserParams params) {
-            if(fileCallback!=null)fileCallback.onReceiveValue(null);fileCallback=callback;
-            Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT);intent.addCategory(Intent.CATEGORY_OPENABLE);intent.setType("image/*");
-            intent.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"image/jpeg","image/png","image/webp"});intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,params.getMode()==FileChooserParams.MODE_OPEN_MULTIPLE);
-            try {startActivityForResult(Intent.createChooser(intent,"Attach images"),PICK_IMAGES);}
-            catch(ActivityNotFoundException ex){fileCallback.onReceiveValue(null);fileCallback=null;note("No image picker is available on this device.");}return true;
+            if (fileCallback != null) fileCallback.onReceiveValue(null);
+            fileCallback = callback;
+            Set<String> types = new LinkedHashSet<>();
+            for (String group : params.getAcceptTypes()) {
+                if (group == null) continue;
+                for (String entry : group.split(",")) {
+                    String type = entry.trim().toLowerCase(Locale.ROOT);
+                    if (type.startsWith(".")) {
+                        type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(type.substring(1));
+                    }
+                    if (type != null && type.matches("(?:[a-z0-9!#$&^_.+-]+|\\*)/(?:[a-z0-9!#$&^_.+-]+|\\*)")) {
+                        types.add(type);
+                    }
+                }
+            }
+
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            String primary = "*/*";
+            if (types.size() == 1) {
+                primary = types.iterator().next();
+            } else if (!types.isEmpty() && !types.contains("*/*")) {
+                String family = types.iterator().next().split("/", 2)[0] + "/";
+                if (types.stream().allMatch(type -> type.startsWith(family))) primary = family + "*";
+                if (!types.contains(primary)) {
+                    intent.putExtra(Intent.EXTRA_MIME_TYPES, types.toArray(new String[0]));
+                }
+            }
+            intent.setType(primary);
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+            try {
+                startActivityForResult(Intent.createChooser(intent, "Choose attachment"), PICK_FILES);
+            } catch (ActivityNotFoundException ex) {
+                fileCallback.onReceiveValue(null);
+                fileCallback = null;
+                note("No compatible file picker is available on this device.");
+            }
+            return true;
         }
         @Override public boolean onJsAlert(WebView v,String url,String message,JsResult result){new AlertDialog.Builder(MainActivity.this).setMessage(message).setPositiveButton("OK",(d,w)->result.confirm()).setOnCancelListener(d->result.cancel()).show();return true;}
         @Override public boolean onJsConfirm(WebView v,String url,String message,JsResult result){new AlertDialog.Builder(MainActivity.this).setMessage(message).setPositiveButton("OK",(d,w)->result.confirm()).setNegativeButton("Cancel",(d,w)->result.cancel()).setOnCancelListener(d->result.cancel()).show();return true;}
         @Override public boolean onJsPrompt(WebView v,String url,String message,String initial,JsPromptResult result){EditText field=new EditText(MainActivity.this);field.setSingleLine(true);field.setText(initial);new AlertDialog.Builder(MainActivity.this).setMessage(message).setView(field).setPositiveButton("OK",(d,w)->result.confirm(field.getText().toString())).setNegativeButton("Cancel",(d,w)->result.cancel()).setOnCancelListener(d->result.cancel()).show();return true;}
     }
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request!=PICK_IMAGES||fileCallback==null)return;List<Uri> values=new ArrayList<>();if(result==RESULT_OK&&data!=null){if(data.getClipData()!=null){for(int i=0;i<data.getClipData().getItemCount();i++)values.add(data.getClipData().getItemAt(i).getUri());}else if(data.getData()!=null)values.add(data.getData());}fileCallback.onReceiveValue(values.isEmpty()?null:values.toArray(new Uri[0]));fileCallback=null;}
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request!=PICK_FILES||fileCallback==null)return;List<Uri> values=new ArrayList<>();if(result==RESULT_OK&&data!=null){if(data.getClipData()!=null){for(int i=0;i<data.getClipData().getItemCount();i++)values.add(data.getClipData().getItemAt(i).getUri());}else if(data.getData()!=null)values.add(data.getData());}fileCallback.onReceiveValue(values.isEmpty()?null:values.toArray(new Uri[0]));fileCallback=null;}
     @Override public void onBackPressed(){if(web==null||!trusted(web.getUrl())){moveTaskToBack(true);return;}web.evaluateJavascript("(()=>{const i=document.querySelector('#image-viewer:not(.hidden) #close-image-viewer');if(i){i.click();return true;}const h=document.querySelector('aside.open');if(h){document.querySelector('.history-toggle')?.click();return true;}return false;})()",closed->{if(!"true".equals(closed))moveTaskToBack(true);});}
     @Override protected void onPause(){syncTokenThen(null);if(web!=null)web.onPause();super.onPause();}
     @Override protected void onResume(){super.onResume();if(web!=null)web.onResume();}

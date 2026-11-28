@@ -7,7 +7,7 @@ from unittest.mock import patch
 import chat_store
 import debug_log
 import main
-from tools import (calculator, list_directory, read_file,
+from tools import (calculator, ham_radio_reference, list_directory, read_file,
                    weather_forecast, wikipedia_search)
 
 
@@ -21,6 +21,29 @@ class CalculatorTests(unittest.TestCase):
 
     def test_rejects_large_exponent(self):
         self.assertFalse(calculator.execute("2 ** 1000000")["ok"])
+
+
+class HamRadioReferenceTests(unittest.TestCase):
+    def test_exact_abbreviation_lookup(self):
+        result = ham_radio_reference.execute("qrz")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["match_type"], "exact")
+        self.assertEqual(result["entries"][0]["meaning"], "Who is calling me?")
+
+    def test_multiple_terms_are_found_without_de_substring_noise(self):
+        result = ham_radio_reference.execute("CQ, QRZ, DE")
+        self.assertEqual({item["term"] for item in result["entries"]}, {"CQ", "QRZ", "DE"})
+
+    def test_empty_query_returns_bounded_starter_list(self):
+        result = ham_radio_reference.execute()
+        self.assertEqual(result["match_type"], "starter_list")
+        self.assertLessEqual(len(result["entries"]), 10)
+        self.assertIn("73", {item["term"] for item in result["entries"]})
+
+    def test_unknown_term_is_reported_without_invention(self):
+        result = ham_radio_reference.execute("ZZZZZ")
+        self.assertEqual(result["entries"], [])
+        self.assertIn("No glossary match", result["note"])
 
 
 class WeatherForecastTests(unittest.TestCase):
@@ -227,7 +250,76 @@ class HistoryAndProtocolTests(unittest.TestCase):
         router.assert_not_called()
         self.assertEqual(seen[0]["tools"], [schema])
 
-    def test_text_tool_call_recovery_is_strict(self):
+    def test_disabling_tools_blocks_routing_and_model_tool_calls(self):
+        call = {'function': {'name': 'calculator', 'arguments': {'expression': '2+2'}}}
+        history = [{'role': 'assistant', 'content': '', 'tool_calls': [call]},
+                   {'role': 'tool', 'content': '4'}]
+        reply = {'message': {'role': 'assistant', 'content': 'Direct answer', 'tool_calls': [call]}}
+        details = {}
+        with patch.object(main, 'load_tools') as loader, patch.object(main, 'plan_tool_route') as router, \
+             patch.object(main, '_ollama_chat', return_value=reply) as model:
+            result = main.run('Explain an idea', 'test', tools_disabled=True, prior_messages=history,
+                              think=False, log_enabled=False, console_output=False, run_details=details)
+        self.assertEqual(result, 'Direct answer')
+        loader.assert_not_called()
+        router.assert_not_called()
+        payload = model.call_args.args[1]
+        self.assertNotIn('tools', payload)
+        self.assertTrue(all('tool_calls' not in message and message['role'] != 'tool'
+                            for message in payload['messages']))
+        self.assertEqual(details['tools_used'], [])
+
+    def test_raw_chat_omits_instructions_and_tool_payloads(self):
+        history = [
+            {'role': 'system', 'content': 'Stored instructions'},
+            {'role': 'user', 'content': 'Earlier question'},
+            {'role': 'tool', 'content': 'Tool result'},
+            {'role': 'assistant', 'content': 'Earlier answer', 'thinking': 'Internal text'},
+        ]
+        reply = {'message': {'role': 'assistant', 'content': 'Answer'}}
+        requests_seen = []
+        def capture(_session, payload, *_args):
+            requests_seen.append({**payload, 'messages': list(payload['messages'])})
+            return reply
+        with patch.object(main, 'load_tools') as loader, patch.object(main, 'plan_tool_route') as router, \
+             patch.object(main, '_ollama_chat_once', side_effect=capture):
+            self.assertEqual(main.run('Current question', 'test', raw_mode=True, coding_mode=True,
+                prior_messages=history, think=False, log_enabled=False, console_output=False), 'Answer')
+        loader.assert_not_called()
+        router.assert_not_called()
+        payload, = requests_seen
+        self.assertNotIn('_raw_mode', payload)
+        self.assertNotIn('tools', payload)
+        self.assertEqual(payload['messages'], [
+            {'role': 'user', 'content': 'Earlier question'},
+            {'role': 'assistant', 'content': 'Earlier answer'},
+            {'role': 'user', 'content': 'Current question'},
+        ])
+
+    def test_wikipedia_retry_budget_is_per_lookup_target(self):
+        def lookup(query, **kwargs):
+            if query == 'Related':
+                return {'ok': True, 'requires_selection': False, 'matched_title': 'Related'}
+            return {'ok': False, 'error_code': 'not_found', 'original_query': query}
+
+        def call(**arguments):
+            return {'message': {'role': 'assistant', 'tool_calls': [
+                {'function': {'name': 'wikipedia_search', 'arguments': arguments}}]}}
+
+        for query, expected in (('Different title', 'completed'), ('  FIRST title  ', 'no_progress')):
+            with self.subTest(query=query):
+                details = {}
+                replies = [call(query='First title'), call(query='Related'), call(query=query, lang='ru'),
+                           {'message': {'role': 'assistant', 'content': 'The sources are limited.'}}]
+                with patch.object(main, 'load_tools', return_value=(
+                        [wikipedia_search.SCHEMA], {'wikipedia_search': lookup})), \
+                     patch.object(main, '_ollama_chat', side_effect=replies) as model:
+                    main.run('Explain this topic.', 'test', router_disabled=True, log_enabled=False,
+                             console_output=False, run_details=details)
+                self.assertEqual(details['stop_reason'], expected)
+                self.assertEqual('tools' in model.call_args.args[1], expected == 'completed')
+
+    def test_text_tool_call_recovery_accepts_only_exact_or_json_fenced_envelopes(self):
         schema = {"type": "function", "function": {"name": "calculator",
                   "parameters": {"type": "object", "properties": {
                       "expression": {"type": "string"}}, "required": ["expression"]}}}
@@ -236,9 +328,13 @@ class HistoryAndProtocolTests(unittest.TestCase):
             'name': 'calculator', 'arguments': {'expression': '2+2'}})}, schemas)
         self.assertEqual(valid['function']['name'], 'calculator')
         self.assertEqual(valid['function']['arguments'], {'expression': '2+2'})
+        fenced = main._recover_text_tool_call({'content':
+            '```json\n{"name":"calculator","arguments":{"expression":"2+2"}}\n```'}, schemas)
+        self.assertEqual(fenced['function']['arguments'], {'expression': '2+2'})
         rejected = (
             'Use this: {"name":"calculator","arguments":{"expression":"2+2"}}',
-            '```json\n{"name":"calculator","arguments":{"expression":"2+2"}}\n```',
+            'Here you go:\n```json\n{"name":"calculator","arguments":{"expression":"2+2"}}\n```',
+            '```python\n{"name":"calculator","arguments":{"expression":"2+2"}}\n```',
             '{not json}',
             json.dumps({'name': 'unknown', 'arguments': {}}),
             json.dumps({'name': 'calculator', 'arguments': {}}),
@@ -325,6 +421,16 @@ class HistoryAndProtocolTests(unittest.TestCase):
         message = main._tool_result_message({"id": "abc"}, "calculator", "{}")
         self.assertEqual(message["tool_name"], "calculator")
         self.assertEqual(message["tool_call_id"], "abc")
+
+    def test_committed_workspace_write_receipt_omits_duplicated_diff(self):
+        result = {'ok': True, 'operation': 'edit', 'path': 'game.py',
+                  'sha256': 'a' * 64, 'revision': 'rev', 'size_bytes': 100,
+                  'diff': 'very large diff contents'}
+        compact = json.loads(main._model_tool_result('workspace_files', result,
+                                                     json.dumps(result)))
+        self.assertTrue(compact['change_confirmed'])
+        self.assertEqual(compact['sha256'], 'a' * 64)
+        self.assertNotIn('diff', compact)
 
     def test_unresolved_selection_fallback_lists_candidates(self):
         answer = main._selection_request({"wikipedia_search": {

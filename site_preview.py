@@ -10,6 +10,7 @@ from flask import Flask, Response, abort, redirect
 import workspace_filesystem as workspace
 
 PREVIEW_PORT = int(os.getenv('OLLAMA_PREVIEW_PORT', '8082'))
+MOBILE_VIEWPORT_MAX_WIDTH = 720
 TYPES = {'.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript',
          '.json': 'application/json', '.svg': 'image/svg+xml', '.txt': 'text/plain'}
 NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$')

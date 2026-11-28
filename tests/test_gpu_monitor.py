@@ -37,7 +37,7 @@ class GpuTests(unittest.TestCase):
             'gpu.attention.head_count_kv':8,'gpu.attention.key_length':128}}
         tags=Mock();tags.json.return_value={'models':[{'name':'test','size':3*G}]}
         ps=Mock();ps.json.return_value={'models':[{'name':'test','size':5*G,'size_vram':5*G}]}
-        with patch.object(memory,'memory_usage',return_value={'total_bytes':16*G,'free_bytes':7*G}),patch.object(memory,'shared_gpu_memory',return_value=True),patch.object(memory.requests,'post',return_value=show),patch.object(memory.requests,'get',side_effect=[tags,ps,tags,ps]):
+        with patch.object(memory,'memory_usage',return_value={'total_bytes':16*G,'free_bytes':7*G}),patch.object(memory,'shared_gpu_memory',return_value=True),patch.object(memory.requests,'post',return_value=show),patch.object(memory.requests,'get',side_effect=[ps,tags,ps,tags]):
             large=memory.check_context_memory('test',65536,'http://local/api/chat')
             small=memory.check_context_memory('test',16384,'http://local/api/chat')
         self.assertFalse(large['allowed']);self.assertTrue(small['allowed']);self.assertTrue(small['shared_gpu_memory'])

@@ -1,8 +1,8 @@
 const $ = id => document.getElementById(id);
 const storedThinking=localStorage.getItem('ollamaLastThinking');
-const defaultGenerationSettings={temperature:0,max_output_tokens:2048,max_tool_iterations:4,timeout:600,keep_alive:'5m'};
+const defaultGenerationSettings={temperature:0,max_output_tokens:2048,max_tool_iterations:4,timeout:600,keep_alive:'15m'};
 let storedGenerationSettings={};try{storedGenerationSettings=JSON.parse(localStorage.getItem('ollamaLastGenerationSettings')||'{}');}catch(_error){}
-const state = { token: localStorage.getItem('ollamaToken') || '', lastModel: localStorage.getItem('ollamaLastModel') || '', lastThinking:['auto','on','off'].includes(storedThinking)?storedThinking:'auto', chat: null, busy: false, generating: false, lastContextUsage: null, contextLimit: 16384, contextDecision: null, attachments: [], capabilities: null, capabilityRequest: 0, hasHistoryImages: false, selectingChats: false, selectedChats: new Set(), historyChats: [], deletingChats: false };
+const state = { token: localStorage.getItem('ollamaToken') || '', lastModel: localStorage.getItem('ollamaLastModel') || '', lastThinking:storedThinking||'auto', thinkingOptions:null, chat: null, busy: false, generating: false, modelPreloading: false, preloadedModel: null, preloadedDevice: null, residentModels: [], lastContextUsage: null, contextLimit: 16384, contextDecision: null, attachments: [], capabilities: null, capabilityRequest: 0, historyMedia: [], selectingChats: false, selectedChats: new Set(), historyChats: [], deletingChats: false };
 state.lastGenerationSettings={...defaultGenerationSettings,...storedGenerationSettings};
 state.editing=null;
 state.toolIterationsExplicit=localStorage.getItem('ollamaToolIterationsExplicit')==='true';
@@ -49,7 +49,7 @@ $('setting-tool-iterations').addEventListener('input',()=>{
   state.toolIterationsExplicit=true;localStorage.setItem('ollamaToolIterationsExplicit','true');
 });
 function applyCodingRoundDefault(){
-  if($('coding-mode').checked&&!state.toolIterationsExplicit&&Number($('setting-tool-iterations').value)===4){
+  if($('coding-mode').checked&&!$('disable-tools').checked&&!state.toolIterationsExplicit&&Number($('setting-tool-iterations').value)===4){
     $('setting-tool-iterations').value=12;
   }
 }
@@ -74,17 +74,68 @@ if(!$('enable-router')){
   label.append(input,document.createTextNode(' Enable router'));
   document.querySelector('.attachment-toolbar').append(label);
 }
+if(!$('disable-tools')){
+  const label=document.createElement('label');label.className='coding-mode-control';
+  const input=document.createElement('input');input.id='disable-tools';input.type='checkbox';
+  label.append(input,document.createTextNode(' Disable tools'));
+  $('enable-router').closest('label').after(label);
+}
+const rawControl=document.createElement('label');rawControl.className='coding-mode-control hidden';
+const rawMode=document.createElement('input');rawMode.id='raw-mode';rawMode.type='checkbox';
+rawControl.append(rawMode,document.createTextNode(' Raw context'));
+rawControl.title='Send chat messages without app prompts, summaries, or tools.';
+const generationToggles=document.createElement('div');generationToggles.className='generation-toggles';
+for(const id of ['coding-mode','enable-router','disable-tools']){
+  generationToggles.append($(id).closest('label'));
+}
+generationToggles.append(rawControl);
+document.querySelector('.generation-settings-grid').after(generationToggles);
+rawMode.addEventListener('change',()=>{
+  $('disable-tools').checked=rawMode.checked;
+  updateComposer();
+});
 state.viewEpoch=0;state.streamReader=null;state.stopGeneration=null;state.historyTimer=null;
 // Replace the static model name beneath the title with the chat's selector.
 const modelControl=document.createElement('label');modelControl.className='model-control';
 modelControl.append($('model'));
+const loadModel=document.createElement('button');loadModel.id='load-model';loadModel.type='button';loadModel.textContent='Load LLM';
+loadModel.title='Preload the selected model into RAM using the selected CPU/GPU mode.';
+const mobileNewChat=document.createElement('button');
+mobileNewChat.id='mobile-new-chat';mobileNewChat.type='button';mobileNewChat.className='primary';
+mobileNewChat.textContent='+ New chat';
+const modelActions=document.createElement('div');modelActions.className='chat-model-actions';
+modelActions.append(loadModel,mobileNewChat);
 const modelRow=document.createElement('div');modelRow.className='chat-model-row';
-modelRow.append(modelControl,$('chat-meta'));
+modelRow.append(modelControl,modelActions,$('chat-meta'));
 $('chat-title').after(modelRow);
 $('model').setAttribute('aria-label','Model for this chat');
 $('model').title='Change the model for follow-up messages and Retry in this chat.';
 const modelStatus=document.createElement('span');modelStatus.id='model-status';
 modelStatus.setAttribute('role','status');modelRow.after(modelStatus);
+const preloadStatus=document.createElement('span');preloadStatus.id='preload-status';
+preloadStatus.setAttribute('role','status');modelStatus.after(preloadStatus);
+function renderLoadModelState(){
+  const selected=$('model').value;
+  const phase=state.modelPreloading?'loading':state.residentModels.includes(selected)?'loaded':'unloaded';
+  loadModel.classList.remove('model-load-unloaded','model-load-loading','model-load-loaded');
+  loadModel.classList.add(`model-load-${phase}`);
+  loadModel.setAttribute('aria-label',`${selected||'Selected model'}: ${phase}. Load LLM`);
+  loadModel.title=phase==='loaded'?`${selected} is currently resident in Ollama memory.`:
+    phase==='loading'?`Ollama is loading ${selected} into memory.`:
+    `Preload ${selected} into RAM using the selected CPU/GPU mode.`;
+}
+async function refreshModelLoadStatus(){
+  if(state.modelPreloading||state.modelUnloading||document.hidden)return;
+  try{
+    const status=await api('/api/models/preload');
+    state.preloadedModel=status.model;state.preloadedDevice=status.device;
+    state.residentModels=Array.isArray(status.resident_models)?status.resident_models:[];
+    renderLoadModelState();
+  }catch(_err){/* Keep the last known color when Ollama status cannot be checked. */}
+}
+setInterval(refreshModelLoadStatus,3000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshModelLoadStatus();});
+renderLoadModelState();
 
 const backgroundGeneration=document.createElement('button');
 backgroundGeneration.type='button';backgroundGeneration.className='background-generation hidden';
@@ -148,6 +199,8 @@ for(const control of [deviceControl,thinkingControl]){
 $('coding-mode').addEventListener('change',applyCodingRoundDefault);
 $('coding-mode').closest('label').title='Files stay inside coding_workspace. Static sites can be checked in an isolated browser. Changes persist after Stop.';
 $('enable-router').closest('label').title='Use a separate routing pass to select tools before the answer model runs.';
+$('disable-tools').closest('label').title='Answer without model tools, including the router and coding workspace.';
+$('disable-tools').addEventListener('change',updateComposer);
 $('device').options[0].textContent='CPU';
 $('device').title='CPU is the default. GPU requests offload for this generation.';
 const meterShell=document.createElement('div');meterShell.className='context-meter-shell';
@@ -156,10 +209,33 @@ const monitorTrigger=document.createElement('button');monitorTrigger.type='butto
 monitorTrigger.setAttribute('aria-label','Open live computer load dashboard');monitorTrigger.setAttribute('aria-haspopup','dialog');
 monitorTrigger.setAttribute('aria-controls','system-dashboard');monitorTrigger.setAttribute('aria-expanded','false');
 monitorTrigger.title='Open live computer load dashboard';meterShell.append(monitorTrigger);
+const mobileComposer=matchMedia('(max-width:720px)');
+function layoutRecordingControl(supportsAudio) {
+  const record=$('record-audio');
+  const mobileAudio=mobileComposer.matches&&supportsAudio;
+  inferenceControls.parentElement.classList.toggle('mobile-audio',mobileAudio);
+  const anchor=mobileAudio?inferenceControls:$('cancel-recording');
+  if(record.nextElementSibling!==anchor)anchor.before(record);
+}
+function layoutComposer(){
+  if(mobileComposer.matches){
+    document.querySelector('.generation-settings-grid').append(deviceControl);
+    $('send').after(meterShell);
+    modelControl.before(loadModel);
+    modelControl.after(mobileNewChat);
+  }else{
+    inferenceControls.prepend(deviceControl);
+    $('stop').before(meterShell);
+    modelActions.append(loadModel,mobileNewChat);
+  }
+  layoutRecordingControl(state.capabilities?.includes('audio'));
+}
+mobileComposer.addEventListener('change',layoutComposer);
+layoutComposer();
 const systemPanel=document.createElement('section');systemPanel.id='system-dashboard';systemPanel.className='system-dashboard hidden';
 systemPanel.setAttribute('role','dialog');systemPanel.setAttribute('aria-modal','false');systemPanel.setAttribute('aria-labelledby','system-heading');
 systemPanel.innerHTML=`
-  <header class="system-heading"><div><h2 id="system-heading">Computer load</h2><span>Server computer · updates about once a second</span></div><button id="system-close" type="button" aria-label="Close computer load dashboard">×</button></header>
+  <header class="system-heading"><div><h2 id="system-heading">Computer load</h2><span id="system-subtitle">Server computer · updates about once a second</span></div><div class="system-heading-actions"><button id="benchmark-view" type="button" aria-controls="benchmark-panel" aria-expanded="false">Benchmarks</button><button id="system-close" type="button" aria-label="Close computer load dashboard">×</button></div></header>
   <div id="system-status" class="system-status" role="status">Connecting…</div>
   <div class="system-grid">
     <section class="system-card"><h3>CPU</h3><strong id="system-cpu">Warming up…</strong><div class="system-gauge"><i id="system-cpu-fill"></i></div><div id="system-cores" class="system-cores"></div><p id="system-cpu-detail"></p><svg id="system-cpu-history" viewBox="0 0 240 36" preserveAspectRatio="none" aria-label="Recent CPU activity"><polyline fill="none" stroke="#87cbb2" stroke-width="2"/></svg></section>
@@ -170,13 +246,56 @@ systemPanel.innerHTML=`
     <section class="system-card"><h3>Temperature</h3><strong id="system-temperature">—</strong><p id="system-temperature-detail"></p></section>
     <section class="system-card"><h3>App disk space</h3><strong id="system-storage">—</strong><p id="system-disk-detail"></p></section>
     <section class="system-card"><h3>Network</h3><div id="system-network"></div><p id="system-pressure"></p></section>
-    <section class="system-card system-model-card"><h3>CPU / GPU benchmark</h3><p>Tests the selected model with identical short text prompts, 4K context and 3 trials per mode. New generations wait until it ends. Keep other Ollama clients idle.</p><div class="benchmark-actions"><button id="benchmark-start" type="button">Benchmark selected model</button><button id="benchmark-stop" type="button" class="hidden">Cancel benchmark</button></div><p id="benchmark-status" role="status">Not running.</p><div id="benchmark-results"></div></section>
+    <section class="system-card system-model-card"><h3>Telegram bot usage</h3>
+      <strong id="system-telegram-active">—</strong> active users
+      <div class="system-gauge" aria-hidden="true"><i id="system-telegram-active-fill"></i></div>
+      <p><strong id="system-telegram-queue">—</strong> <span id="system-telegram-queue-label">messages are in the queue</span></p>
+      <p id="system-telegram-detail"></p>
+      <table class="system-telegram-table">
+        <thead><tr><th scope="col">Period</th><th scope="col">Connections</th><th scope="col">Unique users</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">All time</th><td id="telegram-connections-all_time">—</td><td id="telegram-unique-all_time">—</td></tr>
+          <tr><th scope="row">This month</th><td id="telegram-connections-month">—</td><td id="telegram-unique-month">—</td></tr>
+          <tr><th scope="row">This week</th><td id="telegram-connections-week">—</td><td id="telegram-unique-week">—</td></tr>
+          <tr><th scope="row">Today</th><td id="telegram-connections-day">—</td><td id="telegram-unique-day">—</td></tr>
+          <tr><th scope="row">This hour</th><td id="telegram-connections-hour">—</td><td id="telegram-unique-hour">—</td></tr>
+        </tbody>
+      </table>
+    </section>
     <section class="system-card system-model-card"><h3>Ollama models</h3><div id="system-models">Connecting…</div><p id="system-requests"></p></section>
-  </div>`;
+  </div>
+  <section id="benchmark-panel" class="benchmark-panel hidden" aria-label="Benchmarks">
+    <fieldset><legend>Models to compare</legend><div id="benchmark-models">Loading models…</div></fieldset>
+    <p>Speed runs first on CPU and GPU. Reasoning, fact-checking, self-correction, tool use, image recognition, and voice recognition run on CPU.</p>
+    <label><input id="benchmark-new-only" type="checkbox"> Run only the new cases</label>
+    <div class="benchmark-actions">
+      <button id="benchmark-start" type="button" disabled>Run benchmark suite</button>
+      <button id="benchmark-stop" type="button" class="hidden">Cancel benchmark</button>
+      <button id="benchmark-download" type="button" class="hidden">Download report</button>
+    </div>
+    <p id="benchmark-status" role="status">Not running.</p>
+    <p id="benchmark-version" class="hidden"></p>
+    <div id="benchmark-results"></div>
+  </section>`;
 document.body.append(systemPanel);
 state.benchmarkRunning=false;state.benchmarkTimer=null;state.benchmarkId=null;
 const systemMonitor={open:false,timer:null,controller:null,epoch:0,history:[],updated:null};
 function systemText(id,text){$(id).textContent=text;}
+function renderTelegramUsage(usage){
+  const count=value=>Number.isInteger(value)?value.toLocaleString():'—';
+  systemText('system-telegram-active',count(usage?.active_users));
+  systemText('system-telegram-queue',count(usage?.queued_messages));
+  systemText('system-telegram-queue-label',usage?.queued_messages===1?'message is in the queue':'messages are in the queue');
+  systemGauge('system-telegram-active-fill',usage?.active_users,usage?.periods?.all_time?.unique_users??0);
+  systemText('system-telegram-detail',usage
+    ?`Active in the last ${usage.idle_minutes} min · A connection starts after inactivity · Server local time`
+    :'Telegram usage unavailable.');
+  for(const period of ['all_time','month','week','day','hour']){
+    const totals=usage?.periods?.[period];
+    systemText(`telegram-connections-${period}`,count(totals?.connections));
+    systemText(`telegram-unique-${period}`,count(totals?.unique_users));
+  }
+}
 function systemBytes(value){
   if(typeof value!=='number'||!Number.isFinite(value))return '—';
   if(value>=1073741824)return `${(value/1073741824).toFixed(2)} GiB`;
@@ -191,7 +310,12 @@ function systemGauge(id,used,total=100){
   $(id).style.width=`${value}%`;$(id).style.background=value>90?'#e98786':value>70?'#d7bd73':'#87cbb2';
 }
 function renderSystemMetrics(data){
-  if(data.benchmark)renderBenchmark(data.benchmark,data.active_requests);
+  benchmarkView.activeRequests=(data.active_requests||0)+(data.telegram_generating?1:0);
+  if(data.benchmark?.compact){
+    updateBenchmarkControls();
+    if(data.benchmark.id!==benchmarkView.job.id||data.benchmark.state!==benchmarkView.job.state)refreshBenchmark();
+  }else if(data.benchmark)renderBenchmark(data.benchmark);
+  else updateBenchmarkControls();
   const cpu=data.cpu||{},memory=data.memory||{},disk=data.disk_space||{};
   systemText('system-cpu',systemPercent(cpu.busy_percent));systemGauge('system-cpu-fill',cpu.busy_percent);
   $('system-cores').replaceChildren();
@@ -245,30 +369,284 @@ function renderSystemMetrics(data){
     row.append(detail);$('system-models').append(row);
   }
   systemText('system-requests',`Active requests ${data.active_requests??'—'} · Waiting for context ${data.waiting_for_context??'—'} · Model allocation is not GPU utilization.`);
+  renderTelegramUsage(data.telegram_usage);
   systemMonitor.updated=data.timestamp;
   systemText('system-status',`Live · updated ${new Date(data.timestamp).toLocaleTimeString()}${cpu.busy_percent==null?' · CPU rate needs a second sample':''}`);
   systemPanel.classList.remove('stale');
 }
-function renderBenchmark(job,activeRequests=0){
-  state.benchmarkRunning=job.state==='running';state.benchmarkId=job.id||null;state.benchmarkModel=job.configuration?.model;
-  updateBackgroundGeneration();
-  $('benchmark-start').disabled=state.benchmarkRunning||state.busy||activeRequests>0||!$('model').value;
+const benchmarkView={open:false,models:[],choices:new Map(),version:null,job:{state:'idle'},
+  activeRequests:0,starting:false,loading:false,graphKey:null,cases:{}};
+const benchmarkGraphs=[
+  ['speed','Generation speed','tokens/s'],
+  ['reasoning','Reasoning precision','%'],
+  ['fact_checking','Fact-checking with sources','%'],
+  ['self_correction','Self-correction','%'],
+  ['agentic','Fixture tool tasks','%'],
+  ['image','Image recognition','%'],
+  ['audio','Voice recognition','%'],
+];
+const benchmarkCapabilities={agentic:'tools',image:'vision',audio:'audio'};
+function chosenBenchmarkModels(){
+  return benchmarkView.models.filter(model=>benchmarkView.choices.get(model.name)).map(model=>model.name);
+}
+function updateBenchmarkControls(){
+  $('benchmark-start').disabled=state.benchmarkRunning||benchmarkView.starting||state.busy||
+    benchmarkView.activeRequests>0||!chosenBenchmarkModels().length;
+  $('benchmark-new-only').disabled=state.benchmarkRunning||benchmarkView.starting;
   $('benchmark-stop').classList.toggle('hidden',!state.benchmarkRunning);
-  const model=job.configuration?.model;
-  systemText('benchmark-status',job.state==='idle'?'Not running.':`${model||''} · ${job.message||job.state}`);
-  $('benchmark-results').replaceChildren();
-  const summary=job.report?.summary;
-  if(summary){
-    for(const mode of ['cpu','gpu']){
-      const row=summary[mode],p=document.createElement('p');
-      p.textContent=`${mode.toUpperCase()}: ${row?.generation_tokens_per_second?.toFixed(2)??'—'} tokens/s · ${row?.runs||0} trials · first token ${row?.first_token_seconds?.toFixed(2)??'—'} s`;
-      $('benchmark-results').append(p);
-    }
-    if(job.state==='complete'&&summary.gpu_speedup){
-      const p=document.createElement('p');p.textContent=`GPU / CPU speed: ${summary.gpu_speedup.toFixed(2)}×. ${summary.scope}`;$('benchmark-results').append(p);
-    }
-    if(job.report_file){const p=document.createElement('p');p.textContent=`Saved: benchmark_results/${job.report_file}`;$('benchmark-results').append(p);}
+  $('benchmark-download').classList.toggle('hidden',!benchmarkView.job.report);
+  $('benchmark-models').querySelectorAll('input').forEach(input=>{input.disabled=state.benchmarkRunning||benchmarkView.starting;});
+}
+async function loadBenchmarkModels(){
+  if(benchmarkView.loading)return;
+  benchmarkView.loading=true;
+  try{
+    const {models,version,cases}=await api('/api/benchmarks/models');
+    benchmarkView.models=models;benchmarkView.version=version;benchmarkView.cases=cases||{};
+    benchmarkView.graphKey=null;
+    $('benchmark-models').replaceChildren(...models.map(model=>{
+      if(!benchmarkView.choices.has(model.name))benchmarkView.choices.set(model.name,true);
+      const label=document.createElement('label'),input=document.createElement('input');
+      input.type='checkbox';input.checked=benchmarkView.choices.get(model.name);
+      input.onchange=()=>{benchmarkView.choices.set(model.name,input.checked);updateBenchmarkControls();};
+      label.append(input,document.createTextNode(model.name));return label;
+    }));
+    if(!models.length)systemText('benchmark-models','No eligible installed models.');
+    renderBenchmarkGraphs();
+  }catch(err){systemText('benchmark-models',err.message);}
+  finally{benchmarkView.loading=false;updateBenchmarkControls();}
+}
+function benchmarkComparison(job){
+  if(job.report?.comparisons)return job.report.comparisons;
+  if(job.comparisons)return job.comparisons;
+  const model=job.configuration?.model, summary=job.report?.summary;
+  return model&&summary?{[model]:{speed:{status:job.state,summary,samples:job.report.samples,
+                                      warmups:job.report.warmups,notes:job.report.notes}}}:{};
+}
+function benchmarkBar(label,value,scale,unit,mode,count){
+  const row=document.createElement('div');row.className='benchmark-bar-row';
+  const name=document.createElement('span');name.textContent=label;
+  const gauge=document.createElement('span');gauge.className='benchmark-bar';
+  if(Number.isFinite(value)){
+    const fill=document.createElement('i');fill.className=mode||'score';
+    fill.style.width=`${Math.min(100,100*value/scale)}%`;gauge.append(fill);
   }
+  const metric=document.createElement('span');
+  metric.textContent=Number.isFinite(value)?`${value.toFixed(unit==='%'?0:2)} ${unit}`:'Unavailable';
+  if(count){
+    const passed=document.createElement('small');passed.className='benchmark-passed-count';
+    passed.textContent=count;
+    metric.append(passed);
+  }
+  row.append(name,gauge,metric);return row;
+}
+function benchmarkPassCount(details,key){
+  const cases=details?.cases||[];
+  const errors=cases.filter(test=>test.error).length;
+  let count;
+  if(key==='audio'&&cases.length){
+    const exact=cases.filter(test=>!test.error&&test.word_errors===0).length;
+    count=exact+'/'+cases.length+' exact clips';
+  }else if(Number.isInteger(details?.passed)&&Number.isInteger(details?.total)){
+    count=details.passed+'/'+details.total+' passed';
+  }else if(cases.length&&errors===cases.length){
+    count='0/'+cases.length+' passed';
+  }
+  return [count,errors?errors+' request '+(errors===1?'error':'errors'):null].filter(Boolean).join(' · ');
+}
+function benchmarkCaseField(target,label,value){
+  if(value===undefined||value===null||value==='')return;
+  const term=document.createElement('dt'),body=document.createElement('dd');
+  term.textContent=label;
+  body.textContent=typeof value==='object'?Object.entries(value).map(([key,text])=>key+': '+text).join('\n'):String(value);
+  target.append(term,body);
+}
+function benchmarkCaseWhy(test,definition){
+  if(test.error){
+    return [test.error_detail||'The request ended before an answer could be graded.', 'Recorded error: '+test.error+'.'];
+  }
+  if(Number.isInteger(test.word_errors)){
+    return [test.word_errors===0?'The transcript matched every reference word.':
+      test.word_errors+' word edits were needed to match '+test.reference_words+' reference words.'];
+  }
+  if(test.correct)return ['The response passed every required check.'];
+  const reasons=[];
+  if(test.reason==='tool_round_limit')reasons.push('The model reached the tool-call limit without completing the task.');
+  if(test.answer===null&&!test.reason)reasons.push(test.recorded_output
+    ?'The response could not be read in the required answer format.':'No usable final answer was recorded.');
+  for(const [key,passed] of Object.entries(test.checks||{})){
+    if(passed)continue;
+    if(key==='evidence'){
+      const sourceIds=value=>String(value??'').replace(/[\[\]]/g,'').split(',').map(value=>value.trim().toLowerCase()).sort().join(',');
+      const actual=test.answer?.evidence,expected=(test.expected||definition.expected)?.evidence;
+      reasons.push(actual&&expected&&sourceIds(actual)===sourceIds(expected)
+        ?'The source IDs match, but the citation format failed the exact check.'
+        :'The supporting source IDs did not match the required set.');
+    }else if(key==='verdict')reasons.push('The verdict did not match what the supplied records establish.');
+    else if(key==='decision')reasons.push('The model made the wrong choice about keeping or revising the earlier answer.');
+    else if(key==='answer'&&test.answer!==null)reasons.push('The answer field did not match the expected value exactly.');
+    else if(key==='tool calls')reasons.push('The recorded tool calls did not match the required calls.');
+    else if(key==='tool order')reasons.push('The dependent tool calls did not happen in the required rounds.');
+  }
+  if(Array.isArray(test.tool_trace)&&Array.isArray(definition.required_tools)&&!test.checks){
+    const actual=[...test.tool_trace].sort(),required=[...definition.required_tools].sort();
+    if(JSON.stringify(actual)!==JSON.stringify(required))reasons.push('The recorded tool calls did not match the required calls.');
+    else if(!reasons.length&&definition.dependencies?.length)
+      reasons.push('The saved trace does not show the separate rounds needed to verify tool order.');
+  }
+  if(!reasons.length)reasons.push('The recorded answer did not match the reference answer.');
+  return reasons;
+}
+function benchmarkFixturePreview(box,target,filename){
+  if(!/^[a-z0-9-]+\.(png|wav)$/.test(filename||''))return;
+  const preview=document.createElement('div');preview.className='benchmark-fixture-preview';
+  target.append(preview);
+  async function load(){
+    if(!box.open)return;
+    box.removeEventListener('toggle',load);
+    try{
+      const response=await fetch('/api/benchmarks/fixtures/'+encodeURIComponent(filename),{headers:authHeaders()});
+      if(!response.ok)throw new Error('Fixture unavailable.');
+      const reader=new FileReader();
+      reader.onload=()=>{
+        const audio=filename.endsWith('.wav'),media=document.createElement(audio?'audio':'img');
+        if(audio)media.controls=true;
+        else media.alt='Benchmark image for '+filename;
+        media.src=reader.result;preview.replaceChildren(media);
+      };
+      reader.onerror=()=>{preview.textContent='Fixture preview unavailable.';};
+      reader.readAsDataURL(await response.blob());
+    }catch{preview.textContent='Fixture preview unavailable.';}
+  }
+  box.addEventListener('toggle',load);
+}
+function benchmarkCase(test,key){
+  const definition=test.definition||benchmarkView.cases[key]?.[test.id]||{};
+  const box=document.createElement('details');box.className='benchmark-case';
+  const title=document.createElement('summary');
+  const outcome=test.error?'Request error':typeof test.correct==='boolean'?(test.correct?'Pass':'Miss'):
+    test.word_errors===0?'Exact transcript':Number.isInteger(test.word_errors)?test.word_errors+' word errors':'No result';
+  const name=String(test.id).replaceAll('-',' ');
+  title.textContent=name.charAt(0).toUpperCase()+name.slice(1)+' · '+outcome;
+  const columns=document.createElement('div');columns.className='benchmark-case-columns';
+  const prompt=document.createElement('dl'),result=document.createElement('dl');
+  benchmarkCaseField(prompt,'Test',definition.prompt||'The description was not saved for this case.');
+  benchmarkCaseField(prompt,'Fixture',definition.fixture);
+  benchmarkCaseField(prompt,'Previous answer',definition.previous_answer);
+  benchmarkCaseField(prompt,'Feedback',definition.feedback);
+  benchmarkCaseField(prompt,'Expected result',test.expected??definition.expected);
+  if(Array.isArray(definition.required_tools)){
+    benchmarkCaseField(prompt,'Required tool calls',definition.required_tools.join(', ')||'None');
+    benchmarkCaseField(prompt,'Required dependency order',definition.dependencies?.map(pair=>pair.join(' → ')).join(', '));
+  }
+  benchmarkCaseField(result,'Recorded answer',test.answer);
+  benchmarkCaseField(result,'Recorded output',test.recorded_output);
+  if(Array.isArray(test.tool_trace))benchmarkCaseField(result,'Tool calls made',test.tool_trace.join(' → ')||'None');
+  benchmarkCaseField(result,'Why it scored this way',benchmarkCaseWhy(test,definition).join('\n'));
+  const testColumn=document.createElement('div');testColumn.append(prompt);
+  benchmarkFixturePreview(box,testColumn,definition.fixture);
+  columns.append(testColumn,result);box.append(title,columns);
+  return box;
+}
+function benchmarkDetails(details,unit,key){
+  const box=document.createElement('details'),title=document.createElement('summary');title.textContent='Details';box.append(title);
+  if(unit==='tokens/s'){
+    for(const mode of ['cpu','gpu']){
+      const summary=details.summary?.[mode],line=document.createElement('p');
+      const fmt=(n,digits=2)=>Number.isFinite(n)?n.toFixed(digits):'—';
+      line.textContent=`${mode.toUpperCase()} · ${summary?.runs||0} measured trials · prompt ${fmt(summary?.prompt_tokens_per_second)} tokens/s · first token ${fmt(summary?.first_token_seconds)} s · total ${fmt(summary?.wall_seconds)} s`;
+      const measured=(details.samples||[]).filter(sample=>sample.mode===mode&&sample.verified);
+      const placement=measured.at(-1)?.placement;
+      if(Number.isFinite(placement?.gpu_allocation_fraction))
+        line.textContent+=` · ${(placement.gpu_allocation_fraction*100).toFixed(0)}% GPU allocation`;
+      if(details.errors?.[mode])line.textContent+=` · ${details.errors[mode]}`;
+      box.append(line);
+    }
+    if(Number.isFinite(details.summary?.gpu_speedup)){
+      const line=document.createElement('p');line.textContent=`GPU / CPU: ${details.summary.gpu_speedup.toFixed(2)}×`;box.append(line);
+    }
+  }else{
+    if(Number.isFinite(details.word_error_rate)){
+      const line=document.createElement('p');line.textContent=`Word error rate: ${(details.word_error_rate*100).toFixed(1)}%`;box.append(line);
+    }
+    for(const test of details.cases||[])box.append(benchmarkCase(test,key));
+  }
+  return box;
+}
+function renderBenchmarkGraphs(){
+  if(!benchmarkView.open)return;
+  const job=benchmarkView.job,current=benchmarkComparison(job);
+  const comparisons={...current};
+  const previous=job.previous_results||{};
+  for(const [model,rows] of Object.entries(previous)){
+    comparisons[model]={...comparisons[model]};
+    for(const [key,source] of Object.entries(rows)){
+      if(!comparisons[model][key]||comparisons[model][key].status==='skipped'){
+        comparisons[model][key]={...source.result,previousSource:source};
+      }
+    }
+  }
+  const reportVersion=job.report?.suite_version, availableVersion=benchmarkView.version;
+  const versionLabel=$('benchmark-version');
+  versionLabel.textContent=reportVersion&&availableVersion&&reportVersion!==availableVersion
+    ?'Showing '+reportVersion+' results. The '+availableVersion+' suite is ready to run.'
+    :reportVersion?'Suite '+reportVersion+(job.configuration?.new_only?' · New cases only':''):'';
+  versionLabel.classList.toggle('hidden',!versionLabel.textContent);
+  const names=[...new Set([...benchmarkView.models.map(model=>model.name),...Object.keys(comparisons)])];
+  const graphKey=JSON.stringify([job.state,comparisons,benchmarkView.models]);
+  if(graphKey===benchmarkView.graphKey)return;
+  benchmarkView.graphKey=graphKey;
+  const results=$('benchmark-results');results.replaceChildren();
+  if(!names.length)return;
+  for(const [key,title,unit] of benchmarkGraphs){
+    const graph=document.createElement('section');graph.className='system-card benchmark-graph';
+    const heading=document.createElement('h3');heading.textContent=title;graph.append(heading);
+    if(key==='audio'){
+      const note=document.createElement('p');note.textContent='English and Russian synthetic speech, with clean and noisy samples. Score is based on word error rate.';graph.append(note);
+    }
+    const scale=key==='speed'?Math.max(1,...names.flatMap(name=>['cpu','gpu'].map(mode=>
+      comparisons[name]?.speed?.summary?.[mode]?.generation_tokens_per_second||0))):100;
+    for(const name of names){
+      const row=document.createElement('div');row.className='benchmark-model-row';
+      const label=document.createElement('b');label.textContent=name;row.append(label);
+      const details=Object.hasOwn(comparisons,name)?comparisons[name][key]:undefined;
+      const model=benchmarkView.models.find(candidate=>candidate.name===name);
+      const required=benchmarkCapabilities[key];
+      if(details?.previousSource){
+        const source=details.previousSource,label=document.createElement('p');
+        const date=source.completed_at?new Date(source.completed_at).toLocaleDateString():null;
+        label.textContent=['Previous run',source.version,date].filter(Boolean).join(' · ');
+        label.title=source.report_id;row.append(label);
+      }
+      if(key==='speed'&&details?.summary){
+        for(const mode of ['cpu','gpu'])
+          row.append(benchmarkBar(mode.toUpperCase(),details.summary[mode]?.generation_tokens_per_second,scale,unit,mode));
+        row.append(benchmarkDetails(details,unit,key));
+      }else if(Number.isFinite(details?.score)){
+        row.append(benchmarkBar('Score',details.score,scale,unit,null,benchmarkPassCount(details,key)));
+        row.append(benchmarkDetails(details,unit,key));
+      }else{
+        const status=document.createElement('p');
+        status.textContent=(details?.status==='unsupported'||(!details&&required&&Array.isArray(model?.capabilities)&&!model.capabilities.includes(required)))
+          ?'Unsupported by model':details?.status==='unavailable'?(details.reason||'Unavailable'):
+            details?.status==='failed'?'Benchmark failed':details?.status==='skipped'?'Skipped in this run':'No result yet';
+        row.append(status);
+        const count=benchmarkPassCount(details,key);
+        if(count){const line=document.createElement('small');line.className='benchmark-passed-count';line.textContent=count;row.append(line);}
+        if(details?.cases?.length)row.append(benchmarkDetails(details,unit,key));
+      }
+      graph.append(row);
+    }
+    results.append(graph);
+  }
+}
+function renderBenchmark(job){
+  benchmarkView.job=job;
+  state.benchmarkRunning=job.state==='running';state.benchmarkId=job.id||null;state.benchmarkModel=job.configuration?.model||(job.configuration?.models?job.configuration.models.length+' models':null);
+  updateBackgroundGeneration();updateBenchmarkControls();
+  const model=job.configuration?.model;
+  systemText('benchmark-status',job.state==='idle'?'Not running.':`${model?model+' · ':''}${job.message||job.state}`);
+  renderBenchmarkGraphs();
   clearTimeout(state.benchmarkTimer);
   if(state.benchmarkRunning)state.benchmarkTimer=setTimeout(refreshBenchmark,2000);
   updateComposer();
@@ -277,10 +655,33 @@ async function refreshBenchmark(){
   try{renderBenchmark(await api('/api/benchmarks/current'));}
   catch(err){if(state.benchmarkRunning){systemText('benchmark-status',`Cannot refresh benchmark: ${err.message}`);state.benchmarkTimer=setTimeout(refreshBenchmark,3000);}}
 }
+$('benchmark-view').onclick=()=>{
+  benchmarkView.open=!benchmarkView.open;
+  const open=benchmarkView.open;
+  $('benchmark-panel').classList.toggle('hidden',!open);
+  $('system-status').classList.toggle('hidden',open);
+  systemPanel.querySelector('.system-grid').classList.toggle('hidden',open);
+  $('benchmark-view').setAttribute('aria-expanded',String(open));
+  $('benchmark-view').textContent=open?'Computer load':'Benchmarks';
+  systemText('system-heading',open?'Benchmarks':'Computer load');
+  $('system-subtitle').classList.toggle('hidden',open);
+  systemPanel.scrollTop=0;
+  if(open){loadBenchmarkModels();refreshBenchmark();renderBenchmarkGraphs();}
+};
 $('benchmark-start').onclick=async()=>{
-  $('benchmark-start').disabled=true;
-  try{renderBenchmark(await api('/api/benchmarks',{method:'POST',body:JSON.stringify({model:$('model').value,context_tokens:4096,tokens:64,repeats:3})}));}
-  catch(err){systemText('benchmark-status',err.message);$('benchmark-start').disabled=state.busy||state.benchmarkRunning;}
+  const models=chosenBenchmarkModels();
+  if(!models.length||benchmarkView.starting||state.benchmarkRunning)return;
+  benchmarkView.starting=true;updateBenchmarkControls();
+  try{renderBenchmark(await api('/api/benchmarks',{method:'POST',body:JSON.stringify({models,new_only:$('benchmark-new-only').checked})}));}
+  catch(err){systemText('benchmark-status',err.message);}
+  finally{benchmarkView.starting=false;updateBenchmarkControls();}
+};
+$('benchmark-download').onclick=()=>{
+  const job=benchmarkView.job;
+  if(!job.report)return;
+  const url=URL.createObjectURL(new Blob([JSON.stringify(job.report,null,2)],{type:'application/json'}));
+  const link=document.createElement('a');link.href=url;link.download=job.report_file||'benchmark-report.json';link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
 };
 $('benchmark-stop').onclick=async()=>{
   $('benchmark-stop').disabled=true;
@@ -345,43 +746,89 @@ function imageError(text) {
   if(!text){$('image-errors').textContent='';return;}
   $('image-errors').textContent+=($('image-errors').textContent?'\n':'')+text;
 }
+function mediaCapability(item) {
+  return item.mime_type === 'audio/wav' ? 'audio' : 'vision';
+}
+function unsupportedMedia(items) {
+  return items.some(item=>!state.capabilities?.includes(mediaCapability(item)));
+}
+let audioRecording=null;
+const recordingLimit=30;
+
+function attachmentSlots() {
+  return state.attachments.reduce((total,item)=>total+(item.slots||1),0);
+}
+function renderRecordingControls(supportsAudio,blocked) {
+  const phase=audioRecording?.phase;
+  const unavailable=!state.chat||blocked||state.deletingChats||!!state.editing;
+  const record=$('record-audio');
+  record.classList.toggle('hidden',!supportsAudio);
+  layoutRecordingControl(supportsAudio);
+  const recording=phase==='recording';
+  record.disabled=phase?!recording:unavailable;
+  record.textContent=recording?'Stop recording':'Record audio';
+  record.classList.toggle('recording-active',recording);
+  const status={
+    requesting:'Waiting for microphone permission…',recording:'Recording',
+    stopping:'Preparing voice clip…'
+  }[phase]||'';
+  $('cancel-recording').classList.toggle('hidden',!phase);
+  $('recording-status').classList.toggle('hidden',!status);
+  if($('recording-status').textContent!==status)$('recording-status').textContent=status;
+  $('recording-time').classList.toggle('hidden',!recording);
+}
+
 function updateComposer() {
   renderGenerationControls();
-  const blocked=state.busy||state.benchmarkRunning||state.modelSaving;
-  $('coding-mode').disabled=blocked||!state.codingAvailable;
-  $('enable-router').disabled=blocked;
-  document.querySelectorAll('#generation-settings input').forEach(input=>input.disabled=blocked);
-  const pending=state.attachments.some(a=>a.loading);
-  $('model').disabled=blocked;
+  renderLoadModelState();
+  const blocked=state.busy||state.benchmarkRunning||state.modelSaving||state.modelPreloading||state.modelUnloading;
+  const toolsDisabled=$('disable-tools').checked;
+  rawMode.disabled=blocked||!state.rawModeAvailable;
+  $('disable-tools').disabled=blocked||rawMode.checked||!state.toolsDisableAvailable;
+  $('coding-mode').disabled=blocked||toolsDisabled||!state.codingAvailable;
+  $('enable-router').disabled=blocked||toolsDisabled;
+  document.querySelectorAll('.generation-settings-grid input').forEach(input=>input.disabled=blocked);
+  const pending=!!audioRecording||state.attachments.some(a=>a.loading);
+  $('model').disabled=blocked||!!audioRecording;
+  loadModel.disabled=blocked||!!audioRecording||!$('model').value;
+  $('unload-models').disabled=blocked;
   const supportsImages=state.capabilities?.includes('vision')===true;
+  const supportsAudio=state.capabilities?.includes('audio')===true;
+  document.querySelector('.attachment-toolbar').classList.toggle('hidden',!supportsImages&&!supportsAudio);
+  $('attach-audio').classList.toggle('hidden',!supportsAudio);
+  renderRecordingControls(supportsAudio,blocked);
+  $('attach-video').classList.toggle('hidden',!supportsImages);
   $('attach-images').classList.toggle('hidden',!supportsImages);
   $('show-image-link').classList.toggle('hidden',!supportsImages);
   $('image-capability').classList.toggle('hidden',!supportsImages);
   if(!supportsImages)$('image-link-row').classList.add('hidden');
-  const unsupported=(state.attachments.length||state.hasHistoryImages) && !state.capabilities?.includes('vision');
+  const unsupported=unsupportedMedia([...state.historyMedia,...state.attachments,...(state.editing?.attachments||[])]);
   $('send').disabled=!state.chat||blocked||state.deletingChats||pending||!!unsupported;
-  for(const id of ['attach-images','show-image-link','add-image-link']) $(id).disabled=!state.chat||blocked||state.deletingChats||!!state.editing;
+  for(const id of ['attach-images','show-image-link','add-image-link','attach-audio','attach-video']) $(id).disabled=!state.chat||blocked||state.deletingChats||!!state.editing||!!audioRecording;
   $('image-url').disabled=blocked;
   $('think').disabled=blocked||!state.capabilities?.includes('thinking');
   document.querySelectorAll('.remove-image').forEach(button=>button.disabled=blocked);
-  document.querySelectorAll('.answer-retry').forEach(button=>button.disabled=blocked||state.deletingChats||(state.hasHistoryImages&&!state.capabilities?.includes('vision')));
-  document.querySelectorAll('.user-edit').forEach(button=>button.disabled=blocked||state.deletingChats);
+  document.querySelectorAll('.answer-retry').forEach(button=>button.disabled=blocked||state.deletingChats||!!audioRecording||unsupportedMedia(state.historyMedia));
+  document.querySelectorAll('.user-edit').forEach(button=>button.disabled=blocked||state.deletingChats||!!audioRecording);
 }
 function renderAttachments() {
   $('image-attachments').replaceChildren();
   for(const item of state.attachments){
     const card=document.createElement('div');card.className='attachment-card';
-    if(item.thumbnail){
+    if(item.thumbnail||(!item.loading&&mediaCapability(item)==='audio')){
       const preview=document.createElement('button');preview.type='button';preview.className='attachment-preview';
       preview.setAttribute('aria-label',`Preview ${item.name}`);
-      const img=document.createElement('img');img.src=item.thumbnail;img.alt=item.name;preview.append(img);
+      if(item.thumbnail){
+        const img=document.createElement('img');img.src=item.thumbnail;img.alt=item.name;preview.append(img);
+      }else preview.textContent='Preview audio';
       preview.onclick=()=>openImagePreview(async()=>{
-        const response=await fetch('data:image/jpeg;base64,'+item.data);return response.blob();
+        const response=await fetch(`data:${item.mime_type};base64,${item.data}`);return response.blob();
       },preview);
       card.append(preview);
     }
+    if(!item.thumbnail)card.classList.add('attachment-card-without-image');
     const name=document.createElement('span');name.className='attachment-name';
-    name.textContent=item.loading?'Loading image…':item.name;name.title=item.name;card.append(name);
+    name.textContent=item.loading?'Preparing attachment…':item.name;name.title=item.name;card.append(name);
     const remove=document.createElement('button');remove.type='button';remove.className='remove-image';remove.textContent='×';remove.setAttribute('aria-label',`Remove ${item.name}`);
     remove.onclick=()=>{item.controller?.abort();state.attachments=state.attachments.filter(a=>a.id!==item.id);renderAttachments();};
     card.append(remove);$('image-attachments').append(card);
@@ -389,11 +836,13 @@ function renderAttachments() {
   updateComposer();
 }
 function clearAttachments() {
+  cancelRecording();
   state.attachments.forEach(item=>item.controller?.abort());state.attachments=[];renderAttachments();
 }
 async function attachImage(source,name) {
-  if(!state.chat||state.busy){imageError('Select a chat and wait for the current generation before adding images.');return false;}
-  if(state.attachments.length>=4){imageError('Attach at most four images per message.');return false;}
+  if(!state.chat||state.busy){imageError('Select a chat and wait for the current generation before adding attachments.');return false;}
+  if(audioRecording||!state.capabilities?.includes('vision'))return false;
+  if(attachmentSlots()>=4){imageError('Attach at most four media items per message.');return false;}
   const controller=new AbortController(),id=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`;
   const pending={id,name:name||'Online image',loading:true,controller};
   state.attachments.push(pending);renderAttachments();
@@ -422,6 +871,214 @@ async function addFiles(files) {
     } catch(err){imageError(`${file.name}: ${err.message}`);}
   }
 }
+// Decode on the client and send only bounded, model-ready media.
+async function audioUpload(file,maxSeconds=null) {
+  const decoder=new OfflineAudioContext(1,1,16000);
+  const decoded=await decoder.decodeAudioData(await file.arrayBuffer());
+  if(!maxSeconds&&decoded.duration>recordingLimit)throw new Error('Choose an audio clip of at most 30 seconds.');
+  const length=maxSeconds?Math.min(decoded.length,maxSeconds*16000):decoded.length;
+  const context=new OfflineAudioContext(1,length,16000);
+  const source=context.createBufferSource();source.buffer=decoded;source.connect(context.destination);source.start();
+  const samples=(await context.startRendering()).getChannelData(0);
+  const wav=new DataView(new ArrayBuffer(44+samples.length*2));
+  const label=(offset,value)=>[...value].forEach((char,index)=>wav.setUint8(offset+index,char.charCodeAt(0)));
+  label(0,'RIFF');wav.setUint32(4,wav.byteLength-8,true);label(8,'WAVE');label(12,'fmt ');
+  wav.setUint32(16,16,true);wav.setUint16(20,1,true);wav.setUint16(22,1,true);
+  wav.setUint32(24,16000,true);wav.setUint32(28,32000,true);
+  wav.setUint16(32,2,true);wav.setUint16(34,16,true);label(36,'data');
+  wav.setUint32(40,samples.length*2,true);
+  samples.forEach((sample,index)=>wav.setInt16(44+index*2,Math.max(-32768,Math.min(32767,sample*32768)),true));
+  const data=await new Promise((resolve,reject)=>{
+    const reader=new FileReader();reader.onload=()=>resolve(reader.result);
+    reader.onerror=()=>reject(new Error('Could not prepare the audio clip.'));
+    reader.readAsDataURL(new Blob([wav.buffer],{type:'audio/wav'}));
+  });
+  return [{data,name:file.name}];
+}
+
+function waitForVideo(video,event,signal,start) {
+  return new Promise((resolve,reject)=>{
+    const cleanup=()=>{
+      clearTimeout(timer);video.removeEventListener(event,ready);video.removeEventListener('error',failed);
+      signal.removeEventListener('abort',aborted);
+    };
+    const ready=()=>{cleanup();resolve();};
+    const failed=()=>{cleanup();reject(new Error('The browser could not decode this video.'));};
+    const aborted=()=>{cleanup();reject(new DOMException('Attachment removed','AbortError'));};
+    const timer=setTimeout(failed,12000);
+    if(signal.aborted){aborted();return;}
+    video.addEventListener(event,ready);video.addEventListener('error',failed);
+    signal.addEventListener('abort',aborted);
+    try { start(); } catch (error) { cleanup();reject(error); }
+  });
+}
+
+async function videoUploads(file,signal) {
+  const video=document.createElement('video');video.muted=true;video.preload='auto';
+  const url=URL.createObjectURL(file);
+  try {
+    await waitForVideo(video,'loadeddata',signal,()=>{video.src=url;});
+    if(!video.videoWidth||!Number.isFinite(video.duration)||video.duration<=0||video.duration>60)
+      throw new Error('Choose a video clip of at most 60 seconds.');
+    const canvas=document.createElement('canvas');
+    const scale=Math.min(1,768/Math.max(video.videoWidth,video.videoHeight));
+    canvas.width=Math.max(1,Math.round(video.videoWidth*scale));
+    canvas.height=Math.max(1,Math.round(video.videoHeight*scale));
+    const context=canvas.getContext('2d'),frames=[];
+    for(let index=0;index<4;index++){
+      const time=video.duration*(index+0.5)/4;
+      await waitForVideo(video,'seeked',signal,()=>{video.currentTime=time;});
+      context.drawImage(video,0,0,canvas.width,canvas.height);
+      frames.push({data:canvas.toDataURL('image/jpeg',0.85),name:`Frame at ${time.toFixed(2)}s · ${file.name}`});
+    }
+    return frames;
+  } finally {
+    video.removeAttribute('src');video.load();URL.revokeObjectURL(url);
+  }
+}
+
+async function uploadAttachment(source,signal) {
+  const {image}=await api('/api/images',{method:'POST',body:JSON.stringify(source),signal});
+  return image;
+}
+
+async function attachMediaFile(file,kind,maxSeconds=null) {
+  const capability=kind==='audio'?'audio':'vision';
+  if(!file||!state.chat||state.busy||state.editing||audioRecording||!state.capabilities?.includes(capability))return;
+  imageError('');
+  if(file.size>32*1024*1024){imageError('Choose a media file of at most 32 MiB.');return;}
+  const slots=kind==='audio'?1:4;
+  if(attachmentSlots()+slots>4){
+    imageError(kind==='video'?'Remove other attachments before adding a video.':'Attach at most four media items per message.');return;
+  }
+  const controller=new AbortController(),signal=controller.signal;
+  const id=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`;
+  state.attachments.push({id,name:file.name,mime_type:kind==='audio'?'audio/wav':'image/jpeg',loading:true,controller,slots});
+  renderAttachments();
+  try {
+    const uploads=kind==='audio'?await audioUpload(file,maxSeconds):await videoUploads(file,signal);
+    if(signal.aborted)return;
+    const results=await Promise.all(uploads.map(source=>uploadAttachment(source,signal)));
+    const index=state.attachments.findIndex(item=>item.id===id);
+    if(index<0)return;
+    state.attachments.splice(index,1,...results.map((image,index)=>({...image,id:`${id}-${index}`,videoFrame:kind==='video'})));
+  } catch(err) {
+    state.attachments=state.attachments.filter(item=>item.id!==id);
+    if(!signal.aborted)imageError(`${file.name}: ${err.message}`);
+  } finally {
+    renderAttachments();
+  }
+}
+
+for(const kind of ['audio','video']){
+  const input=$(`${kind}-file`);
+  $(`attach-${kind}`).onclick=()=>input.click();
+  input.onchange=()=>{attachMediaFile(input.files[0],kind);input.value='';};
+}
+
+function releaseMicrophone(recording) {
+  clearInterval(recording.clock);
+  clearTimeout(recording.deadline);
+  recording.stream?.getTracks().forEach(track=>track.stop());
+}
+
+function cancelRecording() {
+  const recording=audioRecording;
+  if(!recording)return;
+  audioRecording=null;
+  if(recording.recorder&&recording.recorder.state!=='inactive')recording.recorder.stop();
+  releaseMicrophone(recording);
+  updateComposer();
+}
+
+function finishRecording(recording) {
+  if(audioRecording!==recording||recording.phase!=='recording')return;
+  recording.phase='stopping';
+  recording.recorder.stop();
+  releaseMicrophone(recording);
+  updateComposer();
+}
+
+async function startRecording() {
+  if(audioRecording||!state.chat||state.busy||state.benchmarkRunning||state.modelSaving||state.modelPreloading||
+     state.deletingChats||state.editing||!state.capabilities?.includes('audio'))return;
+  imageError('');
+  if(!window.isSecureContext){
+    imageError('Microphone recording requires HTTPS or localhost. You can still attach an audio file.');
+    return;
+  }
+  if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder!=='function'){
+    imageError('Microphone recording is unavailable in this browser.');
+    return;
+  }
+  if(attachmentSlots()>=4){
+    imageError('Remove an attachment before recording audio.');
+    return;
+  }
+  stopAnswerPlayback();
+  const recording={phase:'requesting',chunks:[]};
+  audioRecording=recording;updateComposer();
+  try {
+    recording.stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    if(audioRecording!==recording){releaseMicrophone(recording);return;}
+    const recorder=recording.recorder=new MediaRecorder(recording.stream);
+    recorder.ondataavailable=event=>{if(event.data.size)recording.chunks.push(event.data);};
+    recorder.onerror=()=>{
+      if(audioRecording!==recording)return;
+      cancelRecording();
+      imageError('The browser could not finish recording audio.');
+    };
+    recorder.onstop=()=>{
+      if(audioRecording!==recording)return;
+      releaseMicrophone(recording);
+      if(!recording.chunks.length){
+        audioRecording=null;
+        updateComposer();imageError('No audio was recorded.');return;
+      }
+      const file=new File(recording.chunks,'Voice recording',{
+        type:recording.chunks[0].type||recorder.mimeType
+      });
+      audioRecording=null;
+      attachMediaFile(file,'audio',recordingLimit);
+      updateComposer();
+    };
+    recorder.start();
+    recording.phase='recording';
+    const started=performance.now();
+    const updateTime=()=>{
+      const elapsed=Math.min(recordingLimit,Math.floor((performance.now()-started)/1000));
+      $('recording-time').textContent=`0:${String(elapsed).padStart(2,'0')} / 0:${recordingLimit}`;
+    };
+    updateTime();
+    recording.clock=setInterval(updateTime,200);
+    recording.deadline=setTimeout(()=>finishRecording(recording),recordingLimit*1000);
+    updateComposer();
+  } catch(error) {
+    if(audioRecording!==recording)return;
+    cancelRecording();
+    imageError(error.name==='NotAllowedError'?'Microphone access was denied.':
+      error.name==='NotFoundError'?'No microphone was found.':'The microphone could not be started.');
+  }
+}
+
+$('record-audio').onclick=()=>{
+  if(audioRecording)finishRecording(audioRecording);
+  else startRecording();
+};
+$('cancel-recording').onclick=()=>{
+  cancelRecording();
+  $('record-audio').focus();
+};
+window.addEventListener('pagehide',cancelRecording);
+
+function showThinkingOptions(select, options, preferred){
+  const values=['auto',...(options.values||[])];
+  select.replaceChildren(...values.map(value=>new Option(value==='auto'
+    ?`Auto${options.default&&options.default!=='auto'?` (${options.default})`:''}`
+    :value.charAt(0).toUpperCase()+value.slice(1),value)));
+  select.value=values.includes(preferred)?preferred:'auto';
+}
+
 async function refreshCapabilities() {
   const request=++state.capabilityRequest;state.capabilities=null;updateComposer();
   $('image-capability').textContent='';
@@ -429,22 +1086,33 @@ async function refreshCapabilities() {
     const result=await api(`/api/models/capabilities?model=${encodeURIComponent($('model').value)}`);
     if(request!==state.capabilityRequest)return;
     state.capabilities=result.capabilities;
+    state.thinkingOptions=result.thinking||{values:[],default:'auto',metadata:false};
+    const preferred=state.savedThinking||$('think').value||state.lastThinking||'auto';
+    showThinkingOptions($('think'),state.thinkingOptions,preferred);
+    state.savedThinking=$('think').value;
+    $('think').title=state.thinkingOptions.metadata
+      ?'Options reported by this model through Ollama.'
+      :state.capabilities.includes('thinking')?'Legacy control; this model does not report exact thinking options.':'This model has no thinking control.';
     $('image-capability').textContent=state.capabilities.includes('vision')?'Images supported · drop files or paste an image link':'';
   } catch(_err){if(request===state.capabilityRequest)$('image-capability').textContent='';}
   updateComposer();
 }
 async function changeModel(){
   const epoch=state.viewEpoch,chatId=state.chat,selected=$('model').value,previous=state.savedModel;
+  preloadStatus.textContent='';
   state.modelSaving=true;updateComposer();modelStatus.textContent=chatId?'Saving model…':'';
   try{
+    let result=null;
     if(chatId){
-      await api(`/api/chats/${encodeURIComponent(chatId)}/model`,{method:'PATCH',body:JSON.stringify({model:selected})});
+      result=await api(`/api/chats/${encodeURIComponent(chatId)}/model`,{method:'PATCH',body:JSON.stringify({model:selected})});
     }
     if(epoch!==state.viewEpoch||chatId!==state.chat)return;
     state.savedModel=selected;
     state.lastModel=selected;localStorage.setItem('ollamaLastModel',selected);
     const current=state.historyChats.find(chat=>chat.id===chatId);
     if(current){current.model=selected;renderChatList();$('chat-meta').textContent=`${current.turns} turns`;}
+    if(Number.isInteger(result?.context_tokens)){state.contextLimit=result.context_tokens;updateContext();}
+    if(result?.thinking){state.savedThinking=result.thinking;}
     modelStatus.textContent=chatId?`Using ${selected} for the next message.`:'';
   }catch(err){
     if(epoch!==state.viewEpoch||chatId!==state.chat)return;
@@ -458,6 +1126,34 @@ async function changeModel(){
   }
 }
 $('model').addEventListener('change',changeModel);
+loadModel.onclick=async()=>{
+  if(state.modelPreloading||state.busy||state.benchmarkRunning)return;
+  const model=$('model').value,device=$('device').value;
+  state.modelPreloading=true;modelStatus.textContent='';preloadStatus.textContent=`Loading ${model} into RAM…`;updateComposer();
+  try{
+    const result=await api('/api/models/preload',{method:'POST',body:JSON.stringify({model,device})});
+    state.preloadedModel=result.model;state.preloadedDevice=result.device;
+    state.residentModels=[result.model];
+    preloadStatus.textContent=`${result.model} is loaded and ready on ${result.device.toUpperCase()}.`+
+      (result.unloaded?.length?` Unloaded ${result.unloaded.join(', ')}.`:``);
+  }catch(err){preloadStatus.textContent='';modelStatus.textContent=err.message;}
+  finally{state.modelPreloading=false;updateComposer();refreshModelLoadStatus();}
+};
+$('unload-models').onclick=async()=>{
+  if($('unload-models').disabled)return;
+  state.modelUnloading=true;
+  const status=$('unload-models-status');
+  status.textContent='Unloading models…';
+  updateComposer();
+  try{
+    const result=await api('/api/models/unload',{method:'POST'});
+    state.preloadedModel=null;state.preloadedDevice=null;state.residentModels=result.resident_models;
+    status.textContent=result.unloaded.length
+      ?`Unloaded ${result.unloaded.length} ${result.unloaded.length===1?'model':'models'}.`
+      :'No models are loaded.';
+  }catch(error){status.textContent=error.message;}
+  finally{state.modelUnloading=false;updateComposer();refreshModelLoadStatus();}
+};
 async function changeThinking(){
   const epoch=state.viewEpoch,chatId=state.chat,selected=$('think').value,previous=state.savedThinking||'auto';
   state.modelSaving=true;updateComposer();
@@ -475,7 +1171,7 @@ async function changeThinking(){
 }
 $('think').addEventListener('change',changeThinking);
 showGenerationSettings(state.lastGenerationSettings);
-document.querySelectorAll('#generation-settings input').forEach(input=>input.addEventListener('change',()=>{
+document.querySelectorAll('.generation-settings-grid input').forEach(input=>input.addEventListener('change',()=>{
   state.lastGenerationSettings=readGenerationSettings();
   localStorage.setItem('ollamaLastGenerationSettings',JSON.stringify(state.lastGenerationSettings));
 }));
@@ -504,20 +1200,33 @@ document.addEventListener('drop',e=>{
   if(url){imageError('');attachImage({url:url.trim()},'Dropped image link');}
 });
 let viewerURL=null,viewerFocus=null;
-function closeImageViewer(){ $('image-viewer').classList.add('hidden');$('full-image').removeAttribute('src');if(viewerURL)URL.revokeObjectURL(viewerURL);viewerURL=null;viewerFocus?.focus(); }
+function closeImageViewer(){
+  $('image-viewer').classList.add('hidden');$('full-image').removeAttribute('src');
+  const audio=$('full-audio');audio.pause();audio.removeAttribute('src');audio.load();
+  if(viewerURL)URL.revokeObjectURL(viewerURL);viewerURL=null;viewerFocus?.focus();
+}
 async function openImagePreview(load,origin) {
   try{
     const blob=await load();if(viewerURL)URL.revokeObjectURL(viewerURL);
-    viewerFocus=origin;viewerURL=URL.createObjectURL(blob);$('full-image').src=viewerURL;
+    viewerFocus=origin;viewerURL=URL.createObjectURL(blob);
+    const audio=blob.type==='audio/wav';
+    $('full-image').classList.toggle('hidden',audio);
+    $('full-audio').classList.toggle('hidden',!audio);
+    $(audio?'full-audio':'full-image').src=viewerURL;
     $('image-viewer').classList.remove('hidden');$('close-image-viewer').focus();
   }catch(err){imageError(err.message);}
 }
 $('close-image-viewer').onclick=closeImageViewer;
-$('image-viewer').onkeydown=e=>{if(e.key==='Escape')closeImageViewer();if(e.key==='Tab'){e.preventDefault();$('close-image-viewer').focus();}};
+$('image-viewer').onkeydown=e=>{if(e.key==='Escape')closeImageViewer();if(e.key==='Tab'&&$('full-audio').classList.contains('hidden')){e.preventDefault();$('close-image-viewer').focus();}};
 function savedImages(container,attachments,load){
   if(!attachments?.length)return;
   const group=document.createElement('div');group.className='saved-images';
   attachments.forEach((item,index)=>{
+    if(mediaCapability(item)==='audio'){
+      const button=document.createElement('button');button.type='button';button.className='saved-image';
+      button.textContent=item.name||'Audio clip';button.onclick=()=>openImagePreview(()=>load(index),button);
+      group.append(button);return;
+    }
     const button=document.createElement('button');button.type='button';button.className='saved-image';button.title=item.name||'Image';
     const img=document.createElement('img');img.alt=item.name||'Image';
     if(item.thumbnail?.startsWith('data:image/jpeg;base64,'))img.src=item.thumbnail;
@@ -661,6 +1370,86 @@ for(const [target,opening] of [[document.querySelector('main'),true],[document.q
   target.addEventListener('touchcancel',()=>{historyTouchSwipe=null;},{passive:true});
 }
 
+const generationSettings=$('generation-settings');
+async function loadTaskLimit(){
+  try{
+    const settings=await api('/api/tasks/settings');
+    $('task-limit').value=settings.limit;
+    $('task-limit').disabled=$('save-task-limit').disabled=!settings.configurable;
+    $('task-limit-status').textContent=settings.configurable?'':'Change this limit on localhost or with a web token.';
+  }catch(err){$('task-limit-status').textContent=err.message;}
+}
+generationSettings.addEventListener('toggle',()=>{if(generationSettings.open)loadTaskLimit();});
+$('save-task-limit').onclick=async()=>{
+  const input=$('task-limit');
+  if(!input.value||!input.reportValidity())return;
+  try{
+    await api('/api/tasks/settings',{method:'PUT',body:JSON.stringify({limit:input.valueAsNumber})});
+    $('task-limit-status').textContent='Task limit saved.';
+  }catch(err){$('task-limit-status').textContent=err.message;}
+};
+let taskResultsKey='';
+function clearTaskResults(){
+  taskResultsKey='';
+  $('task-results').open=false;
+  $('task-results').classList.add('hidden');
+  $('task-results-list').replaceChildren();
+}
+async function refreshTaskResults(){
+  const id=state.chat,epoch=state.viewEpoch;
+  if(!id||document.hidden)return;
+  try{
+    const {results}=await api(`/api/chats/${encodeURIComponent(id)}/tasks`);
+    if(state.chat!==id||state.viewEpoch!==epoch)return;
+    const key=results.map(result=>result.id).join(',');
+    if(key===taskResultsKey)return;
+    const hadResults=!!taskResultsKey;
+    taskResultsKey=key;
+    $('task-results').classList.toggle('hidden',!results.length);
+    $('task-results-label').textContent=`Scheduled task results (${results.length})`;
+    $('task-results-list').replaceChildren(...results.map(result=>{
+      const entry=document.createElement('p');
+      entry.textContent=`Task ${result.id}\n${result.result}`;
+      return entry;
+    }));
+    if(!hadResults&&results.length)$('task-results').open=true;
+  }catch{/* Task status polling is independent of chat. */}
+}
+setInterval(refreshTaskResults,5000);
+const settingsSummary=generationSettings.querySelector('summary');
+const settingsGestureArea=$('prompt-form');
+let settingsSwipe=null;
+settingsGestureArea.addEventListener('touchstart',event=>{
+  settingsSwipe=null;
+  if(event.touches.length!==1||!matchMedia('(max-width:720px)').matches)return;
+  const eligible=generationSettings.open
+    ?generationSettings.contains(event.target)
+    :settingsSummary.contains(event.target)||event.target===$('prompt');
+  if(!eligible)return;
+  const touch=event.touches[0];
+  settingsSwipe={x:touch.clientX,y:touch.clientY,closing:generationSettings.open};
+},{passive:true});
+function settingsSwipeDistance(touch){
+  if(!settingsSwipe||!touch)return 0;
+  const dx=touch.clientX-settingsSwipe.x,dy=touch.clientY-settingsSwipe.y;
+  const correctDirection=settingsSwipe.closing?dy>0:dy<0;
+  return correctDirection&&Math.abs(dy)>Math.abs(dx)*1.25?dy:0;
+}
+settingsGestureArea.addEventListener('touchmove',event=>{
+  if(event.touches.length!==1){settingsSwipe=null;return;}
+  if(Math.abs(settingsSwipeDistance(event.touches[0]))>10&&event.cancelable)event.preventDefault();
+},{passive:false});
+settingsGestureArea.addEventListener('touchend',event=>{
+  const dy=settingsSwipeDistance(event.changedTouches[0]);
+  settingsSwipe=null;
+  if(Math.abs(dy)<36)return;
+  if(event.cancelable)event.preventDefault();
+  const focused=document.activeElement;
+  if(settingsGestureArea.contains(focused)&&focused.matches('textarea,input'))focused.blur();
+  updateMessages(()=>{generationSettings.open=dy<0;});
+},{passive:false});
+settingsGestureArea.addEventListener('touchcancel',()=>{settingsSwipe=null;},{passive:true});
+
 function encodedToken() {
   const bytes = new TextEncoder().encode(state.token);
   let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -687,17 +1476,38 @@ async function api(path, options={}) {
   return data;
 }
 
-function followsLatest(){const box=$('messages');return box.scrollHeight-box.scrollTop-box.clientHeight<96;}
-function growStream(node,text){
-  const follow=followsLatest();node.textContent+=text;
-  if(follow)$('messages').scrollTop=$('messages').scrollHeight;
+function followsLatest(){
+  const box=$('messages');
+  return box.scrollHeight-box.scrollTop-box.clientHeight<=1;
+}
+function scrollToLatest(){
+  const box=$('messages');box.scrollTop=box.scrollHeight;
+}
+function updateMessages(update){
+  const follow=followsLatest();
+  update();
+  if(follow)scrollToLatest();
+}
+function messageViewport(temporary){
+  const box=$('messages');
+  const top=box.getBoundingClientRect().top;
+  const anchor=[...box.querySelectorAll('.message')].find(node=>
+    node!==temporary&&node.getBoundingClientRect().bottom>top);
+  return {anchor, offset:anchor?top-anchor.getBoundingClientRect().top:0, scrollTop:box.scrollTop};
+}
+function restoreMessageViewport(view,anchor=view.anchor){
+  const box=$('messages');
+  if(!anchor?.isConnected){box.scrollTop=view.scrollTop;return;}
+  const bounds=anchor.getBoundingClientRect();
+  const offset=Math.min(view.offset,Math.max(0,bounds.height-1));
+  box.scrollTop+=bounds.top-box.getBoundingClientRect().top+offset;
 }
 
 function message(kind, text, label, target=$('messages')) {
   const node = document.createElement('div'); node.className = `message ${kind}`;
   if (label) { const tag=document.createElement('span'); tag.className='label'; tag.textContent=label; node.append(tag); }
   const content=document.createElement('span'); content.textContent=text || ''; node.append(content);
-  target.append(node); $('messages').scrollTop=$('messages').scrollHeight;
+  updateMessages(()=>target.append(node));
   return content;
 }
 
@@ -706,7 +1516,7 @@ function thinkingMessage(text='',expanded=true,target=$('messages')) {
   const summary=document.createElement('summary');summary.textContent=expanded?'Hide thinking':'Show thinking';
   const content=document.createElement('div');content.className='thinking-content';content.textContent=text;
   details.append(summary,content);details.addEventListener('toggle',()=>{summary.textContent=details.open?'Hide thinking':'Show thinking';});
-  target.append(details);$('messages').scrollTop=$('messages').scrollHeight;
+  updateMessages(()=>target.append(details));
   return {details,content};
 }
 function fallbackCopy(text) {
@@ -716,9 +1526,77 @@ function fallbackCopy(text) {
   let copied=false;try{copied=document.execCommand('copy');}finally{field.remove();focus?.focus({preventScroll:true});}
   if(!copied)throw new Error('Automatic copy failed. Select the answer and copy it manually.');
 }
-function answerActions(content,retry) {
+let answerPlayback=null;
+
+function stopAnswerPlayback() {
+  const playback=answerPlayback;
+  if(!playback)return;
+  answerPlayback=null;
+  playback.controller.abort();
+  if(playback.player){
+    playback.player.pause();
+    playback.player.removeAttribute('src');
+    playback.player.remove();
+  }
+  if(playback.url)URL.revokeObjectURL(playback.url);
+  playback.button.textContent='Read aloud';
+  playback.feedback.textContent='';
+}
+window.addEventListener('pagehide',stopAnswerPlayback);
+
+async function readAnswerAloud(content,button,feedback) {
+  if(audioRecording)return;
+  if(answerPlayback?.button===button){stopAnswerPlayback();return;}
+  stopAnswerPlayback();
+  const playback={controller:new AbortController(),button,feedback};
+  answerPlayback=playback;
+  button.textContent='Cancel audio';
+  feedback.textContent='Preparing audio…';
+  try{
+    const response=await fetch('/api/speech',{
+      method:'POST',headers:authHeaders(),signal:playback.controller.signal,
+      body:JSON.stringify({text:content.textContent,voice:$('setting-speech-voice')?.value||'auto'})
+    });
+    if(response.status===401)$('auth').classList.remove('hidden');
+    if(!response.ok){
+      const details=await response.json().catch(()=>null);
+      throw new Error(details?.error||'The server could not prepare audio.');
+    }
+    const audio=await response.blob();
+    if(answerPlayback!==playback)return;
+    const player=document.createElement('audio');
+    playback.player=player;
+    playback.url=URL.createObjectURL(audio);
+    player.className='answer-player';player.controls=true;player.src=playback.url;
+    player.setAttribute('aria-label','Read-aloud playback');
+    player.onended=()=>{if(answerPlayback===playback)stopAnswerPlayback();};
+    player.onerror=()=>{
+      if(answerPlayback!==playback)return;
+      stopAnswerPlayback();
+      feedback.textContent='The browser could not play this audio.';
+    };
+    button.parentElement.append(player);
+    button.textContent='Stop audio';
+    feedback.textContent='';
+    try{await player.play();}
+    catch(_error){
+      if(answerPlayback===playback){
+        feedback.textContent='Press Play to listen.';
+      }
+    }
+  }catch(error){
+    if(answerPlayback!==playback)return;
+    stopAnswerPlayback();
+    feedback.textContent=error.message;
+  }
+}
+
+function answerActions(content,retry,streaming=false) {
   const actions=document.createElement('div');actions.className='answer-actions';
   const copy=document.createElement('button');copy.type='button';copy.className='answer-copy';copy.textContent='Copy';
+  const speak=document.createElement('button');speak.type='button';speak.className='answer-speak';speak.textContent='Read aloud';
+  speak.disabled=streaming||!content.textContent.trim();
+  speak.hidden=!state.speechAvailable;
   const again=document.createElement('button');again.type='button';again.className='answer-retry';again.textContent='Retry';
   const feedback=document.createElement('span');feedback.className='answer-action-feedback';feedback.setAttribute('role','status');
   copy.onclick=async()=>{
@@ -728,11 +1606,12 @@ function answerActions(content,retry) {
         try{await navigator.clipboard.writeText(text);}catch(_){fallbackCopy(text);}
       }else fallbackCopy(text);
       feedback.textContent='Copied';
-      setTimeout(()=>{feedback.textContent='';},2000);
+      setTimeout(()=>{if(feedback.textContent==='Copied')feedback.textContent='';},2000);
     }catch(err){feedback.textContent=err.message;}
   };
-  again.onclick=()=>retry();actions.append(copy,again,feedback);content.parentElement.append(actions);
-  updateComposer();return {copy,again};
+  speak.onclick=()=>readAnswerAloud(content,speak,feedback);
+  again.onclick=()=>retry();actions.append(copy,speak,again,feedback);content.parentElement.append(actions);
+  updateComposer();return {copy,speak,again};
 }
 function workspaceMetric(turn){
   if(!turn.workspace_status)return '';
@@ -780,7 +1659,12 @@ function attemptGroups(turns) {
   return roots.map(root=>byRoot.get(root));
 }
 
+function diagnosticReference(id) {
+  return id ? ` Diagnostic trace: ${id}.jsonl.` : '';
+}
+
 function renderStoredAttempt(group,selected,chat,id,host) {
+  if(answerPlayback&&host.contains(answerPlayback.button))stopAnswerPlayback();
   host.replaceChildren();
   const {turn,index:turnIndex}=group[selected];
   const user=message('user',turn.instruction,'You',host);
@@ -803,7 +1687,7 @@ function renderStoredAttempt(group,selected,chat,id,host) {
     const summary=`${result.operation||'Workspace'} ${result.path||''}: ${result.ok?'OK':result.message||'Failed'}`;
     message('tool',summary+(result.diff?'\n'+result.diff:'')+(result.diff_truncated?'\nDiff preview truncated.':''),'Workspace',host);
   }
-  if(turn.success===false)message('tool',`${turn.error||'This run was interrupted or unsuccessful.'} The answer may be partial; use Retry for a new attempt.`,'Incomplete answer',host);
+  if(turn.success===false)message('tool',`${turn.error||'This run was interrupted or unsuccessful.'} Retry is available.${diagnosticReference(turn.diagnostic_id)}`,'Attempt did not finish',host);
   else message('metrics',`${turn.model||chat.model} · ${turn.elapsed_seconds||0}s · input ${turn.prompt_tokens||0} · generated ${turn.generated_tokens||0}${workspaceMetric(turn)}`,'Metrics',host);
   if(group.length>1){
     const nav=document.createElement('div');nav.className='attempt-nav';nav.setAttribute('aria-label','Answer attempts');
@@ -839,7 +1723,20 @@ function renderStoredAttempt(group,selected,chat,id,host) {
 
 async function connect() {
   const config = await api('/api/config');
+  const voiceSelect=$('setting-speech-voice');
+  const voices=Object.entries(config.speech_voices||{});
+  state.speechAvailable=!!voiceSelect&&voices.length>0;
+  if(voiceSelect){
+    $('speech-voice-setting').classList.toggle('hidden',!state.speechAvailable);
+    voiceSelect.replaceChildren(new Option('Auto','auto'),...voices.map(([id,label])=>new Option(label,id)));
+    const savedVoice=localStorage.getItem('ollamaSpeechVoice');
+    voiceSelect.value=voices.some(([id])=>id===savedVoice)?savedVoice:'auto';
+    voiceSelect.onchange=()=>localStorage.setItem('ollamaSpeechVoice',voiceSelect.value);
+  }
   state.codingAvailable=!!config.coding_workspace;
+  state.toolsDisableAvailable=config.tools_disable_available===true;
+  state.rawModeAvailable=config.raw_mode_available===true;
+  rawControl.classList.toggle('hidden',!state.rawModeAvailable);
   if(!state.codingAvailable)$('coding-mode').checked=false;
   $('model').replaceChildren(...config.models.map(name => { const o=document.createElement('option'); o.value=o.textContent=name; return o; }));
   if (!config.models.length) { const o=document.createElement('option'); o.value=o.textContent=config.default_model; $('model').append(o); }
@@ -848,7 +1745,9 @@ async function connect() {
   else {state.lastModel=$('model').value;localStorage.setItem('ollamaLastModel',state.lastModel);}
   $('think').value=state.lastThinking;
   state.contextLimit=config.default_context_tokens||16384; updateContext();
-  $('auth').classList.add('hidden'); await loadChats();refreshBenchmark();if(systemMonitor.open)resumeSystemPolling();
+  $('auth').classList.add('hidden'); await loadChats();refreshBenchmark();
+  await refreshModelLoadStatus();
+  if(systemMonitor.open)resumeSystemPolling();
 }
 
 function updateHistorySelection() {
@@ -856,7 +1755,7 @@ function updateHistorySelection() {
   $('select-chats').textContent=state.selectingChats?'Done':'Select';
   $('select-chats').setAttribute('aria-pressed',String(state.selectingChats));
   $('select-chats').disabled=state.deletingChats;
-  $('new-chat').disabled=state.deletingChats;
+  $('new-chat').disabled=mobileNewChat.disabled=state.deletingChats;
   $('history-selection').classList.toggle('hidden',!state.selectingChats);
   $('selected-chat-count').textContent=`${selected} selected`;
   $('select-all-chats').checked=total>0&&selected===total;
@@ -904,8 +1803,11 @@ async function loadChats(selectId) {
   }
 }
 function clearCurrentChat() {
-  state.modelSaving=false;modelStatus.textContent='';
-  state.chat=null;state.hasHistoryImages=false;state.capabilities=null;$('coding-mode').checked=false;$('enable-router').checked=false;cancelEditing(false);
+  clearTaskResults();
+  stopAnswerPlayback();
+  state.modelSaving=false;modelStatus.textContent='';preloadStatus.textContent='';
+  rawMode.checked=false;
+  state.chat=null;state.historyMedia=[];state.capabilities=null;$('coding-mode').checked=false;$('enable-router').checked=false;$('disable-tools').checked=false;cancelEditing(false);
   closeImageViewer();clearAttachments();imageError('');
   $('messages').replaceChildren();$('prompt').value='';$('prompt').disabled=true;
   $('delete-chat').disabled=true;$('chat-title').textContent='Select or create a chat';$('chat-meta').textContent='';
@@ -952,10 +1854,12 @@ async function deleteHistoryChats(all=false) {
 $('delete-selected-chats').onclick=()=>deleteHistoryChats(false);
 $('delete-all-chats').onclick=()=>deleteHistoryChats(true);
 
-async function openChat(id, refreshList=true) {
+async function openChat(id, refreshList=true, retryViewport=null) {
   if(state.deletingChats)return;
+  stopAnswerPlayback();
+  cancelRecording();
   const epoch=++state.viewEpoch;
-  state.modelSaving=false;modelStatus.textContent='';
+  state.modelSaving=false;modelStatus.textContent='';preloadStatus.textContent='';
   cancelEditing(false);
   state.streamReader?.cancel().catch(()=>{});state.streamReader=null;
   state.busy=true;state.generating=false;state.contextDecision=null;
@@ -966,6 +1870,7 @@ async function openChat(id, refreshList=true) {
   catch(err){if(epoch===state.viewEpoch){state.busy=false;updateComposer();}throw err;}
   if(epoch!==state.viewEpoch)return;
   clearAttachments();imageError(''); state.chat=id;
+  clearTaskResults();refreshTaskResults();
   setHistoryMenu(false);
   localStorage.setItem('ollamaLastChat',id);
   const groups=attemptGroups(chat.turns),extraAttempts=chat.turns.length-groups.length;
@@ -974,16 +1879,24 @@ async function openChat(id, refreshList=true) {
   state.contextLimit=chat.context_tokens||16384; updateContext(chat.context_usage);
   $('coding-mode').checked=!!chat.coding_mode;
   $('enable-router').checked=!chat.router_disabled;
+  rawMode.checked=state.rawModeAvailable&&!!chat.raw_mode;
+  $('disable-tools').checked=rawMode.checked||!!chat.tools_disabled;
   showGenerationSettings(chat.generation_settings);
   state.toolIterationsExplicit=chat.tool_iterations_explicit===true;
   if(!chat.generation)applyCodingRoundDefault();
-  state.hasHistoryImages=chat.turns.some(turn=>turn.attachments?.length);
+  state.historyMedia=chat.turns.filter(turn=>turn.active_branch&&turn.success!==false).flatMap(turn=>turn.attachments||[]);
   $('model').value=chat.model;state.savedModel=chat.model; $('messages').replaceChildren();
-  $('think').value=['auto','on','off'].includes(chat.thinking)?chat.thinking:'auto';state.savedThinking=$('think').value;
+  state.savedThinking=typeof chat.thinking==='string'?chat.thinking:'auto';
+  let retryAnchor=null;
   groups.forEach(group=>{
     const host=document.createElement('section');host.className='attempt-group';$('messages').append(host);
     renderStoredAttempt(group,group.length-1,chat,id,host);
+    if(retryViewport&&group.at(-1).index===retryViewport.turnIndex){
+      retryAnchor=host.querySelector('.message.assistant');
+    }
   });
+  if(retryViewport)restoreMessageViewport(retryViewport,retryAnchor);
+  else scrollToLatest();
   $('prompt').disabled=$('delete-chat').disabled=false; await refreshCapabilities();
   if(epoch!==state.viewEpoch)return;
   state.busy=false;updateComposer();
@@ -997,10 +1910,12 @@ async function openChat(id, refreshList=true) {
 $('auth-form').onsubmit=async e => { e.preventDefault(); state.token=$('token').value.trim(); localStorage.setItem('ollamaToken',state.token);
   try { $('auth-error').textContent=''; await connect(); } catch(err) { $('auth-error').textContent=err.message; } };
 $('logout').onclick=()=>{ localStorage.removeItem('ollamaToken'); state.token=''; $('auth').classList.remove('hidden'); };
-$('new-chat').onclick=async()=>{ const id=prompt('Chat name (letters, numbers, . _ -), or leave blank for automatic:',''); if(id===null)return;
+$('new-chat').onclick=mobileNewChat.onclick=async()=>{ const id=prompt('Chat name (letters, numbers, . _ -), or leave blank for automatic:',''); if(id===null)return;
   const available=[...$('model').options].map(option=>option.value);
   const model=available.includes(state.lastModel)?state.lastModel:$('model').value;
-  try { const c=await api('/api/chats',{method:'POST',body:JSON.stringify({id:id||undefined,model,thinking:state.lastThinking,generation_settings:state.lastGenerationSettings,tool_iterations_explicit:state.toolIterationsExplicit})}); await loadChats(c.id); } catch(e){alert(e.message);} };
+  const supported=['auto',...(state.thinkingOptions?.values||[])];
+  const thinking=supported.includes(state.lastThinking)?state.lastThinking:'auto';
+  try { const c=await api('/api/chats',{method:'POST',body:JSON.stringify({id:id||undefined,model,thinking,generation_settings:state.lastGenerationSettings,tool_iterations_explicit:state.toolIterationsExplicit})}); await loadChats(c.id); } catch(e){alert(e.message);} };
 $('delete-chat').onclick=async()=>{
   if(!state.chat||state.busy||state.deletingChats||!confirm(`Delete ${state.chat} and its saved images? This cannot be undone.`))return;
   try{await api(`/api/chats/${encodeURIComponent(state.chat)}`,{method:'DELETE'});clearCurrentChat();await loadChats();}
@@ -1011,13 +1926,12 @@ $('stop').onclick=async()=>{
   if(!state.busy||!state.chat)return;
   $('stop').disabled=true;
   try { await api(`/api/chats/${encodeURIComponent(state.chat)}/cancel`,{method:'POST',body:'{}'});
-    state.stopGeneration?.();
-    const current=document.querySelector('.thinking-disclosure[data-live="true"]');if(current)current.open=false; }
+    state.stopGeneration?.(); }
   catch(err) { message('tool',err.message,'Stop'); }
 };
 
 async function generateTurn(options) {
-  if(!state.chat||state.busy||state.modelSaving||state.benchmarkRunning||state.deletingChats)return;
+  if(audioRecording||!state.chat||state.busy||state.modelSaving||state.benchmarkRunning||state.deletingChats)return;
   const {text,images=[],previews=[],retry=null,consumeDraft=false,resume=null}=options;
   if(resume)$('device').value=options.device||'cpu';
   if(resume||retry||options.isRetry){
@@ -1025,27 +1939,35 @@ async function generateTurn(options) {
     // Retry uses the control's current value so the user can compare an answer
     // with and without the router. A resumed in-flight request restores the
     // value that request actually started with.
-    if(resume)$('enable-router').checked=!options.router_disabled;
+    if(resume){
+      $('enable-router').checked=!options.router_disabled;
+      rawMode.checked=state.rawModeAvailable&&!!options.raw_mode;
+      $('disable-tools').checked=rawMode.checked||!!options.tools_disabled;
+    }
   }
   const requestCodingMode=$('coding-mode').checked;
   const requestRouterDisabled=!$('enable-router').checked;
+  const requestToolsDisabled=$('disable-tools').checked;
+  const requestRawMode=rawMode.checked;
   state.lastModel=$('model').value;localStorage.setItem('ollamaLastModel',state.lastModel);
   const epoch=state.viewEpoch;
   const chatId=state.chat,draft=consumeDraft?$('prompt').value.trim():null;
   const imageLoader=options.imageLoader|| (async index=>{
-    const response=await fetch('data:image/jpeg;base64,'+previews[index].data);return response.blob();
+    const response=await fetch(`data:${previews[index].mime_type||'image/jpeg'};base64,${previews[index].data}`);return response.blob();
   });
-  let saved=false,savedReference=null,thought=null,answer=null,actions=null;
+  let saved=false,completedSuccessfully=false,savedReference=null,thought=null,answer=null,actions=null;
   let generationId=resume,lastEvent=0,terminal=false,streamTimer=null,completionChimed=false;
+  let submission=options.submission, submissionUnconfirmed=false;
   state.busy=true;state.generating=true;$('delete-chat').disabled=true;$('stop').disabled=false;$('stop').classList.remove('hidden');
   if(consumeDraft)$('prompt').value='';
   const user=message('user',text,options.isEdit?'Edited prompt':retry||options.isRetry?'Retry':'You');
   savedImages(user.parentElement,previews,imageLoader);
   updateComposer();$('model').disabled=true;
-  const streamStatus=message('tool',previews.length?'Processing image… Waiting for model output.':'Waiting for model output…','Generation status');
+  const streamStatus=message('tool',previews.length?'Processing attachments… Waiting for model output.':'Waiting for model output…','Generation status');
   const statusStarted=performance.now();
   let statusPhase={title:'Preparing request',detail:`${$('model').value} · ${$('device').value.toUpperCase()}`,key:'prepare',started:statusStarted,promptWait:false};
   let currentRound=null;
+  let kvCacheDetail='KV cache: checking after this model call';
   const durationLabel=milliseconds=>{
     const seconds=Math.max(0,Math.floor(milliseconds/1000));
     if(seconds<60)return `${seconds}s`;
@@ -1057,7 +1979,9 @@ async function generateTurn(options) {
     const timing=now-statusPhase.started>=10000?`${phase} in this step · ${total} total`:`${total} elapsed`;
     const waiting=statusPhase.promptWait&&now-statusPhase.started>=15000
       ?'No output tokens yet; Ollama is still processing the input, not running a workspace tool.' : '';
-    streamStatus.textContent=statusPhase.title+'\n'+[statusPhase.detail,waiting,timing].filter(Boolean).join(' · ');
+    updateMessages(()=>{
+      streamStatus.textContent=statusPhase.title+'\n'+[statusPhase.detail,kvCacheDetail,waiting,timing].filter(Boolean).join(' · ');
+    });
   };
   const setStreamStatus=(title,detail='',key=title,promptWait=false)=>{
     if(statusPhase.key!==key)statusPhase={title,detail,key,started:performance.now(),promptWait};
@@ -1065,8 +1989,9 @@ async function generateTurn(options) {
     renderStreamStatus();
   };
   const roundLabel=data=>Number.isInteger(data.round)?`Round ${data.round}${Number.isInteger(data.max_rounds)?` of ${data.max_rounds}`:''}`:'';
-  const toolLabel=name=>({workspace_files:'workspace',page_check:'browser check',wikipedia_search:'Wikipedia',weather_forecast:'weather service',calculator:'calculator',get_current_datetime:'date and time'}[name]||name||'tool');
+  const toolLabel=name=>({workspace_files:'workspace',page_check:'browser check',wikipedia_search:'Wikipedia',weather_forecast:'weather service',calculator:'calculator',get_current_datetime:'date and time',ham_radio_reference:'ham radio reference',schedule_task:'task scheduling'}[name]||name||'tool');
   renderStreamStatus();
+  scrollToLatest();
   const statusTimer=setInterval(renderStreamStatus,1000);
   let stopRequested=false;
   const requestStreamStop=()=>{
@@ -1076,26 +2001,63 @@ async function generateTurn(options) {
   };
   state.stopGeneration=requestStreamStop;
   const retryThis=()=>{
+    const unchangedDraft=consumeDraft&&$('prompt').value.trim()===draft&&state.attachments.length===previews.length
+      &&previews.every((item,index)=>state.attachments[index]?.data===item.data);
+    if(submissionUnconfirmed){
+      generateTurn({...options,submission,consumeDraft:unchangedDraft});
+      return;
+    }
     if(savedReference)persistedRetry({instruction:text,attachments:previews,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,retry_key:savedReference.retry_key},savedReference.turn_index,chatId)();
     else {
-      const unchangedDraft=consumeDraft&&$('prompt').value.trim()===draft&&state.attachments.length===previews.length
-        &&previews.every((item,index)=>state.attachments[index]?.data===item.data);
       generateTurn({...options,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,resume:null,images:images.length?images:previews.map(({data,name,source_url})=>({data,name,source_url})),consumeDraft:!!unchangedDraft,isRetry:true});
     }
   };
-  function ensureAnswer(){if(!answer){answer=message('assistant','','Assistant');actions=answerActions(answer,retryThis);}return answer;}
+  function ensureAnswer(){
+    if(!answer)updateMessages(()=>{
+      answer=message('assistant','','Assistant');actions=answerActions(answer,retryThis,true);
+    });
+    return answer;
+  }
   try {
     if(!resume)applyCodingRoundDefault();
     const requestGenerationSettings=readGenerationSettings();state.lastGenerationSettings=requestGenerationSettings;
     localStorage.setItem('ollamaLastGenerationSettings',JSON.stringify(requestGenerationSettings));
-    const payload={...(retry||{message:text,images}),model:$('model').value,device:$('device').value,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,context_tokens:state.contextLimit,
-                   think:$('think').value==='auto'?undefined:$('think').value==='on',generation_settings:requestGenerationSettings,tool_iterations_explicit:state.toolIterationsExplicit};
-    let response=await fetch(resume
-      ?`/api/chats/${encodeURIComponent(chatId)}/generation/${encodeURIComponent(resume)}`
-      :`/api/chats/${encodeURIComponent(chatId)}/messages`,{
-      method:resume?'GET':'POST',headers:authHeaders(),...(resume?{}:{body:JSON.stringify(payload)})});
+    const payload={...(retry||{message:text,images}),model:$('model').value,device:$('device').value,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,tools_disabled:requestToolsDisabled,context_tokens:state.contextLimit,
+                   think:$('think').value,generation_settings:requestGenerationSettings,tool_iterations_explicit:state.toolIterationsExplicit};
+    if(state.rawModeAvailable)payload.raw_mode=requestRawMode;
+    const chatPath=`/api/chats/${encodeURIComponent(chatId)}`;
+    let response;
+    if(resume){
+      response=await fetch(`${chatPath}/generation/${encodeURIComponent(resume)}`,{headers:authHeaders()});
+    }else{
+      // getRandomValues is also available on the local HTTP deployment.
+      submission ||= {key:Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        byte=>byte.toString(16).padStart(2,'0')).join(''),body:JSON.stringify(payload)};
+      submissionUnconfirmed=true;
+      for(let attempt=0;;attempt++){
+        try{
+          response=await fetch(`${chatPath}/messages`,{method:'POST',
+            headers:{...authHeaders(),'Idempotency-Key':submission.key},body:submission.body});
+          break;
+        }catch(error){
+          if(epoch!==state.viewEpoch||stopRequested||attempt>=2)throw error;
+          setStreamStatus('Reconnecting to submission','Recovering the original send.','submission-reconnect');
+          await new Promise(resolve=>setTimeout(resolve,500*(attempt+1)));
+          if(epoch!==state.viewEpoch||stopRequested)throw error;
+        }
+      }
+    }
     if(epoch!==state.viewEpoch){await response.body?.cancel();return;}
-    if(!response.ok)throw new Error((await response.json()).error||`HTTP ${response.status}`);
+    if(!response.ok){
+      const error=await response.json();
+      if(error.code==='generation_replay_unavailable'){
+        await openChat(chatId,false);
+        return;
+      }
+      submissionUnconfirmed=response.status>=500;
+      throw new Error(error.error||`HTTP ${response.status}`);
+    }
+    submissionUnconfirmed=false;
     generationId=response.headers.get('X-Generation-ID')||generationId;
     function handle(ev){
       if(epoch!==state.viewEpoch)return;
@@ -1111,15 +2073,31 @@ async function generateTurn(options) {
       else if(ev.type==='status'&&ev.data.message==='site_check_recovery'){
         setStreamStatus('Preparing fixes for browser-check findings',`${ev.data.failed_checks||'Some'} check${ev.data.failed_checks===1?'':'s'} still need attention · next is round ${ev.data.next_round||'?'} of ${ev.data.max_rounds||'?'}.`,'site-check-recovery');
       }
+      else if(ev.type==='status'&&ev.data.message==='viewport_check_required'){
+        const missing=Object.entries(ev.data.missing_widths||{})
+          .map(([site,widths])=>`${site} · ${widths.map(width=>`${width}px`).join(', ')}`).join(' · ');
+        setStreamStatus('Waiting for browser verification',missing,'viewport-check-required');
+      }
+      else if(ev.type==='status'&&ev.data.message==='post_write_verification'){
+        setStreamStatus('Verifying the saved change',`${(ev.data.paths||[]).join(', ')||'Changed code'} · checking behavior before claiming completion · next is round ${ev.data.next_round||'?'}.`,'post-write-verification');
+      }
       else if(ev.type==='status'&&ev.data.message==='model_round'){
         currentRound=ev.data.round;
         const detail=[roundLabel(ev.data),ev.data.recovery?'Corrective pass; earlier confirmed file changes are preserved.':ev.data.thinking?'Thinking is enabled for this call.':'Waiting for a direct action or answer.'].filter(Boolean).join(' · ');
         setStreamStatus(ev.data.recovery_kind==='workspace_action'?'Waiting for the model to choose a workspace action':ev.data.recovery_kind==='site_check'?'Waiting for the model to fix the checked page':'Waiting for the model',detail,`model-${ev.data.round}`);
       }
       else if(ev.type==='status'&&ev.data.message==='prompt_processing'){
+        kvCacheDetail='KV cache: checking for this model call';
         const estimate=Number(ev.data.estimated_prompt_tokens);
         const detail=[currentRound?`Model call round ${currentRound}`:'',Number.isFinite(estimate)&&estimate>0?`approximately ${estimate.toLocaleString()} input tokens`:'Input size unavailable','The estimate includes safety headroom and is not a percentage.'].filter(Boolean).join(' · ');
         setStreamStatus('Ollama is processing the prompt',detail,`prompt-${currentRound||'unknown'}`,true);
+      }
+      else if(ev.type==='status'&&ev.data.message==='kv_cache'){
+        const seconds=Number(ev.data.prompt_processing_seconds);
+        if(ev.data.state==='benefit_detected')kvCacheDetail=`KV cache: reuse benefit detected${Number.isFinite(seconds)?` · prompt processed in ${seconds.toFixed(1)}s`:''}`;
+        else if(ev.data.state==='not_detected')kvCacheDetail='KV cache: no reuse benefit detected for this call';
+        else kvCacheDetail=`KV cache: reuse uncertain${ev.data.baseline_available?'':' · timing baseline not available yet'}`;
+        renderStreamStatus();
       }
       else if(ev.type==='status'&&ev.data.message==='tool_start'){
         currentRound=ev.data.round;
@@ -1129,28 +2107,45 @@ async function generateTurn(options) {
         const target=ev.data.path||ev.data.site||'',width=ev.data.width?`${ev.data.width}px viewport`:'';
         setStreamStatus(title,[target,width,roundLabel(ev.data)].filter(Boolean).join(' · '),`tool-${ev.data.round}-${ev.data.tool}-${ev.data.operation||''}-${target}-${width}`);
       }
+      else if(ev.type==='status'&&ev.data.message==='workspace_recursive_discovery')setStreamStatus('Finding workspace files','Scanning the bounded workspace tree in one tool call instead of walking each directory.','workspace-discovery');
+      else if(ev.type==='status'&&ev.data.message==='tool_loop_recovery')setStreamStatus('Recovering from repeated file reads',`${ev.data.path||'The unchanged file'} was already returned · requesting one concrete edit next.`,`tool-loop-recovery-${ev.data.round}`);
       else if(ev.type==='status'&&ev.data.message==='routing_tools')setStreamStatus('Deciding whether a tool is needed','A small routing pass is inspecting the request.','routing');
       else if(ev.type==='status'&&ev.data.message==='routed_tool')setStreamStatus(`Preparing ${toolLabel(ev.data.tool)}`,roundLabel(ev.data),'routed-tool');
       else if(ev.type==='status'&&ev.data.message==='text_tool_call_recovered')setStreamStatus('Interpreting the model’s workspace request',`The model returned a valid ${toolLabel(ev.data.tool)} call as text; it will use the normal validated tool path.`,'text-tool-recovery');
+      else if(ev.type==='status'&&ev.data.message==='tool_call_parse_recovered')setStreamStatus('Recovered Ollama’s tool-call formatting error',`The raw arguments uniquely matched ${toolLabel(ev.data.tool)} and passed its schema validation.`,'tool-parse-recovery');
       else if(ev.type==='status'&&ev.data.message==='required_tool_retry')setStreamStatus('Asking the model to use the required tool',`The previous response skipped it · round ${ev.data.round}.`,'required-tool-retry');
       else if(ev.type==='status'&&ev.data.message==='selection_retry')setStreamStatus('Resolving which source result was intended',`The previous tool result was ambiguous · round ${ev.data.round}.`,'selection-retry');
+      else if(ev.type==='heartbeat'&&ev.data.active&&Number(ev.data.silent_seconds)>=30
+              &&!['stopping','tool-result'].some(prefix=>statusPhase.key.startsWith(prefix))){
+        const silent=Math.round(Number(ev.data.silent_seconds));
+        const runner=ev.data.runner;
+        const observed=runner?.phase==='prompt_processing'&&Number.isFinite(Number(runner.prompt_percent))
+          ?`Local runner log (best effort): prompt processing ${Number(runner.prompt_percent).toFixed(0)}%.`
+          :runner?.phase==='buffered_generation'&&Number.isFinite(Number(runner.generated_tokens))
+            ?`Local runner log (best effort): about ${Number(runner.generated_tokens).toLocaleString()} buffered tokens at ${Number(runner.tokens_per_second||0).toFixed(1)} tok/s.`:'';
+        setStreamStatus('Ollama is still working',[`The request remains open, but Ollama has released no stream data for ${silent}s.`,observed||'It may be processing the prompt or buffering a structured tool call.'].join(' '),'ollama-buffered');
+      }
       else if(ev.type==='context_usage')updateContext(ev.data);
       else if(ev.type==='context_required')contextDialog(ev.data);
       else if(ev.type==='context_resolved'){state.contextDecision=null;$('context-dialog').classList.add('hidden');}
-      else if(ev.type==='generation_restart'){if(thought)thought.content.textContent='';if(answer)answer.textContent='';if(ev.data.message)message('tool',ev.data.message,'Generation restarted');}
-      else if(ev.type==='thinking'){setStreamStatus('Model is reasoning',currentRound?`Model call round ${currentRound}.`:'Waiting for a usable answer or tool action.','thinking');if(!thought)thought=thinkingMessage();growStream(thought.content,ev.data);}
-      else if(ev.type==='content'){setStreamStatus('Receiving the answer',currentRound?`Model call round ${currentRound}.`:'The model is streaming text.','content');growStream(ensureAnswer(),ev.data);}
+      else if(ev.type==='generation_restart')updateMessages(()=>{
+        if(thought)thought.content.textContent='';
+        if(answer)answer.textContent='';
+        if(ev.data.message)message('tool',ev.data.message,'Generation restarted');
+      });
+      else if(ev.type==='thinking'){setStreamStatus('Model is reasoning',currentRound?`Model call round ${currentRound}.`:'Waiting for a usable answer or tool action.','thinking');if(!thought)thought=thinkingMessage();updateMessages(()=>{thought.content.textContent+=ev.data;});}
+      else if(ev.type==='content'){setStreamStatus('Receiving the answer',currentRound?`Model call round ${currentRound}.`:'The model is streaming text.','content');const content=ensureAnswer();updateMessages(()=>{content.textContent+=ev.data;});}
       else if(ev.type==='tool'){setStreamStatus(`${toolLabel(ev.data.name)} finished`,`Result received from round ${ev.data.round}; preparing the next step.`,`tool-result-${ev.data.round}-${ev.data.name}`);message('tool',ev.data.preview,'Tool');}
       else if(ev.type==='metrics')message('metrics',`${ev.data.model} · ${ev.data.elapsed_seconds}s · input ${ev.data.prompt_tokens} · generated ${ev.data.generated_tokens}${workspaceMetric(ev.data)}`,'Metrics');
       else if(ev.type==='done'){
-        saved=ev.data.persisted;state.generating=false;renderGenerationControls();if(thought)thought.details.open=false;
+        saved=ev.data.persisted;completedSuccessfully=ev.data.success===true;
         if(saved&&Number.isInteger(ev.data.turn_index)&&ev.data.retry_key)savedReference=ev.data;
-        if(typeof ev.data.answer==='string')ensureAnswer().textContent=ev.data.answer;
-        if(ev.data.success===false)message('tool','Incomplete attempt saved. Use Retry to try again.','History');
+        if(typeof ev.data.answer==='string')updateMessages(()=>{ensureAnswer().textContent=ev.data.answer;});
+        if(ev.data.success===false)message('tool',`${ev.data.message||'The attempt did not finish.'} Retry is available.${diagnosticReference(ev.data.diagnostic_id)}`,'Attempt did not finish');
         else if(!completionChimed){completionChimed=true;playCompletionChime();}
       }
-      else if(ev.type==='cancelled'){state.generating=false;renderGenerationControls();message('tool',ev.data.message,'Stopped');}
-      else if(ev.type==='error')throw new Error(ev.data.message);
+      else if(ev.type==='cancelled')message('tool',ev.data.message,'Stopped');
+      else if(ev.type==='error')throw new Error(ev.data.message+diagnosticReference(ev.data.diagnostic_id));
     }
     let reconnects=0;
     while(!terminal){
@@ -1183,15 +2178,17 @@ async function generateTurn(options) {
   finally{
     clearTimeout(streamTimer);clearInterval(statusTimer);
     if(epoch!==state.viewEpoch)return;
+    const follow=followsLatest();
+    const viewport=follow?null:messageViewport(streamStatus.parentElement);
     streamStatus.parentElement.remove();
     state.streamReader=null;
     if(state.stopGeneration===requestStreamStop)state.stopGeneration=null;
     if(thought){thought.details.open=false;thought.details.dataset.live='false';}
     // A stopped or failed request still has a retry action, even before any answer text.
-    ensureAnswer();actions.copy.disabled=!answer.textContent;
+    ensureAnswer();actions.copy.disabled=!answer.textContent;actions.speak.disabled=!answer.textContent.trim();
     state.contextDecision=null;$('context-dialog').classList.add('hidden');state.busy=false;state.generating=false;$('model').disabled=false;
     if(saved){
-      imageError('');if(previews.length)state.hasHistoryImages=true;
+      imageError('');if(completedSuccessfully&&previews.length)state.historyMedia.push(...previews.map(({mime_type})=>({mime_type})));
       if(consumeDraft)clearAttachments();
       if(options.isEdit)cancelEditing(false);
       if(savedReference&&!user.parentElement.querySelector('.user-edit')){
@@ -1201,8 +2198,17 @@ async function generateTurn(options) {
       }
     }else if(consumeDraft&&!$('prompt').value)$('prompt').value=draft;
     updateComposer();$('delete-chat').disabled=!state.chat;$('stop').classList.add('hidden');$('stop').disabled=false;
-    if(saved&&retry){await openChat(chatId,false);return;}
-    $('prompt').focus();
+    if(viewport)restoreMessageViewport(viewport);
+    if(saved&&retry){
+      const retryViewport=viewport&&{
+        ...viewport,turnIndex:viewport.anchor===answer.parentElement?savedReference?.turn_index:null,
+      };
+      await openChat(chatId,false,retryViewport);return;
+    }
+    if(follow){
+      scrollToLatest();
+      $('prompt').focus({preventScroll:true});
+    }
   }
 }
 $('prompt-form').onsubmit=e=>{
@@ -1218,7 +2224,10 @@ $('prompt-form').onsubmit=e=>{
       }});
     return;
   }
-  generateTurn({text:draft||'Describe these images.',consumeDraft:true,
+  const audio=state.attachments.some(item=>mediaCapability(item)==='audio');
+  const visual=state.attachments.some(item=>mediaCapability(item)==='vision');
+  const fallback=audio?(visual?'Describe the images and transcribe the audio.':'Transcribe the attached audio.'):state.attachments.some(item=>item.videoFrame)?'Describe what happens across these video frames in chronological order.':'Describe these images.';
+  generateTurn({text:draft||(rawMode.checked?'':fallback),consumeDraft:true,
                 images:state.attachments.map(({data,name,source_url})=>({data,name,source_url})),
                 previews:[...state.attachments]});
 };
@@ -1255,4 +2264,116 @@ sitesButton.onclick=async()=>{
     dialog.addEventListener('click',event=>{if(event.target===dialog){const r=dialog.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)dialog.close();}});
     document.body.append(dialog);dialog.showModal();
   } catch(error){alert(error.message);}
+};
+
+const telegramDialog=$('telegram-dialog');
+const telegramStatus=$('telegram-status');
+const telegramFields=$('telegram-fields');
+const telegramSave=$('telegram-save');
+let telegramSubmitting=false;
+let telegramThinkingRequest=0;
+
+async function refreshTelegramThinking(preferred='auto'){
+  const request=++telegramThinkingRequest;
+  const model=$('telegram-model').value,select=$('telegram-thinking');
+  showThinkingOptions(select,{values:preferred==='auto'?[]:[preferred]},preferred);
+  select.disabled=true;
+  if(!model)return;
+  try{
+    const result=await api(`/api/models/capabilities?model=${encodeURIComponent(model)}`);
+    if(request!==telegramThinkingRequest)return;
+    showThinkingOptions(select,result.thinking||{},preferred);
+    select.disabled=select.options.length<=1;
+    select.title=select.disabled?'This model has no thinking control.':'Options reported for this model.';
+  }catch{
+    if(request===telegramThinkingRequest)select.title='Could not load thinking options for this model.';
+  }
+}
+$('telegram-model').onchange=()=>refreshTelegramThinking();
+
+function showTelegramSettings(settings){
+  telegramFields.disabled=!settings.configurable;
+  telegramSave.disabled=!settings.configurable;
+  telegramStatus.textContent=settings.configurable?settings.status:
+    'Open http://localhost on the server PC to configure this bot, or enable web app token authentication for setup from your phone.';
+  if(!settings.configurable)return;
+  $('telegram-token').value='';
+  $('telegram-token').placeholder=settings.token_saved?'Saved token · leave blank to keep it':'Paste the BotFather token';
+  $('telegram-remove').disabled=!settings.token_saved;
+  const model=$('telegram-model');
+  const names=Array.from($('model').options,option=>option.value).filter(Boolean);
+  if(settings.model&&!names.includes(settings.model))names.push(settings.model);
+  model.replaceChildren(...names.map(name=>new Option(name,name)));
+  model.value=settings.model||names[0]||'';
+  $('telegram-device').value=settings.device||'auto';
+  refreshTelegramThinking(settings.thinking);
+  $('telegram-instructions').value=settings.instructions;
+  $('telegram-access').value=settings.allow_all?'anyone':'restricted';
+  $('telegram-users').value=settings.allowed_users.join(', ');
+  $('telegram-idle').value=settings.idle_minutes;
+  $('telegram-output').value=settings.max_output_tokens;
+  $('telegram-enabled').checked=settings.enabled;
+  $('telegram-access').onchange();
+}
+
+$('telegram-access').onchange=()=>{
+  $('telegram-allowlist').hidden=$('telegram-access').value==='anyone';
+};
+$('telegram-button').onclick=async()=>{
+  setHistoryMenu(false);
+  telegramFields.disabled=true;
+  telegramSave.disabled=true;
+  telegramStatus.textContent='Loading settings…';
+  telegramDialog.showModal();
+  try{showTelegramSettings(await api('/api/telegram'));}
+  catch(error){telegramStatus.textContent=error.message;}
+};
+$('telegram-close').onclick=()=>telegramDialog.close();
+telegramDialog.addEventListener('close',()=>{$('telegram-token').value='';});
+
+async function telegramAction(action){
+  if(telegramSubmitting)return;
+  telegramSubmitting=true;
+  telegramFields.disabled=true;
+  telegramSave.disabled=true;
+  try{await action();}
+  catch(error){telegramStatus.textContent=error.message;}
+  finally{
+    telegramSubmitting=false;
+    telegramFields.disabled=false;
+    telegramSave.disabled=false;
+  }
+}
+
+$('telegram-test').onclick=()=>telegramAction(async()=>{
+  telegramStatus.textContent='Checking Telegram…';
+  const token=$('telegram-token').value.trim();
+  const identity=await api('/api/telegram/test',{method:'POST',body:JSON.stringify(token?{token}:{})});
+  telegramStatus.textContent=identity.webhook_configured
+    ?`Connected as @${identity.username}. Remove its existing webhook before enabling polling.`
+    :`Connected as @${identity.username}.`;
+});
+$('telegram-form').onsubmit=event=>{
+  event.preventDefault();
+  telegramAction(async()=>{
+    const token=$('telegram-token').value.trim();
+    const allowed=$('telegram-users').value.trim().split(/[\s,]+/).filter(Boolean);
+    if(allowed.some(value=>!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value)))){
+      throw new Error('Enter numeric Telegram user IDs.');
+    }
+    const body={enabled:$('telegram-enabled').checked,model:$('telegram-model').value,
+      thinking:$('telegram-thinking').value,device:$('telegram-device').value,
+      instructions:$('telegram-instructions').value,allow_all:$('telegram-access').value==='anyone',
+      allowed_users:allowed.map(Number),idle_minutes:Number($('telegram-idle').value),
+      max_output_tokens:Number($('telegram-output').value),...(token?{token}:{})};
+    showTelegramSettings(await api('/api/telegram',{method:'PUT',body:JSON.stringify(body)}));
+    telegramStatus.textContent='Settings saved.';
+  });
+};
+$('telegram-remove').onclick=()=>{
+  if(!confirm('Disable the bot and clear its saved token and conversations?'))return;
+  telegramAction(async()=>{
+    showTelegramSettings(await api('/api/telegram',{method:'PUT',body:JSON.stringify({token:'',enabled:false})}));
+    telegramStatus.textContent='Bot token and local conversations removed.';
+  });
 };

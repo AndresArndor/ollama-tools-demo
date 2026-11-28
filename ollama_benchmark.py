@@ -90,6 +90,24 @@ def generate(session, url, model, mode, prompt, context, tokens, cancel):
             'first_token_seconds': first, 'wall_seconds': time.monotonic() - started}
 
 
+def unload_benchmark_model(session, url, model):
+    response = session.post(url.rsplit('/api/', 1)[0] + '/api/generate', json={
+        'model': model, 'prompt': '', 'stream': False, 'keep_alive': 0,
+    }, timeout=(3, 30))
+    response.raise_for_status()
+
+
+def restore_automatic(session, url, model, context):
+    if not check_context_memory(model, context, url)['allowed']:
+        raise RuntimeError('The benchmark context no longer fits in memory.')
+    base = url.rsplit('/api/', 1)[0]
+    restored = session.post(base + '/api/generate', json={
+        'model': model, 'prompt': '', 'stream': False, 'keep_alive': '5m',
+        'options': {'num_ctx': context, 'num_gpu': -1},
+    }, timeout=(3, 90))
+    restored.raise_for_status()
+
+
 def run_comparison(config, url, cancel, update):
     model, context, tokens, repeats = (config[k] for k in ('model', 'context_tokens', 'tokens', 'repeats'))
     report = {'configuration': config, 'samples': [], 'warmups': [], 'devices': vulkan_inventory(),
@@ -107,34 +125,41 @@ def run_comparison(config, url, cancel, update):
                 for mode in (('cpu', 'gpu') if trial % 2 == 0 else ('gpu', 'cpu')):
                     if cancel.is_set():
                         raise BenchmarkCancelled()
-                    check = check_context_memory(model, context, url)
-                    if not check['allowed']:
-                        raise RuntimeError(check['reason'])
-                    update(f'Trial {trial + 1}/{repeats}: warming {mode.upper()}')
-                    changed = True
-                    warm = generate(session, url, model, mode, f'Warm-up {trial}. Count steadily: 1, 2, 3,', context, 8, cancel)
-                    observed = placement(session, base, model, mode, context)
-                    report['warmups'].append({'mode': mode, 'trial': trial + 1, **warm, 'placement': observed})
-                    update(f'Trial {trial + 1}/{repeats}: measuring {mode.upper()}')
-                    prompt = (f'Trial {trial + 1}. Write a numbered list of at least 100 short practical tips '
-                              'for organizing a workspace. Continue the list without a conclusion.\n1.')
-                    sample = generate(session, url, model, mode, prompt, context, tokens, cancel)
-                    observed = placement(session, base, model, mode, context)
-                    report['samples'].append({'mode': mode, 'trial': trial + 1, 'verified': True,
-                                              'placement': observed, **sample})
-                    update(f'Trial {trial + 1}/{repeats}: {mode.upper()} recorded', deepcopy(report['samples']))
+                    if mode in report.get('mode_errors', {}):
+                        continue
+                    try:
+                        check = check_context_memory(model, context, url)
+                        if not check['allowed'] and changed and config.get('suite_owns_model'):
+                            unload_benchmark_model(session, url, model)
+                            check = check_context_memory(model, context, url)
+                        if not check['allowed']:
+                            raise RuntimeError(check['reason'])
+                        update(f'Trial {trial + 1}/{repeats}: warming {mode.upper()}')
+                        changed = True
+                        warm = generate(session, url, model, mode, f'Warm-up {trial}. Count steadily: 1, 2, 3,', context, 8, cancel)
+                        observed = placement(session, base, model, mode, context)
+                        report['warmups'].append({'mode': mode, 'trial': trial + 1, **warm, 'placement': observed})
+                        update(f'Trial {trial + 1}/{repeats}: measuring {mode.upper()}')
+                        prompt = (f'Trial {trial + 1}. Write a numbered list of at least 100 short practical tips '
+                                  'for organizing a workspace. Continue the list without a conclusion.\n1.')
+                        sample = generate(session, url, model, mode, prompt, context, tokens, cancel)
+                        observed = placement(session, base, model, mode, context)
+                        report['samples'].append({'mode': mode, 'trial': trial + 1, 'verified': True,
+                                                  'placement': observed, **sample})
+                        update(f'Trial {trial + 1}/{repeats}: {mode.upper()} recorded', deepcopy(report['samples']))
+                    except BenchmarkCancelled:
+                        raise
+                    except (requests.RequestException, ValueError, RuntimeError) as exc:
+                        if not config.get('continue_modes_on_error'):
+                            raise
+                        report.setdefault('mode_errors', {})[mode] = str(exc)[:300]
         finally:
             # Restore automatic GPU selection, including after cancellation in a
             # CPU leg. This is a load-only request, not a chat/model answer.
-            if changed:
+            if changed and not config.get('suite_owns_model'):
                 update('Restoring automatic GPU selection…')
                 try:
-                    restore_check = check_context_memory(model, context, url)
-                    if not restore_check['allowed']:
-                        raise RuntimeError(restore_check['reason'])
-                    restored = session.post(base + '/api/generate', json={'model': model, 'prompt': '', 'stream': False,
-                        'keep_alive': '5m', 'options': {'num_ctx': context, 'num_gpu': -1}}, timeout=(3, 90))
-                    restored.raise_for_status()
+                    restore_automatic(session, url, model, context)
                 except (requests.RequestException, RuntimeError):
                     report['notes'].append('Automatic GPU reload failed. The next normal chat request uses its own default placement.')
     report['summary'] = summarize(report['samples'])
@@ -147,68 +172,153 @@ class BenchmarkManager:
         self.lock = threading.Lock()
         self.job = None
         self.cancel = None
-        # Keep the latest result visible in the dashboard after an ordinary app
-        # restart. Never restore a running job or restart inference automatically.
+        self._retained_job = None
+        self._retained_results = {}
+        # Keep the latest result visible after a restart without restarting inference.
+        for path, report in self._saved_reports(10):
+            self.job = {'id': report['id'], 'state': report['state'],
+                        'message': report.get('message', report['state']),
+                        'configuration': report['configuration'], 'samples': report.get('samples', []),
+                        'report': report, 'report_file': path.name}
+            break
+
+    def _saved_reports(self, limit):
         try:
-            candidates = sorted(self.directory.glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True)[:10]
+            candidates = sorted(self.directory.glob('*.json'),
+                                key=lambda path: path.stat().st_mtime, reverse=True)[:limit]
         except OSError:
-            candidates = []
+            return
         for path in candidates:
             try:
-                if path.stat().st_size > 1024 * 1024:
+                if path.stat().st_size > 4 * 1024 * 1024:
                     continue
                 report = json.loads(path.read_text(encoding='utf-8'))
-                identifier = report['id']
-                if uuid.UUID(identifier).hex != path.stem or report['state'] not in ('complete', 'cancelled', 'failed'):
+                if (uuid.UUID(report['id']).hex != path.stem
+                        or report['state'] not in ('complete', 'cancelled', 'failed')
+                        or not isinstance(report['configuration'], dict)):
                     continue
-                self.job = {'id': identifier, 'state': report['state'], 'message': report.get('message', report['state']),
-                            'configuration': report['configuration'], 'samples': report.get('samples', []),
-                            'report': report, 'report_file': path.name}
-                break
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
+            yield path, report
+
+    def _previous_speed_and_voice(self, job):
+        if self._retained_job == job['id']:
+            return self._retained_results
+        from benchmark_suites import excluded
+
+        models = set(job['configuration']['models'])
+        models.update((job.get('report') or {}).get('comparisons') or job.get('comparisons', {}))
+        needed = {(model, category) for model in models if not excluded(model) for category in ('speed', 'audio')}
+        retained = {}
+        for _, report in self._saved_reports(30):
+            if report['id'] == job['id'] or report['state'] != 'complete':
+                continue
+            rows = report.get('comparisons')
+            if not isinstance(rows, dict):
+                model, summary = report['configuration'].get('model'), report.get('summary')
+                if not isinstance(model, str) or not isinstance(summary, dict):
+                    continue
+                rows = {model: {'speed': {'status': 'complete', 'summary': summary,
+                                         'samples': report.get('samples', []),
+                                         'warmups': report.get('warmups', [])}}}
+            for model, category in tuple(needed):
+                row = rows.get(model)
+                result = row.get(category) if isinstance(row, dict) else None
+                if not isinstance(result, dict) or result.get('status') != 'complete':
+                    continue
+                if category == 'speed' and not any(
+                        isinstance(measurement, dict) and measurement.get('runs', 0) > 0
+                        for mode, measurement in (result.get('summary') or {}).items() if mode in ('cpu', 'gpu')):
+                    continue
+                if category == 'audio' and not isinstance(result.get('score'), (int, float)):
+                    continue
+                retained.setdefault(model, {})[category] = {
+                    'result': result, 'report_id': report['id'], 'version': report.get('suite_version'),
+                    'completed_at': report.get('completed_at'),
+                }
+                needed.remove((model, category))
+            if not needed:
+                break
+        self._retained_job = job['id']
+        self._retained_results = retained
+        return retained
 
     def running(self):
         with self.lock:
             return bool(self.job and self.job['state'] == 'running')
 
-    def snapshot(self):
+    def snapshot(self, *, compact=False):
         with self.lock:
-            return deepcopy(self.job) if self.job else {'state': 'idle'}
+            if not self.job:
+                return {'state': 'idle'}
+            if compact and 'models' in self.job['configuration']:
+                keys = ('id', 'state', 'message', 'configuration')
+                return {**deepcopy({key: self.job[key] for key in keys}), 'compact': True}
+            snapshot = deepcopy(self.job)
+            if not compact and self.job['configuration'].get('new_only'):
+                snapshot['previous_results'] = deepcopy(self._previous_speed_and_voice(self.job))
+            return snapshot
 
-    def start(self, config, url):
+    def start(self, config, url, *, retry_from=None):
         with self.lock:
             if self.job and self.job['state'] == 'running':
                 raise RuntimeError('A benchmark is already running.')
+            baseline = None
+            if retry_from is not None:
+                from benchmark_suites import VERSION
+                report = self.job.get('report') if self.job and self.job['id'] == retry_from else None
+                if (not report or report.get('suite_version') != VERSION or report.get('state') != 'complete'
+                        or not set(config['models']) <= set(report.get('comparisons', {}))
+                        or any(config[key] != report['configuration'].get(key)
+                               for key in ('context_tokens', 'tokens', 'repeats'))
+                        or config.get('new_only', False) != report['configuration'].get('new_only', False)):
+                    raise RuntimeError('The retry must use the latest completed suite and its settings.')
+                baseline = deepcopy(report['comparisons'])
             cancel = threading.Event(); self.cancel = cancel
             job = {'id': uuid.uuid4().hex, 'state': 'running', 'configuration': dict(config), 'samples': [],
-                   'message': 'Starting CPU/GPU benchmark…', 'started_at': datetime.now().astimezone().isoformat()}
+                   'message': 'Starting benchmark suite…' if 'models' in config else 'Starting CPU/GPU benchmark…', 'started_at': datetime.now().astimezone().isoformat()}
+            if baseline is not None:
+                job['comparisons'] = deepcopy(baseline)
             self.job = job
-        def update(message, samples=None):
+        def update(message, samples=None, *, comparisons=None):
             with self.lock:
                 job['message'] = message
                 if samples is not None:
                     job['samples'] = samples
+                if comparisons is not None:
+                    job['comparisons'] = comparisons
         def worker():
             state = 'complete'
+            suite = 'models' in config
             try:
-                report = run_comparison(config, url, cancel, update)
+                if suite:
+                    from benchmark_suites import run_suite
+                    report = run_suite(config, url, cancel, update, baseline=baseline)
+                else:
+                    report = run_comparison(config, url, cancel, update)
                 message = 'Benchmark complete.'
             except BenchmarkCancelled:
-                state, message = 'cancelled', 'Benchmark cancelled. Recorded partial results are not a complete comparison.'
-                report = {'configuration': config, 'samples': job['samples'], 'summary': summarize(job['samples'])}
+                state, message = 'cancelled', 'Benchmark cancelled. Partial results are available.'
             except Exception as exc:
                 state, message = 'failed', str(exc)
-                report = {'configuration': config, 'samples': job['samples'], 'summary': summarize(job['samples'])}
-            report.setdefault('configuration', dict(config))
             if state != 'complete':
-                report['summary']['gpu_speedup'] = None
+                if suite:
+                    from benchmark_suites import VERSION
+                    report = {'suite_version': VERSION, 'comparisons': job.get('comparisons', {})}
+                else:
+                    report = {'samples': job['samples'], 'summary': summarize(job['samples'])}
+                    report['summary']['gpu_speedup'] = None
+            report.setdefault('configuration', dict(config))
+            if retry_from is not None:
+                report['retry_from'] = retry_from
             report.update(id=job['id'], state=state, message=message,
                           completed_at=datetime.now().astimezone().isoformat())
             try:
                 self.directory.mkdir(parents=True, exist_ok=True)
                 path = self.directory / (job['id'] + '.json')
-                path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+                temporary = path.with_suffix('.tmp')
+                temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+                temporary.replace(path)
                 filename = path.name
             except OSError:
                 filename = None

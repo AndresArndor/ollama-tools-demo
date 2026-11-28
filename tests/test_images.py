@@ -3,6 +3,7 @@ import io
 import json
 import socket
 import unittest
+import wave
 from unittest.mock import Mock, patch
 
 from PIL import Image
@@ -50,6 +51,25 @@ class ImageValidationTests(unittest.TestCase):
                 images.normalize_image(png())
         with self.assertRaisesRegex(images.ImageInputError, 'four'):
             images.prepare_attachments([raw_image()] * 5)
+
+    def test_audio_validation_and_exact_retry(self):
+        output = io.BytesIO()
+        with wave.open(output, 'wb') as audio:
+            audio.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+            audio.writeframes(b'\0' * 32000)
+        uploaded = images.prepare_attachment({'data': base64.b64encode(output.getvalue()).decode(),
+                                              'name': 'clip.wav'})
+        self.assertEqual(uploaded['mime_type'], 'audio/wav')
+        self.assertEqual(uploaded['duration_seconds'], 1)
+        self.assertEqual(images.attachment_capability(uploaded['data']), 'audio')
+        turn = {'attachments': images.image_metadata([uploaded]),
+                'messages': [{'role': 'user', 'images': [uploaded['data']]}]}
+        self.assertEqual(images.saved_attachments(turn), [uploaded])
+        with self.assertRaisesRegex(images.ImageInputError, 'incomplete'):
+            images.prepare_audio(output.getvalue()[:-2], 'truncated.wav')
+        with self.assertRaisesRegex(main.OllamaError, 'does not support audio'):
+            main.run('Transcribe', 'vision-only', images=[uploaded],
+                     model_capabilities={'vision'}, console_output=False)
 
     def test_animated_webp_is_rejected(self):
         output = io.BytesIO()
@@ -192,6 +212,30 @@ class VisionEngineTests(unittest.TestCase):
                      model_capabilities={'completion', 'vision', 'tools', 'thinking'},
                      log_enabled=False, console_output=False)
         self.assertNotIn('tools', model.call_args.args[1])
+
+    def test_attachments_get_direct_grounding_with_router_off(self):
+        audio_bytes = io.BytesIO()
+        with wave.open(audio_bytes, 'wb') as recording:
+            recording.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+            recording.writeframes(b'\0' * 3200)
+        attachments = [
+            ('vision', images.prepare_attachment(raw_image())),
+            ('audio', images.prepare_audio(audio_bytes.getvalue(), 'test.wav')),
+        ]
+        for capability, attachment in attachments:
+            with self.subTest(capability=capability), patch.object(main, 'DiagnosticLog'), \
+                    patch.object(main, 'plan_tool_route') as router, \
+                    patch.object(main, '_ollama_chat', return_value={
+                        'message': {'role': 'assistant', 'content': 'An observation.'}}) as model:
+                main.run('Describe the attachment.', 'test', images=[attachment], router_disabled=True,
+                         model_capabilities={'completion', capability, 'tools'}, log_enabled=False,
+                         console_output=False)
+            router.assert_not_called()
+            payload = model.call_args.args[1]
+            self.assertNotIn('tools', payload)
+            self.assertIn('inspect it directly', payload['messages'][0]['content'])
+            message = next(item for item in payload['messages'] if item['role'] == 'user')
+            self.assertEqual(message['images'], [attachment['data']])
 
     def test_router_failure_falls_back_to_vision_instead_of_ending_request(self):
         attachment = images.prepare_attachment(raw_image())

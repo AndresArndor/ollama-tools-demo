@@ -4,6 +4,7 @@ import json
 import hashlib
 import os
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -118,14 +119,14 @@ def _compact_tool_results(messages: list[dict]) -> list[dict]:
     return compacted
 
 
-def context_messages(chat: dict[str, Any]) -> tuple[list[dict], int]:
+def context_messages(chat: dict[str, Any], *, raw_mode: bool = False) -> tuple[list[dict], int]:
     """Select newest whole turns within the context budget."""
     selected: list[list[dict]] = []
     summary_messages: list[dict] = []
-    if chat.get("instructions"):
+    if not raw_mode and chat.get("instructions"):
         summary_messages.append({"role": "system", "content": "User instructions for this chat:\n" + chat["instructions"]})
     used = message_context_size(summary_messages)
-    summary = chat.get("summary") if isinstance(chat.get("summary"), dict) else None
+    summary = chat.get("summary") if not raw_mode and isinstance(chat.get("summary"), dict) else None
     through_turn = int(summary.get("through_turn", -1)) if summary else -1
     if summary:
         memory = {
@@ -172,9 +173,15 @@ def context_messages(chat: dict[str, Any]) -> tuple[list[dict], int]:
     turns = eligible[-MAX_CHAT_CONTEXT_TURNS:]
     for turn in reversed(turns):
         messages = _context_copy(turn.get("messages", []))
+        if raw_mode:
+            user = next((message for message in messages if message.get('role') == 'user'), {})
+            user = {key: user[key] for key in ('role', 'content', 'images') if key in user}
+            messages = [user] if user else []
+            if turn.get('answer'):
+                messages.append({'role': 'assistant', 'content': turn['answer']})
         size = message_context_size(messages)
         if used + size > MAX_CHAT_CONTEXT_CHARS:
-            if not selected:
+            if not selected and not raw_mode:
                 messages = _compact_tool_results(turn.get("messages", []))
                 size = message_context_size(messages)
                 if size <= MAX_CHAT_CONTEXT_CHARS or any(m.get("images") for m in messages):
@@ -281,18 +288,41 @@ def install_summary(chat: dict[str, Any], through_turn: int, model: str,
     save_chat(chat)
 
 
+_CHAT_INDEX_LOCK = threading.Lock()
+_CHAT_INDEX = {}
+
+
 def list_chats() -> list[dict[str, Any]]:
-    if not CHAT_DIR.exists():
-        return []
-    output = []
-    for path in sorted(CHAT_DIR.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+    """Read only histories with a changed filesystem revision."""
+    entries = []
+    for path in CHAT_DIR.glob('*.json'):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            output.append({
-                "id": data.get("id", path.stem), "title": data.get("title") or data.get("id", path.stem), "updated_at": data.get("updated_at", "?"),
-                "model": data.get("model", "?"), "thinking": data.get("thinking", "auto"),
-                "turns": len(data.get("turns", [])),
-            })
-        except (OSError, json.JSONDecodeError, TypeError):
-            output.append({"id": path.stem, "updated_at": "invalid", "model": "?", "turns": 0})
-    return output
+            info = path.stat()
+        except OSError:
+            continue
+        revision = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+        entries.append((path, revision))
+    entries.sort(key=lambda entry: entry[1][2], reverse=True)
+    with _CHAT_INDEX_LOCK:
+        paths = {path for path, _ in entries}
+        for stale in _CHAT_INDEX.keys() - paths:
+            del _CHAT_INDEX[stale]
+        output = []
+        for path, revision in entries:
+            cached = _CHAT_INDEX.get(path)
+            if cached and cached[0] == revision:
+                output.append(dict(cached[1]))
+                continue
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+                row = {'id': data.get('id', path.stem),
+                       'title': data.get('title') or data.get('id', path.stem),
+                       'updated_at': data.get('updated_at', '?'), 'model': data.get('model', '?'),
+                       'thinking': data.get('thinking', 'auto'), 'turns': len(data.get('turns', []))}
+            except (OSError, ValueError, TypeError, AttributeError):
+                row = {'id': path.stem, 'updated_at': 'invalid', 'model': '?', 'turns': 0}
+                _CHAT_INDEX.pop(path, None)
+            else:
+                _CHAT_INDEX[path] = revision, row
+            output.append(dict(row))
+        return output

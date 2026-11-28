@@ -1,0 +1,549 @@
+"""Local Telegram polling, isolated conversation storage, and reply delivery."""
+import json
+import logging
+import os
+import random
+import re
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import requests
+from execution_device import gpu_layers
+
+from telegram_media import TelegramMediaError, message_media
+from task_language import common_task, standalone_trigger
+from scheduled_tasks import bot_scope, is_command, is_free_form_command
+
+DEFAULTS = {
+    'enabled': False, 'model': '', 'device': 'auto', 'thinking': 'auto', 'instructions': '', 'allow_all': False,
+    'allowed_users': [], 'idle_minutes': 30, 'max_output_tokens': 512,
+}
+TOKEN_PATTERN = re.compile(r'[0-9]+:[A-Za-z0-9_-]{20,128}')
+QUEUE_LIMIT = 8
+INBOX_CAPACITY = 32
+FAILURE_REPLY = 'The local model could not finish this reply. Try sending your message again.'
+THINKING_REPLIES = (
+    'Let me think…',
+    'Give me a moment…',
+    'Let me work through that…',
+    'I’m thinking it through…',
+)
+LOGGER = logging.getLogger('ollama.telegram')
+
+
+def log_telegram(event, **fields):
+    LOGGER.info('telegram_bot %s', json.dumps({'event': event, **fields}, ensure_ascii=True))
+
+
+class TelegramError(RuntimeError):
+    def __init__(self, message, *, permanent=False, code=None, http_status=None):
+        super().__init__(message)
+        self.permanent = permanent
+        self.code = code
+        self.http_status = http_status
+
+
+_HTTP_SESSIONS = threading.local()
+
+
+def telegram_http():
+    session = getattr(_HTTP_SESSIONS, 'session', None)
+    if session is None:
+        session = _HTTP_SESSIONS.session = requests.Session()
+    return session
+
+
+def telegram_call(token, method, *, request_timeout=(4, 25), **params):
+    # Never propagate requests exceptions containing the credential-bearing URL.
+    status = None
+    try:
+        response = telegram_http().post(f'https://api.telegram.org/bot{token}/{method}',
+                                 json=params, timeout=request_timeout, allow_redirects=False)
+        status = response.status_code
+        data = response.json()
+        if response.ok and isinstance(data, dict) and data.get('ok'):
+            return data['result']
+        if method == 'sendMessage' and response.status_code in (400, 403, 404):
+            raise TelegramError('Telegram cannot deliver this reply.', permanent=True, http_status=status)
+    except requests.Timeout:
+        raise TelegramError('Telegram request timed out.', code='telegram_timeout') from None
+    except (requests.RequestException, ValueError, KeyError):
+        pass
+    raise TelegramError('Telegram did not accept the request or could not be reached.', http_status=status)
+
+
+def validate_settings(body, previous):
+    if not isinstance(body, dict):
+        raise ValueError('Supply Telegram settings as a JSON object.')
+    settings = {key: body.get(key, previous[key]) for key in DEFAULTS}
+    if settings['device'] != 'auto':
+        gpu_layers(settings['device'])
+    if settings['model'] != previous['model'] and 'thinking' not in body:
+        settings['thinking'] = 'auto'
+    for key in ('enabled', 'allow_all'):
+        if not isinstance(settings[key], bool):
+            raise ValueError(f'{key} must be a boolean.')
+    for key, maximum in (('model', 200), ('instructions', 4000)):
+        if not isinstance(settings[key], str) or len(settings[key]) > maximum:
+            raise ValueError(f'{key} must contain at most {maximum} characters.')
+    for key, low, high in (('idle_minutes', 1, 1440), ('max_output_tokens', 32, 2048)):
+        if type(settings[key]) is not int or not low <= settings[key] <= high:
+            raise ValueError(f'{key} must be between {low} and {high}.')
+    users = settings['allowed_users']
+    if (not isinstance(users, list) or len(users) > 100
+            or any(type(user) is not int or not 0 < user < 2**52 for user in users)):
+        raise ValueError('Supply up to 100 numeric Telegram user IDs.')
+    settings['allowed_users'] = sorted(set(users))
+    token = body.get('token', previous['token'])
+    if not isinstance(token, str) or (token and not TOKEN_PATTERN.fullmatch(token)):
+        raise ValueError('Enter a valid Telegram bot token.')
+    if settings['enabled'] and (not token or not settings['model']):
+        raise ValueError('Select a model and save a bot token before enabling.')
+    if settings['enabled'] and not (settings['allow_all'] or users):
+        raise ValueError('Add an allowed Telegram user ID or allow anyone.')
+    return {**settings, 'token': token}
+
+
+def split_reply(text):
+    while text:
+        # Count astral characters conservatively as two UTF-16 units.
+        units = 0
+        for end, character in enumerate(text):
+            units += 2 if ord(character) > 0xFFFF else 1
+            if units > 4096:
+                break
+        else:
+            yield text
+            return
+        boundary = text.rfind('\n', end // 2, end)
+        end = boundary + 1 if boundary >= 0 else end
+        yield text[:end]
+        text = text[end:]
+
+
+class TelegramBot:
+    def __init__(self, path: Path, generate, reserve, release, *, tasks=None, task_interpreter=None):
+        self.path = path
+        self._schema_lock = threading.Lock()
+        self._schema_ready = False
+        self.generate = generate
+        self.reserve = reserve
+        self.release = release
+        self.tasks = tasks
+        self.task_interpreter = task_interpreter
+        self.wake = threading.Event()
+        self.poll_wake = threading.Event()
+        self.thread = None
+        self.poll_error = False
+        self.status = 'Stopped'
+
+    @contextmanager
+    def database(self, *, timeout=5):
+        if not self._schema_ready or not self.path.is_file():
+            if not self.path.is_file():
+                self._schema_ready = False
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            descriptor = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(descriptor)
+        db = sqlite3.connect(self.path, timeout=timeout)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                if not self._schema_ready:
+                    with self._schema_lock:
+                        if not self._schema_ready:
+                            db.executescript("""
+                                CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, settings TEXT, cursor INTEGER);
+                                CREATE TABLE IF NOT EXISTS sessions (chat INTEGER PRIMARY KEY, seen REAL, history TEXT);
+                                CREATE TABLE IF NOT EXISTS inbox (
+                                    id INTEGER PRIMARY KEY, chat INTEGER, sender INTEGER, text TEXT, arrived REAL,
+                                    state TEXT DEFAULT 'pending', reply TEXT, part INTEGER DEFAULT 0, media TEXT
+                                );
+                                CREATE TABLE IF NOT EXISTS usage_activity (
+                                    sender INTEGER PRIMARY KEY, last_seen REAL NOT NULL
+                                );
+                                CREATE TABLE IF NOT EXISTS usage_connections (
+                                    sender INTEGER NOT NULL, connected_at REAL NOT NULL
+                                );
+                                CREATE INDEX IF NOT EXISTS usage_connections_time ON usage_connections(connected_at);
+                            """)
+                            if not any(column['name'] == 'media' for column in db.execute('PRAGMA table_info(inbox)')):
+                                db.execute('BEGIN IMMEDIATE')
+                                if not any(column['name'] == 'media' for column in db.execute('PRAGMA table_info(inbox)')):
+                                    db.execute('ALTER TABLE inbox ADD COLUMN media TEXT')
+                                db.commit()
+                            self._schema_ready = True
+                db.execute('PRAGMA secure_delete=ON')
+                yield db
+        finally:
+            db.close()
+
+    @staticmethod
+    def config(db):
+        row = db.execute('SELECT settings, cursor FROM config WHERE id=1').fetchone()
+        return ({**DEFAULTS, **json.loads(row['settings'])}, row['cursor']) if row else ({**DEFAULTS, 'token': ''}, 0)
+
+    def settings(self):
+        with self.database() as db:
+            return self.config(db)[0]
+
+    def save(self, body, installed_models, *, validate_thinking):
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            previous, cursor = self.config(db)
+            settings = validate_settings(body, previous)
+            if settings['enabled'] and settings['model'] not in installed_models:
+                raise ValueError('Choose an installed model.')
+            if 'thinking' in body:
+                settings['thinking'] = validate_thinking(settings['model'], settings['thinking'])
+            if previous['token'] != settings['token']:
+                cursor = 0
+                db.execute('DELETE FROM sessions')
+                db.execute('DELETE FROM inbox')
+                db.execute('DELETE FROM usage_activity')
+            db.execute('INSERT OR REPLACE INTO config VALUES (1, ?, ?)', (json.dumps(settings), cursor))
+        self.wake.set()
+        self.poll_wake.set()
+        return settings
+
+    def public_settings(self):
+        settings = self.settings()
+        status = ('Telegram polling temporarily unavailable'
+                  if self.status == 'Listening' and self.poll_error else self.status)
+        return {**{key: settings[key] for key in DEFAULTS}, 'token_saved': bool(settings['token']),
+                'status': status}
+
+    def usage_metrics(self, now=None):
+        now = time.time() if now is None else now
+        local = datetime.fromtimestamp(now)
+        day = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        starts = {
+            'all_time': None,
+            'month': day.replace(day=1),
+            'week': day - timedelta(days=day.weekday()),
+            'day': day,
+            'hour': local.replace(minute=0, second=0, microsecond=0),
+        }
+        # One read snapshot keeps active and period counts consistent with the queue.
+        with self.database(timeout=0.2) as db:
+            db.execute('BEGIN')
+            settings, _ = self.config(db)
+            idle = settings['idle_minutes']
+            active = db.execute('SELECT COUNT(*) FROM usage_activity WHERE last_seen > ?',
+                                (now - idle * 60,)).fetchone()[0] if settings['enabled'] else 0
+            queued = 0
+            if settings['enabled']:
+                waiting = db.execute("SELECT sender FROM inbox WHERE state='pending' AND arrived > ?",
+                                     (now - idle * 60,))
+                queued = sum(self.allowed(settings, row['sender']) for row in waiting)
+            periods = {}
+            for name, start in starts.items():
+                base = 'SELECT COUNT(*), COUNT(DISTINCT sender) FROM usage_connections'
+                counts = (db.execute(base).fetchone() if start is None else
+                          db.execute(base + ' WHERE connected_at >= ?', (start.timestamp(),)).fetchone())
+                periods[name] = {'connections': counts[0], 'unique_users': counts[1]}
+        return {'active_users': active, 'queued_messages': queued,
+                'idle_minutes': idle, 'periods': periods}
+
+    @staticmethod
+    def record_activity(db, sender, seen, idle_minutes):
+        previous = db.execute('SELECT last_seen FROM usage_activity WHERE sender=?', (sender,)).fetchone()
+        if previous is None or seen - previous['last_seen'] >= idle_minutes * 60:
+            db.execute('INSERT INTO usage_connections VALUES (?, ?)', (sender, seen))
+        db.execute('INSERT OR REPLACE INTO usage_activity VALUES (?, ?)', (sender, seen))
+
+    @staticmethod
+    def allowed(settings, sender):
+        return settings['allow_all'] or sender in settings['allowed_users']
+
+    def receive(self, settings, cursor, limit=QUEUE_LIMIT):
+        updates = telegram_call(settings['token'], 'getUpdates', offset=cursor, limit=limit,
+                                timeout=15, allowed_updates=['message'])
+        if not updates:
+            return
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current, cursor = self.config(db)
+            if current['token'] != settings['token'] or not current['enabled']:
+                return
+            seen = time.time()
+            for update in updates:
+                identifier = update['update_id']
+                if identifier < cursor:
+                    continue
+                message = update.get('message', {})
+                chat, sender = message.get('chat', {}), message.get('from', {})
+                text = message.get('text', '').strip()
+                media = message_media(message)
+                if media:
+                    text = (message.get('caption') or '').strip()
+                if (chat.get('type') == 'private' and isinstance(chat.get('id'), int)
+                        and isinstance(sender.get('id'), int) and not sender.get('is_bot')
+                        and (text or media) and self.allowed(current, sender['id'])):
+                    inserted = db.execute('INSERT OR IGNORE INTO inbox (id, chat, sender, text, arrived, media) VALUES (?, ?, ?, ?, ?, ?)',
+                               (identifier, chat['id'], sender['id'], text[:4096], message.get('date', time.time()),
+                                json.dumps(media) if media else None))
+                    if inserted.rowcount:
+                        self.record_activity(db, sender['id'], seen, current['idle_minutes'])
+                        if self.tasks is not None and (media or (not text.startswith('/') and not standalone_trigger(text))):
+                            self.tasks.on_message('telegram', bot_scope(current['token'], sender['id']),
+                                                  chat['id'], seen)
+            db.execute('UPDATE config SET cursor=? WHERE id=1',
+                       (max(cursor, max(update['update_id'] for update in updates) + 1),))
+        self.wake.set()
+
+    def next_item(self):
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            settings, cursor = self.config(db)
+            cutoff = time.time() - settings['idle_minutes'] * 60
+            db.execute('DELETE FROM sessions WHERE seen <= ?', (cutoff,))
+            db.execute('DELETE FROM inbox WHERE arrived <= ?', (cutoff,))
+            return settings, cursor, db.execute('SELECT * FROM inbox ORDER BY id LIMIT 1').fetchone()
+
+    def deliver(self, token, item):
+        parts = item['part']
+        for index, part in enumerate(split_reply(item['reply'])):
+            if index < item['part']:
+                continue
+            current = self.settings()
+            if current['token'] != token or not current['enabled'] or not self.allowed(current, item['sender']):
+                return
+            try:
+                telegram_call(token, 'sendMessage', chat_id=item['chat'], text=part,
+                              link_preview_options={'is_disabled': True})
+            except TelegramError as exc:
+                log_telegram('delivery_failed', update_id=item['id'], part=index + 1,
+                             permanent=exc.permanent, http_status=exc.http_status, code=exc.code)
+                if not exc.permanent:
+                    raise
+                self.discard(token, item['id'])
+                return
+            with self.database() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if self.config(db)[0]['token'] == token:
+                    db.execute('UPDATE inbox SET part=? WHERE id=?', (index + 1, item['id']))
+            parts = index + 1
+        self.discard(token, item['id'])
+        log_telegram('reply_delivered', update_id=item['id'], parts=parts)
+
+    def discard(self, token, identifier):
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self.config(db)[0]['token'] == token:
+                db.execute('DELETE FROM inbox WHERE id=?', (identifier,))
+        self.poll_wake.set()
+
+    def task_input(self, token, item):
+        if item['media']:
+            return None
+        text = item['text']
+        if is_command(text):
+            return text
+        replay_source = str(item['id']) if item['state'] == 'running' else None
+        if self.tasks and self.tasks.continuation('telegram', bot_scope(token, item['sender']),
+                                                 item['chat'], text, replay_source=replay_source):
+            return f'/task {text}'
+        return None
+
+    def task_needs_model(self, token, item, text):
+        if not self.task_interpreter or not is_free_form_command(text):
+            return False
+        argument = text[5:].strip()
+        parsed = common_task(argument)
+        return not (parsed or self.tasks.continuation('telegram', bot_scope(token, item['sender']), item['chat'], argument,
+                                               replay_source=str(item['id']) if item['state'] == 'running' else None))
+
+    def answer(self, settings, item, *, task_input=None, task_needs_model=False):
+        token = settings['token']
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current, _ = self.config(db)
+            if current['token'] != token or not current['enabled'] or not self.allowed(current, item['sender']):
+                return
+            session = db.execute('SELECT history FROM sessions WHERE chat=?', (item['chat'],)).fetchone()
+            history = json.loads(session['history']) if session else []
+            db.execute("UPDATE inbox SET state='running' WHERE id=?", (item['id'],))
+        text = item['text']
+        media = json.loads(item['media']) if item['media'] else None
+        reset = not media and text == '/reset'
+        if task_input is None and not media and self.tasks is not None and is_command(text):
+            task_input = text
+        if task_input is not None:
+            scope = bot_scope(token, item['sender'])
+            def interpret(mode, request):
+                result = self.task_interpreter(mode, request, model=current['model'], device=current['device'])
+                latest = self.settings()
+                if latest['token'] != token or not latest['enabled'] or not self.allowed(latest, item['sender']):
+                    raise RuntimeError('Telegram task authorization changed')
+                return result
+
+            reply = self.tasks.command('telegram', scope, item['chat'], task_input, source=str(item['id']),
+                                       trace_id=item['id'], relative_base=item['arrived'],
+                                       interpret=interpret if task_needs_model else None)
+            if reply.startswith(('Task scheduled:', 'Task recorded:')):
+                # A following message can already be in the same polled batch.
+                with self.database() as db:
+                    following = db.execute("""SELECT 1 FROM inbox WHERE id > ? AND sender=? AND chat=?
+                                            AND state='pending' AND text NOT LIKE '/%' LIMIT 1""",
+                                           (item['id'], item['sender'], item['chat'])).fetchone()
+                if following:
+                    self.tasks.on_message('telegram', scope, item['chat'], time.time())
+        elif reset:
+            reply = 'Conversation cleared.'
+        elif not media and text in ('/start', '/help'):
+            reply = 'Send text, a photo, an audio clip, or a short video to chat. Use /reset to clear this conversation or /task to schedule an action.'
+        elif item['state'] == 'running':
+            reply = FAILURE_REPLY
+            log_telegram('generation_interrupted', update_id=item['id'])
+        else:
+            notified = False
+            started = time.monotonic()
+
+            def log_event(event, **fields):
+                log_telegram(event, update_id=item['id'], **fields)
+
+            log_event('generation_started', model=current['model'], thinking=current['thinking'],
+                      device=current['device'],
+                      input_chars=len(text), history_messages=len(history),
+                      reply_budget=current['max_output_tokens'], media_kind=media['kind'] if media else None)
+
+            def on_thinking(chunk):
+                nonlocal notified
+                if notified or not chunk.strip():
+                    return
+                notified = True
+                try:
+                    latest = self.settings()
+                    if (latest['token'] == token and latest['enabled']
+                            and self.allowed(latest, item['sender'])):
+                        telegram_call(token, 'sendMessage', chat_id=item['chat'],
+                                      text=random.choice(THINKING_REPLIES), request_timeout=(2, 3))
+                except (TelegramError, sqlite3.Error, OSError) as exc:
+                    log_event('thinking_notice_failed', error_type=type(exc).__name__,
+                              http_status=getattr(exc, 'http_status', None))
+
+            success = False
+            try:
+                media_kwargs = {'media': media} if media else {}
+                reply = self.generate(current, history, text, on_thinking=on_thinking, log_event=log_event,
+                                      **media_kwargs).strip()
+                if not reply:
+                    raise TelegramError('Empty model reply.', code='empty_reply')
+            except TelegramMediaError as exc:
+                reply = str(exc)
+                log_event('media_rejected', media_kind=media['kind'], code=exc.code)
+            except Exception as exc:
+                reply = FAILURE_REPLY
+                log_event('generation_failed', error_type=type(exc).__name__, code=getattr(exc, 'code', None),
+                          elapsed_ms=round((time.monotonic() - started) * 1000))
+            else:
+                success = reply != FAILURE_REPLY
+                log_event('generation_finished', reply_chars=len(reply),
+                          elapsed_ms=round((time.monotonic() - started) * 1000))
+            if success:
+                description = {'audio': '[Audio attachment]', 'vision': '[Photo attachment]', 'video': '[Video attachment]'}
+                user_text = f"{description[media['kind']]} {text}".strip() if media else text
+                history = (history + [{'role': 'user', 'content': user_text},
+                                      {'role': 'assistant', 'content': reply}])[-12:]
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self.config(db)[0]['token'] != token:
+                return
+            if reset:
+                db.execute('DELETE FROM sessions WHERE chat=?', (item['chat'],))
+            elif history:
+                db.execute('INSERT OR REPLACE INTO sessions VALUES (?, ?, ?)',
+                           (item['chat'], time.time(), json.dumps(history)))
+            db.execute("UPDATE inbox SET state='reply', reply=?, text='', arrived=?, media=NULL WHERE id=?",
+                       (reply, time.time(), item['id']))
+        if reset:
+            log_telegram('conversation_reset', update_id=item['id'])
+
+    def step(self):
+        settings, _, item = self.next_item()
+        if not settings['enabled']:
+            self.status = 'Disabled'
+            return 30
+        if item is None:
+            self.status = 'Listening'
+            return 2
+        elif not self.allowed(settings, item['sender']):
+            self.discard(settings['token'], item['id'])
+        elif item['state'] == 'reply':
+            self.status = 'Sending reply'
+            self.deliver(settings['token'], item)
+        else:
+            task_input = self.task_input(settings['token'], item) if self.tasks is not None else None
+            task_needs_model = self.task_needs_model(settings['token'], item, task_input) if task_input else False
+            if self.tasks is not None and not item['media'] and not task_input and standalone_trigger(item['text']):
+                # The preceding inbox item may have created a draft after this update arrived.
+                self.tasks.on_message('telegram', bot_scope(settings['token'], item['sender']),
+                                      item['chat'], item['arrived'] + 1)
+            if task_input and not task_needs_model:
+                self.answer(settings, item, task_input=task_input)
+            elif self.reserve():
+                self.status = 'Generating'
+                try:
+                    self.answer(settings, item, task_input=task_input, task_needs_model=task_needs_model)
+                finally:
+                    self.release()
+            else:
+                self.status = 'Waiting for Ollama to be free'
+                return 1
+        return 0
+
+    def poll(self):
+        with self.database() as db:
+            settings, cursor = self.config(db)
+            size = db.execute('SELECT COUNT(*) FROM inbox').fetchone()[0]
+        if not settings['enabled']:
+            self.poll_error = False
+            return 30
+        slots = INBOX_CAPACITY - size
+        if slots <= 0:
+            return 2
+        self.receive(settings, cursor, min(QUEUE_LIMIT, slots))
+        self.poll_error = False
+        return 0
+
+    def loop(self):
+        while True:
+            self.wake.clear()
+            try:
+                delay = self.step()
+            except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
+                self.status = 'Telegram or local storage temporarily unavailable'
+                log_telegram('worker_error', error_type=type(exc).__name__,
+                             http_status=getattr(exc, 'http_status', None),
+                             code=getattr(exc, 'code', None))
+                delay = 5
+            self.wake.wait(delay)
+
+    def polling_loop(self):
+        while True:
+            self.poll_wake.clear()
+            try:
+                delay = self.poll()
+            except (TelegramError, sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
+                self.poll_error = True
+                log_telegram('polling_error', error_type=type(exc).__name__,
+                             http_status=getattr(exc, 'http_status', None),
+                             code=getattr(exc, 'code', None))
+                delay = 5
+            self.poll_wake.wait(delay)
+
+    def start(self):
+        if self.thread is None:
+            if not LOGGER.handlers:
+                LOGGER.addHandler(logging.StreamHandler())
+                LOGGER.setLevel(logging.INFO)
+                LOGGER.propagate = False
+            log_telegram('worker_started')
+            self.thread = threading.Thread(target=self.loop, name='telegram-replies', daemon=True)
+            self.thread.start()
+            threading.Thread(target=self.polling_loop, name='telegram-polling', daemon=True).start()

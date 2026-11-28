@@ -34,8 +34,100 @@ def weather_target(result: dict, instruction: str) -> str | None:
         return None
 
 
+def current_weather_locations(instruction: str) -> list[str]:
+    """Recognize direct current-weather questions with literal place names."""
+    match = re.fullmatch(
+        r"\s*(?:(?:what(?:'s| is) the weather(?: like)?|current weather|weather)"
+        r"(?: right now| now)? (?:in|for)|(?:какая |какая сейчас )?погода в) (.+?)\s*[?!.]?\s*",
+        instruction, re.I)
+    if not match:
+        return []
+    location_list = match[1]
+    separator = r"(?:,\s*(?:and\s+|и\s+)?|\s+(?:and|и)\s+)(?![^()]*\))"
+    locations = re.split(separator, location_list, flags=re.I)
+    name = r"[^\W\d_]+(?:[ .’'\-][^\W\d_]+)*"
+    place = rf"{name}(?: \({name}(?:, {name})*\))?"
+    if (not 1 <= len(locations) <= 8
+            or re.search(r'\b(?:today|tomorrow|tonight|yesterday|next|hourly|сегодня|завтра|вчера)\b',
+                         location_list, re.I)
+            or any(not re.fullmatch(place, location) for location in locations)):
+        return []
+    return list(dict.fromkeys(locations))
+
+
+def current_weather_evidence(result: dict, location: str) -> dict:
+    """Treat exact-name geocoding candidates in different jurisdictions as ambiguous."""
+    requested = re.sub(r'\s*\(.*\)$', '', location).casefold()
+    place = result.get('location') or {}
+    if not result.get('ok') or str(place.get('name') or '').casefold() != requested:
+        return result
+
+    def jurisdiction(candidate):
+        return (str(candidate.get('country_code') or candidate.get('country') or '').casefold(),
+                str(candidate.get('admin1') or '').casefold())
+
+    qualifier = location[location.rfind('(') + 1:-1].casefold() if location.endswith(')') else ''
+    country, region = jurisdiction(place)
+    for candidate in place.get('alternatives', []):
+        name = str(candidate.get('name') or '').split(',', 1)[0].strip().casefold()
+        other_country, other_region = jurisdiction(candidate)
+        different = ((country and other_country and country != other_country)
+                     or (region and other_region and region != other_region))
+        if (name == requested and different and
+                (not qualifier or qualifier in {other_country, other_region,
+                                                 str(candidate.get('country') or '').casefold()})):
+            return {**result, 'ok': False, 'error_code': 'ambiguous_location'}
+    return result
+
+
+def render_current_weather(results: list[dict]) -> tuple[str, bool]:
+    """Render one row per requested place using only the returned observations."""
+    lines = ['| Location | Current conditions |', '|---|---|']
+    complete = True
+    for result in results:
+        name = result['requested_location']
+        forecast = result.get('forecast') or {}
+        current = forecast.get('current') or {}
+        units = (forecast.get('units') or {}).get('temperature')
+        temperature = current.get('temperature_2m')
+        if (result.get('ok') and isinstance(temperature, (int, float))
+                and not isinstance(temperature, bool) and math.isfinite(temperature)
+                and units and current.get('time')):
+            summary = f"{temperature:g} {units}"
+            if condition := current.get('condition'):
+                summary += f", {condition.replace('_', ' ')}"
+            summary += f" at {current['time']}"
+            if forecast.get('timezone'):
+                summary += f" ({forecast['timezone']})"
+            if url := forecast.get('source_url'):
+                provider = forecast.get('provider') or 'Weather provider'
+                summary += f" · [{provider}]({url})"
+        else:
+            complete = False
+            if result.get('error_code') == 'ambiguous_location':
+                summary = 'Multiple places match. Which region or country did you mean?'
+            elif result.get('error_code') == 'location_unavailable':
+                summary = 'Location could not be verified. Please confirm the region or nearby city.'
+            else:
+                summary = 'Current conditions could not be verified.'
+        lines.append(f'| {name} | {summary} |')
+    return '\n'.join(lines), complete
+
+
 def prepare_weather_arguments(arguments: dict, instruction: str) -> dict:
     arguments = dict(arguments)
+    if 'latitude' in arguments or 'longitude' in arguments:
+        number = r'[+-]?\d+(?:\.\d+)?'
+        pairs = re.findall(rf'(?<![\w.])({number})\s*[,;]\s*({number})(?![\w.])', instruction)
+        labelled = re.findall(
+            rf'\b(?:lat(?:itude)?)[ :=]+({number})[ ,;]+(?:lon(?:gitude)?)[ :=]+({number})(?![\w.])',
+            instruction, re.I)
+        coordinates = (arguments.get('latitude'), arguments.get('longitude'))
+        if not any(coordinates == (float(lat), float(lon)) for lat, lon in pairs + labelled):
+            arguments.pop('latitude', None)
+            arguments.pop('longitude', None)
+            if not str(arguments.get('location') or '').strip():
+                raise ValueError('Weather coordinates must appear in the user request, or provide a place name.')
     if re.search(r'\btomorrow\b|завтра', instruction, re.I):
         arguments['days'] = max(2, arguments.get('days', 3))
     return arguments

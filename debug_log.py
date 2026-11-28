@@ -11,6 +11,7 @@ import os
 import platform
 import subprocess
 import threading
+import time
 import uuid
 from datetime import datetime
 from contextvars import ContextVar
@@ -23,6 +24,8 @@ DEBUG_LOG_FILE = Path(os.getenv(
     "OLLAMA_DEBUG_LOG", Path(__file__).parent / "debug.log"
 ))
 _WRITE_LOCK = threading.Lock()
+_HOST_STATE_LOCK = threading.Lock()
+_HOST_STATE_CACHE = None
 _ACTIVE_LOG = ContextVar("active_diagnostic", default=None)
 
 
@@ -39,8 +42,15 @@ def record_attempt(function):
                 diagnostic.event("attempt_cancelled" if isinstance(exc, (InterruptedError, KeyboardInterrupt))
                                  else "attempt_failed", exception=repr(exc), success=False)
                 diagnostic.capture_ollama_service_log("attempt_ended")
+                details = kwargs.get('run_details')
+                if details is not None:
+                    details.update(diagnostic_id=diagnostic.dialog_id,
+                                   diagnostic_path=str(diagnostic.path))
             raise
         finally:
+            active = _ACTIVE_LOG.get()
+            if active is not None:
+                active.flush()
             _ACTIVE_LOG.reset(token)
     return wrapped
 
@@ -64,6 +74,10 @@ class DiagnosticLog:
         self.path = trace_dir / (self.dialog_id + ".jsonl")
         _ACTIVE_LOG.set(self)
         self.started_at = _now()
+        self._pending = []
+        self._pending_chars = 0
+        self._last_flush = time.monotonic()
+        self._lock = threading.Lock()
         header = {
             "timestamp": self.started_at,
             "event": "dialog_start",
@@ -100,20 +114,42 @@ class DiagnosticLog:
         if data is not None:
             record["data"] = data
         encoded = json.dumps(record, ensure_ascii=False, default=_json_default) + "\n"
-        with _WRITE_LOCK:
-            # If another request replaced the file, do not contaminate its trace.
-            try:
-                with self.path.open("r", encoding="utf-8") as handle:
-                    first_line = handle.readline()
-                if self.dialog_id not in first_line:
-                    return
-                with self.path.open("a", encoding="utf-8") as handle:
-                    handle.write(encoded)
+        with self._lock:
+            self._pending.append(encoded)
+            self._pending_chars += len(encoded)
+            if (kind != 'ollama_stream_line' or self._pending_chars >= 64 * 1024
+                    or time.monotonic() - self._last_flush >= 0.25):
+                self._flush_locked()
+
+    def _flush_locked(self):
+        if not self._pending:
+            return
+        try:
+            # The trace path is unique. A replaced file must still be ignored.
+            with self.path.open('r+', encoding='utf-8') as handle:
+                if self.dialog_id in handle.readline():
+                    handle.seek(0, os.SEEK_END)
+                    handle.writelines(self._pending)
                     handle.flush()
-            except OSError:
-                return
+        except OSError:
+            pass
+        finally:
+            self._pending.clear()
+            self._pending_chars = 0
+            self._last_flush = time.monotonic()
+
+    def flush(self):
+        with self._lock:
+            self._flush_locked()
 
     def capture_host_state(self, reason: str) -> None:
+        global _HOST_STATE_CACHE
+        if reason == 'dialog_start':
+            with _HOST_STATE_LOCK:
+                cached = _HOST_STATE_CACHE
+            if cached and time.monotonic() - cached[0] < 3:
+                self.event('host_state', cached[1], reason=reason, cached=True)
+                return
         commands = {
             "memory": ["free", "-h"],
             "swap": ["swapon", "--show"],
@@ -131,6 +167,9 @@ class DiagnosticLog:
                 }
             except Exception as exc:
                 output[name] = {"command": command, "error": repr(exc)}
+        if reason == 'dialog_start':
+            with _HOST_STATE_LOCK:
+                _HOST_STATE_CACHE = time.monotonic(), output
         self.event("host_state", output, reason=reason)
 
     def capture_ollama_service_log(self, reason: str) -> str:

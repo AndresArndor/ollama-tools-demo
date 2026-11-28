@@ -27,7 +27,8 @@ class ModelSwitchTests(unittest.TestCase):
 
     def test_selection_persists_and_followup_uses_new_model_with_original_context(self):
         before = self.seed()
-        with patch.object(web_app.main, 'get_installed_models', return_value=['old', 'new']):
+        with patch.object(web_app.main, 'get_installed_models', return_value=['old', 'new']), \
+             patch.object(web_app, 'context_memory_plan', return_value={'useful_context_tokens': 8192}):
             response = self.change()
         self.assertEqual(response.status_code, 200)
         after = chat_store.load_chat('switch', 'old')
@@ -35,7 +36,7 @@ class ModelSwitchTests(unittest.TestCase):
         self.assertEqual(after['id'], before['id'])
         self.assertEqual(after['title'], before['title'])
         self.assertEqual(after['turns'], before['turns'])
-        self.assertEqual(after['context_tokens'], 4096)
+        self.assertEqual(after['context_tokens'], 8192)
         self.assertTrue(after['coding_mode'])
         def run(instruction, model, **kwargs):
             self.assertEqual(model, 'new')

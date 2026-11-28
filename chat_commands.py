@@ -17,17 +17,20 @@ Commands do not become model context. No shell commands are executed."""
 def context_report(chat):
     import main
     messages, turns = context_messages(chat)
-    schemas, _ = main.load_tools(diagnostics=False, coding_mode=bool(chat.get('coding_mode')))
+    schemas = []
+    if not chat.get('tools_disabled'):
+        schemas, _ = main.load_tools(diagnostics=False, coding_mode=bool(chat.get('coding_mode')))
     if chat.get('model_capabilities') is not None and 'tools' not in chat['model_capabilities']:
         schemas = []
     payload = {'messages': [{'role': 'system', 'content': main.build_system_prompt(
         available_tools=[s['function']['name'] for s in schemas])}] + messages, 'tools': schemas}
     summary = chat.get('summary') or {}
+    saved_turns = sum(turn.get('stop_reason') != 'generating' for turn in chat.get('turns', []))
     return ('Context for the next request (before the new message):\n'
             f'Model: {chat.get("model", "unknown")}\n'
             f'Estimated input: {main.estimated_input_tokens(payload):,} tokens; '
             f'window: {chat.get("context_tokens", main.DEFAULT_CONTEXT_TOKENS):,}\n'
-            f'Recent whole turns included: {turns}; saved history: {len(chat.get("turns", []))}\n'
+            f'Recent whole turns included: {turns}; saved history: {saved_turns}\n'
             f'Summary: {"through saved turn " + str(summary["through_turn"] + 1) if summary else "none"}\n'
             f'Persistent instructions: {len(chat.get("instructions", ""))} characters\n'
             f'Tools: {", ".join(s["function"]["name"] for s in schemas) or "none"}\n'
@@ -87,7 +90,7 @@ def execute_command(chat, text, *, model=None, device='cpu', settings=None,
         before = main.estimated_input_tokens({'messages': context_messages(chat)[0]})
         failure_details = {}
         if not main.compact_chat(chat, model or chat['model'], settings.get('timeout', 600),
-                                 settings.get('keep_alive', '5m'), force=True, device=device,
+                                 settings.get('keep_alive', '15m'), force=True, device=device,
                                  context_tokens=limit, cancel_event=cancel_event, failure_details=failure_details):
             return 'Compaction skipped: ' + failure_details.get('reason', 'The model did not return a valid summary.') + ' Existing context and full history are unchanged.'
         after = main.estimated_input_tokens({'messages': context_messages(chat)[0]})

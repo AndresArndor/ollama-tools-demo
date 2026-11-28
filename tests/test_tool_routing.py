@@ -179,6 +179,8 @@ class RoutingTests(unittest.TestCase):
         self.assertIn('requires_selection',wiki)
         self.assertNotIn('weather',wiki.casefold())
         self.assertIn('Never invent a location',weather)
+        self.assertNotIn('Current local', direct)
+        self.assertEqual(direct, main.build_system_prompt(available_tools=[]))
     def test_ambiguous_lookup_uses_structured_selection_before_answer(self):
         from tools.wikipedia_search import SCHEMA
         decisions=[{'mode':'tool','tool':'wikipedia_search','arguments':{'query':'subject'}},

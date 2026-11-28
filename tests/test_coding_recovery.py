@@ -42,6 +42,11 @@ class CodingRecoveryTests(unittest.TestCase):
             if len(payloads) == 2:
                 self.assertIn('Coding recovery:', payload['messages'][-1]['content'])
                 return response(call={'operation': 'create', 'path': 'game.py', 'content': 'print("game")\n'}, count=5)
+            self.assertIn('Post-write verification:', payload['messages'][-1]['content'])
+            receipt = json.loads(next(m['content'] for m in reversed(payload['messages'])
+                                      if m.get('role') == 'tool'))
+            self.assertTrue(receipt['change_confirmed'])
+            self.assertNotIn('diff', receipt)
             if on_content: on_content('Saved game.py; code not executed.')
             return response('Saved game.py; code not executed.', count=9)
         answer, details, events, count = self.run_coding(chat)
@@ -71,6 +76,105 @@ class CodingRecoveryTests(unittest.TestCase):
                          ('workspace_files', 'create', 'game.py'))
         self.assertTrue(any(m.get('thinking') == 'Planning the code.' for m in details['messages']))
         self.assertFalse(any('Coding recovery:' in m.get('content', '') for m in details['messages']))
+
+    def test_root_list_is_upgraded_to_recursive_find(self):
+        self.create('sites/demo/index.html', '<h1>Demo</h1>')
+        payloads=[]
+        replies=iter([
+            response(call={'operation':'list','path':'.','offset':0,'limit':100}),
+            response('Found the existing site.'),
+        ])
+        def chat(session,payload,*args,**kwargs):
+            payloads.append(payload)
+            return next(replies)
+        _,details,events,count=self.run_coding(chat,instruction='Inspect the coding workspace')
+        self.assertEqual(count,2)
+        self.assertTrue(details['success'],details)
+        first=next(item for item in details['tool_trace'] if item.get('tool')=='workspace_files')
+        self.assertEqual(first['arguments']['operation'],'find')
+        receipt=json.loads(next(m['content'] for m in payloads[1]['messages'] if m.get('role')=='tool'))
+        self.assertIn('sites/demo/index.html',{item['path'] for item in receipt['entries']})
+        self.assertTrue(any(kind=='status' and data.get('message')=='workspace_recursive_discovery'
+                            for kind,data in events if isinstance(data,dict)))
+
+    def test_site_discovery_is_scoped_and_tool_schema_stays_stable(self):
+        self.create('sites/snake/index.html','<h1>Snake</h1>')
+        self.create('snake_game.py','print("terminal snake")\n')
+        payloads=[]
+        replies=iter([response(call={'operation':'list','path':'.','limit':100}),
+                      response('Inspected the site tree.')])
+        def chat(session,payload,*args,**kwargs):
+            payloads.append(payload)
+            return next(replies)
+        _,details,_,_=self.run_coding(chat,instruction='Inspect the Snake website')
+        self.assertTrue(details['success'],details)
+        self.assertEqual([[tool['function']['name'] for tool in payload['tools']] for payload in payloads],
+                         [['page_check','workspace_files'],['page_check','workspace_files']])
+        first=next(item for item in details['tool_trace'] if item.get('tool')=='workspace_files')
+        self.assertEqual((first['arguments']['operation'],first['arguments']['path']),('find','sites'))
+        receipt=json.loads(next(m['content'] for m in payloads[1]['messages'] if m.get('role')=='tool'))
+        paths={item['path'] for item in receipt['entries']}
+        self.assertIn('sites/snake/index.html',paths)
+        self.assertNotIn('snake_game.py',paths)
+
+    def test_small_sequential_reads_suggest_the_bounded_default(self):
+        source = 'value = 1\n' * 350
+        self.create('app.py', source)
+        payloads = []
+        replies = iter([
+            response(call={'operation': 'read', 'path': 'app.py', 'limit': 200}),
+            response(call={'operation': 'read', 'path': 'app.py', 'offset': 200, 'limit': 200}),
+            response(call={'operation': 'read', 'path': 'app.py', 'offset': 400}),
+            response('Reviewed the file.'),
+        ])
+
+        def chat(session, payload, *args, **kwargs):
+            payloads.append(json.loads(json.dumps(payload)))
+            return next(replies)
+
+        _, details, _, _ = self.run_coding(chat, instruction='Inspect app.py')
+        self.assertTrue(details['success'], details)
+        first, second, last = [json.loads(p['messages'][-1]['content']) for p in payloads[1:]]
+        self.assertEqual(first['content'], source[:200])
+        self.assertNotIn('read_hint', first)
+        self.assertEqual(second['content'], source[200:400])
+        self.assertIn('offset 400', second['read_hint'])
+        self.assertEqual(last['content'], source[400:])
+        self.assertIsNone(last['next_offset'])
+
+    def test_exact_duplicate_read_gets_one_focused_edit_recovery(self):
+        created=self.create('app.py','value = 1\n')
+        read = response(call={'operation':'read','path':'app.py','offset':0,'limit':4000})
+        replies=iter([
+            read,
+            read,
+            response(call={'operation':'edit','path':'app.py','old_text':'value = 1',
+                           'new_text':'value = 2','expected_sha256':created['sha256']}),
+            response('Updated app.py; code not executed.'),
+        ])
+        _,details,events,count=self.run_coding(lambda *args,**kwargs:next(replies),
+                                               instruction='Update app.py value to 2')
+        self.assertEqual(count,4)
+        self.assertTrue(details['success'],details)
+        self.assertEqual((self.root/'app.py').read_text(),'value = 2\n')
+        self.assertEqual(sum(item.get('status')=='duplicate_read' for item in details['tool_trace']),1)
+        self.assertTrue(any(item.get('status')=='tool_loop_recovery' for item in details['tool_trace']))
+        self.assertTrue(any(kind=='status' and data.get('message')=='tool_loop_recovery'
+                            for kind,data in events if isinstance(data,dict)))
+
+    def test_duplicate_read_after_focused_recovery_stops(self):
+        self.create('app.py', 'value = 1\n')
+        replies = iter([
+            response(call={'operation': 'read', 'path': 'app.py', 'offset': offset, 'limit': limit})
+            for offset, limit in ((0, 4000), (1, 3), (2, 3))
+        ])
+        _, details, _, count = self.run_coding(lambda *args, **kwargs: next(replies),
+                                               instruction='Update app.py value to 2')
+        self.assertEqual(count, 3)
+        self.assertFalse(details['success'])
+        self.assertEqual(details['stop_reason'], 'no_progress')
+        self.assertEqual(sum(item.get('status') == 'tool_loop_recovery'
+                             for item in details['tool_trace']), 1)
 
     def test_exact_json_tool_envelope_is_recovered_and_executed(self):
         self.create('sites/example/index.html', '<h1>Example</h1>')
@@ -171,7 +275,7 @@ class CodingRecoveryTests(unittest.TestCase):
         self.assertFalse(details['evidence_sufficient'])
         self.assertTrue(answer.startswith('The model did not finish the coding task.'))
         self.assertIn('Model response (unverified):', answer)
-        self.assertIn('requested file change was not performed', details['error'])
+        self.assertIn('before performing the requested file change', details['error'])
 
     def test_failed_write_cannot_be_hidden_by_a_success_claim(self):
         self.create('file.py', 'before')
@@ -212,6 +316,69 @@ class CodingRecoveryTests(unittest.TestCase):
         self.assertTrue(details['success'])
         self.assertEqual(details['workspace_write_failures'], {})
         self.assertEqual((self.root / 'file.py').read_text(), 'after')
+
+    def test_rejected_edit_keeps_correction_quiet_and_reuses_exact_source(self):
+        created = self.create('file.py', 'before')
+        edit = {'operation': 'edit', 'path': 'file.py', 'old_text': 'before',
+                'expected_sha256': created['sha256']}
+        replies = iter([
+            response(call={'operation': 'read', 'path': 'file.py'}),
+            response(call={**edit, 'new_text': 'before'}),
+            response(call={**edit, 'old_text': 'invented', 'new_text': 'after'}),
+            response(call={**edit, 'new_text': 'after'}),
+            response('Updated file.py.'),
+        ])
+        payloads = []
+
+        def chat(session, payload, *args, **kwargs):
+            payloads.append({**payload, 'messages': list(payload['messages'])})
+            return next(replies)
+
+        _, details, _, _ = self.run_coding(chat, instruction='Edit file.py')
+        self.assertTrue(details['success'], details)
+        self.assertEqual([payload['think'] for payload in payloads], [True, True, False, False, True])
+        read = json.loads(payloads[1]['messages'][-1]['content'])
+        self.assertEqual(read['content'], 'before')
+        self.assertEqual(read['sha256'], created['sha256'])
+        self.assertNotIn('numbered_preview', read)
+        missing = json.loads(payloads[3]['messages'][-1]['content'])
+        self.assertEqual(missing['error_code'], 'anchor_not_found')
+        self.assertEqual(missing['matches'], 0)
+
+    def test_missing_hash_read_triggers_a_separate_bounded_write_recovery(self):
+        created = self.create('file.py', 'before')
+        payloads = []
+        replies = iter([
+            response('I will fix the file.'),
+            response(call={'operation': 'edit', 'path': 'file.py',
+                           'new_text': 'after'}),
+            response(call={'operation': 'read', 'path': 'file.py'}),
+            response(call={'operation': 'edit', 'path': 'file.py',
+                           'new_text': 'after', 'expected_sha256': created['sha256']}),
+            response('Updated file.py; code not executed.'),
+        ])
+        def chat(session, payload, *args, **kwargs):
+            payloads.append(json.loads(json.dumps(payload)))
+            return next(replies)
+
+        answer, details, events, count = self.run_coding(chat, instruction='Fix file.py')
+
+        self.assertEqual(count, 5)
+        self.assertTrue(details['success'])
+        self.assertTrue(details['coding_recovery_used'])
+        self.assertTrue(details['missing_hash_recovery_used'])
+        self.assertEqual(details['workspace_write_failures'], {})
+        self.assertEqual((self.root / 'file.py').read_text(), 'after')
+        self.assertIn('Updated file.py', answer)
+        self.assertIn('Missing-hash recovery:', payloads[3]['messages'][-1]['content'])
+        recoveries = [data for kind, data in events
+                      if kind == 'status' and data.get('message') == 'missing_hash_write_recovery']
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual(recoveries[0]['path'], 'file.py')
+        round_four = next(data for kind, data in events
+                          if kind == 'status' and data.get('message') == 'model_round'
+                          and data.get('round') == 4)
+        self.assertEqual(round_four['recovery_kind'], 'missing_file_hash')
 
     def test_tool_limit_never_sends_coding_to_tool_free_fallback(self):
         answer, details, _, count = self.run_coding(lambda *args, **kwargs: response(call={

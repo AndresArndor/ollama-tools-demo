@@ -8,18 +8,22 @@ import time
 import threading
 from copy import deepcopy
 from collections import defaultdict
+from contextvars import ContextVar
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 
 import requests
+from urllib3.util import Timeout
 
 USER_AGENT = os.getenv(
     "OLLAMA_WEATHER_USER_AGENT",
     "ollama-tools-demo/1.0 (local personal assistant; contact: local-user)",
 )
 TIMEOUT = 12
+TELEGRAM_PROVIDER_BUDGET = 6
+_PROVIDER_DEADLINE = ContextVar('weather_provider_deadline', default=None)
 MAX_DAYS = 10
 LOCATION_FILE = Path(os.getenv(
     "OLLAMA_WEATHER_LOCATION_FILE", Path(__file__).parent.parent / "weather_location.json"
@@ -84,7 +88,14 @@ _CODES = {
 
 
 def _get_json(url: str, params: dict | None = None) -> dict:
-    response = requests.get(url, params=params, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
+    options = {'timeout': TIMEOUT}
+    deadline = _PROVIDER_DEADLINE.get()
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.Timeout('Weather lookup deadline reached.')
+        options = {'timeout': Timeout(total=remaining, connect=min(2, remaining)), 'allow_redirects': False}
+    response = requests.get(url, params=params, headers={"User-Agent": USER_AGENT}, **options)
     response.raise_for_status()
     data = response.json()
     if not isinstance(data, dict):
@@ -118,7 +129,8 @@ def _open_meteo_geocode(query: str, country_code: str | None = None) -> dict:
         "resolution_source": "Open-Meteo Geocoding",
         "country_bias": country_code.upper() if country_code else None,
         "alternatives": [{"name": x.get("name"), "admin1": x.get("admin1"),
-                           "country": x.get("country"), "latitude": x.get("latitude"),
+                           "country": x.get("country"), "country_code": x.get("country_code"),
+                           "latitude": x.get("latitude"),
                            "longitude": x.get("longitude")} for x in results[1:4]],
     }
 
@@ -222,7 +234,7 @@ def _configured_location() -> dict | None:
     return place
 
 
-def _resolve(location: str, latitude: Any, longitude: Any) -> tuple[dict, list[str]]:
+def _resolve(location: str, latitude: Any, longitude: Any, *, explicit_location=False) -> tuple[dict, list[str]]:
     failures = []
     supplied_lat = latitude is not None
     supplied_lon = longitude is not None
@@ -236,7 +248,10 @@ def _resolve(location: str, latitude: Any, longitude: Any) -> tuple[dict, list[s
     if location:
         if len(location) > 200:
             raise ValueError("location is too long")
-        configured = _configured_location()
+        if location.endswith(')') and ' (' in location:
+            name, qualifier = location[:-1].rsplit(' (', 1)
+            location = f'{name}, {qualifier}'
+        configured = None if explicit_location else _configured_location()
         country_bias = str((configured or {}).get("country_code") or "").upper() or None
         if ',' in location:
             country_bias = None
@@ -249,7 +264,9 @@ def _resolve(location: str, latitude: Any, longitude: Any) -> tuple[dict, list[s
         if country_bias:
             attempts.extend(((_open_meteo_geocode, country_bias),
                              (_nominatim_geocode, country_bias)))
-        attempts.extend(((_open_meteo_geocode, None), (_nominatim_geocode, None)))
+        attempts.append((_open_meteo_geocode, None))
+        if not explicit_location:
+            attempts.append((_nominatim_geocode, None))
         for resolver, bias in attempts:
             try:
                 place = resolver(location, bias)
@@ -261,6 +278,8 @@ def _resolve(location: str, latitude: Any, longitude: Any) -> tuple[dict, list[s
                 label = f"{resolver_name}[{bias or 'global'}]"
                 failures.append(f"{label}: {exc}")
         raise LookupError("unable to resolve location")
+    if explicit_location:
+        raise ValueError('Provide a city or coordinates for the weather lookup.')
     configured = _configured_location()
     return (configured if configured is not None else _network_location()), failures
 
@@ -371,7 +390,8 @@ def _met_forecast(place: dict, days: int, units: str) -> dict:
 
 
 def execute(location: str = "", latitude: float | None = None,
-            longitude: float | None = None, days: int = 3, units: str = "metric") -> dict:
+            longitude: float | None = None, days: int = 3, units: str = "metric",
+            *, explicit_location=False) -> dict:
     location = str(location or "").strip()
     if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_DAYS:
         return {"ok": False, "error_code": "invalid_days", "message": "days must be 1-10"}
@@ -379,7 +399,7 @@ def execute(location: str = "", latitude: float | None = None,
         return {"ok": False, "error_code": "invalid_units", "message": "use metric or imperial"}
     resolve_started = time.monotonic()
     try:
-        place, resolution_failures = _resolve(location, latitude, longitude)
+        place, resolution_failures = _resolve(location, latitude, longitude, explicit_location=explicit_location)
     except (ValueError, LookupError, RuntimeError, requests.RequestException) as exc:
         return {"ok": False, "error_code": "location_unavailable", "error": str(exc)[:500]}
     geocoding_seconds = time.monotonic() - resolve_started
@@ -425,3 +445,27 @@ def execute(location: str = "", latitude: float | None = None,
             provider_failures.append(f"{provider_name}: {exc}")
     return {"ok": False, "error_code": "forecast_unavailable", "location": place,
             "provider_failures": provider_failures}
+
+
+def execute_for_telegram(location="", latitude=None, longitude=None, days=3, units="metric"):
+    if not location.strip() and latitude is None and longitude is None:
+        return {"ok": False, "error_code": "location_required",
+                "message": "Which city should I check? You can also provide latitude and longitude."}
+    deadline = _PROVIDER_DEADLINE.set(time.monotonic() + TELEGRAM_PROVIDER_BUDGET)
+    try:
+        result = execute(location, latitude, longitude, days, units, explicit_location=True)
+    finally:
+        _PROVIDER_DEADLINE.reset(deadline)
+    if not result.get('ok'):
+        return {"ok": False, "error_code": result['error_code'],
+                "message": "Live weather is unavailable for that location. Check the city name or try again."}
+    forecast = result['forecast']
+    if not any(forecast.get(key) for key in ('current', 'daily', 'hourly')):
+        return {"ok": False, "error_code": "forecast_unavailable",
+                "message": "Live weather is unavailable for that location. Try again later."}
+    place = {key: result['location'].get(key) for key in ('name', 'admin1', 'country')}
+    return {"ok": True, "location": place, "forecast": {
+        **{key: forecast.get(key) for key in ('provider', 'timezone', 'units', 'current', 'daily')},
+        "hourly": forecast.get('hourly', [])[:8],
+        "hourly_sampling_note": "Only the first eight available forecast samples are included.",
+    }}
