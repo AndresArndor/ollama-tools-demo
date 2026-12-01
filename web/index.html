@@ -80,7 +80,10 @@
         <details id="generation-settings" class="generation-settings">
           <summary>Generation settings</summary>
           <div class="generation-settings-grid">
-            <label>Temperature <input id="setting-temperature" type="number" min="0" max="2" step="0.1" value="0"></label>
+            <div class="generation-temperature">
+              <div class="temperature-heading"><label for="setting-temperature">Temperature</label><output id="setting-temperature-value" for="setting-temperature">0</output></div>
+              <input id="setting-temperature" type="range" min="0" max="2" step="0.1" value="0">
+            </div>
             <label>Maximum output tokens <input id="setting-max-output" type="number" min="1" max="8192" step="1" value="2048"></label>
             <label>Tool iterations <input id="setting-tool-iterations" type="number" min="1" max="12" step="1" value="4"></label>
             <label>Timeout, seconds <input id="setting-timeout" type="number" min="10" max="3600" step="1" value="600"></label>
@@ -140,9 +143,22 @@
           <button id="telegram-test" type="button">Test connection</button>
           <button id="telegram-remove" type="button">Remove saved token</button>
         </div>
-        <label>Model <select id="telegram-model"></select></label>
+        <label>Model static/dynamic <select id="telegram-model-mode">
+          <option value="static">Static</option><option value="dynamic">Dynamic</option>
+        </select></label>
+        <label id="telegram-static-model">Model <select id="telegram-model"></select></label>
+        <label class="telegram-dynamic-model" hidden>Text model <select id="telegram-model-text"></select></label>
+        <label class="telegram-dynamic-model" hidden>Image model <select id="telegram-model-vision"></select></label>
+        <label class="telegram-dynamic-model" hidden>Voice and audio model <select id="telegram-model-audio"></select></label>
+        <label class="telegram-dynamic-model" hidden>Video model <select id="telegram-model-video"></select></label>
+        <label class="telegram-dynamic-model" hidden>Task command model <select id="telegram-model-task"></select></label>
         <label>Run on <select id="telegram-device"><option value="auto">Auto (Ollama default)</option><option value="cpu">CPU</option><option value="gpu">GPU</option></select></label>
-        <label>Thinking <select id="telegram-thinking"><option value="auto">Auto</option></select></label>
+        <label id="telegram-thinking-field">Thinking <select id="telegram-thinking"><option value="auto">Auto</option></select></label>
+        <div>
+          <div class="temperature-heading"><label for="telegram-temperature">Temperature</label><output id="telegram-temperature-value" for="telegram-temperature">Model default</output></div>
+          <input id="telegram-temperature" type="range" min="0" max="2" step="0.1" value="0.8" disabled>
+          <label class="telegram-enabled"><input id="telegram-default-temperature" type="checkbox" checked> Use model default</label>
+        </div>
         <label>Bot instructions <textarea id="telegram-instructions" rows="3" maxlength="4000"></textarea></label>
         <label>Access <select id="telegram-access"><option value="restricted">Allowed users only</option><option value="anyone">Anyone in a private chat</option></select></label>
         <label id="telegram-allowlist">Allowed Telegram user IDs <textarea id="telegram-users" rows="2" placeholder="Separate numeric IDs with commas or spaces"></textarea></label>

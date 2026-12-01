@@ -33,8 +33,13 @@ class DeviceTests(unittest.TestCase):
                     self.assertEqual(route.call_args.kwargs['device'], device)
                     self.assertEqual(answer.call_args.args[1]['options']['num_gpu'], layers)
                 response.json.return_value = {'message': {'content': 'A title'}}
-                with patch.object(chat_titles.requests, 'post', return_value=response) as post:
-                    chat_titles.generate_title('test', 'Explain', 'Answer', 'url', device)
+                status = Mock()
+                status.json.return_value = {'models': [
+                    {'name': 'test', 'context_length': 4096, 'size_vram': layers}]}
+                with patch.object(chat_titles.requests, 'get', return_value=status), \
+                     patch.object(chat_titles.requests, 'post', return_value=response) as post:
+                    chat_titles.generate_title('test', 'Explain', 'Answer', 'url', device,
+                                               context_tokens=4096, keep_alive='5m')
                     self.assertEqual(post.call_args.kwargs['json']['options']['num_gpu'], layers)
 
     def test_defaults_request_cpu(self):

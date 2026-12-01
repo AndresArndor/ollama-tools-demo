@@ -18,9 +18,13 @@ from telegram_media import TelegramMediaError, message_media
 from task_language import common_task, standalone_trigger
 from scheduled_tasks import bot_scope, is_command, is_free_form_command
 
+MODEL_ROUTES = {'text': 'Text', 'vision': 'Image', 'audio': 'Voice and audio',
+                'video': 'Video', 'task': 'Task commands'}
+MEDIA_CAPABILITIES = {'vision': 'vision', 'audio': 'audio', 'video': 'vision'}
 DEFAULTS = {
     'enabled': False, 'model': '', 'device': 'auto', 'thinking': 'auto', 'instructions': '', 'allow_all': False,
     'allowed_users': [], 'idle_minutes': 30, 'max_output_tokens': 512,
+    'model_mode': 'static', 'models': {}, 'temperature': None,
 }
 TOKEN_PATTERN = re.compile(r'[0-9]+:[A-Za-z0-9_-]{20,128}')
 QUEUE_LIMIT = 8
@@ -80,6 +84,15 @@ def validate_settings(body, previous):
     if not isinstance(body, dict):
         raise ValueError('Supply Telegram settings as a JSON object.')
     settings = {key: body.get(key, previous[key]) for key in DEFAULTS}
+    mode = settings['model_mode']
+    if mode not in ('static', 'dynamic'):
+        raise ValueError('Choose Static or Dynamic model selection.')
+    updates = settings['models']
+    if (not isinstance(updates, dict) or any(
+            key not in MODEL_ROUTES or not isinstance(value, str) or len(value) > 200
+            for key, value in updates.items())):
+        raise ValueError('Supply model names for the supported Telegram routes.')
+    settings['models'] = {**previous['models'], **updates}
     if settings['device'] != 'auto':
         gpu_layers(settings['device'])
     if settings['model'] != previous['model'] and 'thinking' not in body:
@@ -93,6 +106,11 @@ def validate_settings(body, previous):
     for key, low, high in (('idle_minutes', 1, 1440), ('max_output_tokens', 32, 2048)):
         if type(settings[key]) is not int or not low <= settings[key] <= high:
             raise ValueError(f'{key} must be between {low} and {high}.')
+    temperature = settings['temperature']
+    if temperature is not None:
+        if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
+            raise ValueError('Temperature must be between 0 and 2, or null for the model default.')
+        settings['temperature'] = float(temperature)
     users = settings['allowed_users']
     if (not isinstance(users, list) or len(users) > 100
             or any(type(user) is not int or not 0 < user < 2**52 for user in users)):
@@ -101,7 +119,9 @@ def validate_settings(body, previous):
     token = body.get('token', previous['token'])
     if not isinstance(token, str) or (token and not TOKEN_PATTERN.fullmatch(token)):
         raise ValueError('Enter a valid Telegram bot token.')
-    if settings['enabled'] and (not token or not settings['model']):
+    required = (settings['model'],) if mode == 'static' else (
+        settings['models'].get(route) for route in MODEL_ROUTES)
+    if settings['enabled'] and (not token or not all(required)):
         raise ValueError('Select a model and save a bot token before enabling.')
     if settings['enabled'] and not (settings['allow_all'] or users):
         raise ValueError('Add an allowed Telegram user ID or allow anyone.')
@@ -130,6 +150,8 @@ class TelegramBot:
         self.path = path
         self._schema_lock = threading.Lock()
         self._schema_ready = False
+        self._claims_lock = threading.Lock()
+        self._claimed_chats = set()
         self.generate = generate
         self.reserve = reserve
         self.release = release
@@ -191,14 +213,28 @@ class TelegramBot:
         with self.database() as db:
             return self.config(db)[0]
 
-    def save(self, body, installed_models, *, validate_thinking):
+    def save(self, body, installed_models, *, validate_thinking, capabilities=None):
         with self.database() as db:
             db.execute('BEGIN IMMEDIATE')
             previous, cursor = self.config(db)
             settings = validate_settings(body, previous)
-            if settings['enabled'] and settings['model'] not in installed_models:
+            if settings['model_mode'] == 'dynamic':
+                settings['thinking'] = previous['thinking'] if settings['model'] == previous['model'] else 'auto'
+                if settings['enabled']:
+                    profiles = {}
+                    for route, label in MODEL_ROUTES.items():
+                        model = settings['models'][route]
+                        if model not in installed_models:
+                            raise ValueError(f'{label}: choose an installed model.')
+                        required = MEDIA_CAPABILITIES.get(route)
+                        if required and capabilities:
+                            if model not in profiles:
+                                profiles[model] = capabilities(model)
+                            if required not in profiles[model]:
+                                raise ValueError(f'{label}: {model} must support {required}.')
+            elif settings['enabled'] and settings['model'] not in installed_models:
                 raise ValueError('Choose an installed model.')
-            if 'thinking' in body:
+            elif 'thinking' in body:
                 settings['thinking'] = validate_thinking(settings['model'], settings['thinking'])
             if previous['token'] != settings['token']:
                 cursor = 0
@@ -281,6 +317,10 @@ class TelegramBot:
                 media = message_media(message)
                 if media:
                     text = (message.get('caption') or '').strip()
+                elif current['model_mode'] == 'dynamic' and text and not text.startswith('/'):
+                    original = message.get('reply_to_message') or {}
+                    if original.get('chat', {}).get('id') == chat.get('id'):
+                        media = message_media(original)
                 if (chat.get('type') == 'private' and isinstance(chat.get('id'), int)
                         and isinstance(sender.get('id'), int) and not sender.get('is_bot')
                         and (text or media) and self.allowed(current, sender['id'])):
@@ -296,14 +336,17 @@ class TelegramBot:
                        (max(cursor, max(update['update_id'] for update in updates) + 1),))
         self.wake.set()
 
-    def next_item(self):
+    def next_item(self, excluded=()):
         with self.database() as db:
             db.execute('BEGIN IMMEDIATE')
             settings, cursor = self.config(db)
             cutoff = time.time() - settings['idle_minutes'] * 60
             db.execute('DELETE FROM sessions WHERE seen <= ?', (cutoff,))
-            db.execute('DELETE FROM inbox WHERE arrived <= ?', (cutoff,))
-            return settings, cursor, db.execute('SELECT * FROM inbox ORDER BY id LIMIT 1').fetchone()
+            placeholders = ','.join('?' for _ in excluded)
+            eligible = f'chat NOT IN ({placeholders})' if excluded else '1'
+            db.execute(f'DELETE FROM inbox WHERE arrived <= ? AND {eligible}', (cutoff, *excluded))
+            return settings, cursor, db.execute(
+                f'SELECT * FROM inbox WHERE {eligible} ORDER BY id LIMIT 1', excluded).fetchone()
 
     def deliver(self, token, item):
         parts = item['part']
@@ -358,6 +401,12 @@ class TelegramBot:
         return not (parsed or self.tasks.continuation('telegram', bot_scope(token, item['sender']), item['chat'], argument,
                                                replay_source=str(item['id']) if item['state'] == 'running' else None))
 
+    @staticmethod
+    def model_route(item, task_input):
+        if task_input is not None:
+            return 'task'
+        return json.loads(item['media'])['kind'] if item['media'] else 'text'
+
     def answer(self, settings, item, *, task_input=None, task_needs_model=False):
         token = settings['token']
         with self.database() as db:
@@ -368,6 +417,8 @@ class TelegramBot:
             session = db.execute('SELECT history FROM sessions WHERE chat=?', (item['chat'],)).fetchone()
             history = json.loads(session['history']) if session else []
             db.execute("UPDATE inbox SET state='running' WHERE id=?", (item['id'],))
+        # Use the same routing snapshot for admission and inference.
+        current = settings
         text = item['text']
         media = json.loads(item['media']) if item['media'] else None
         reset = not media and text == '/reset'
@@ -438,8 +489,11 @@ class TelegramBot:
                 reply = str(exc)
                 log_event('media_rejected', media_kind=media['kind'], code=exc.code)
             except Exception as exc:
-                reply = FAILURE_REPLY
-                log_event('generation_failed', error_type=type(exc).__name__, code=getattr(exc, 'code', None),
+                code = getattr(exc, 'code', None)
+                context_error = isinstance(exc, TelegramError) and code in (
+                    'context_limit', 'context_memory', 'context_unverified')
+                reply = str(exc) if context_error else FAILURE_REPLY
+                log_event('generation_failed', error_type=type(exc).__name__, code=code,
                           elapsed_ms=round((time.monotonic() - started) * 1000))
             else:
                 success = reply != FAILURE_REPLY
@@ -465,12 +519,30 @@ class TelegramBot:
             log_telegram('conversation_reset', update_id=item['id'])
 
     def step(self):
-        settings, _, item = self.next_item()
+        deferred = set()
+        while True:
+            with self._claims_lock:
+                settings, _, item = self.next_item(tuple(self._claimed_chats | deferred))
+                if item is not None:
+                    self._claimed_chats.add(item['chat'])
+            if item is None:
+                return 1 if deferred else self.process_item(settings, None)
+            try:
+                delay = self.process_item(settings, item)
+            finally:
+                with self._claims_lock:
+                    self._claimed_chats.remove(item['chat'])
+            if delay != 1 or settings['model_mode'] == 'static':
+                return delay
+            deferred.add(item['chat'])
+
+    def process_item(self, settings, item):
         if not settings['enabled']:
             self.status = 'Disabled'
             return 30
         if item is None:
-            self.status = 'Listening'
+            if not self._claimed_chats:
+                self.status = 'Listening'
             return 2
         elif not self.allowed(settings, item['sender']):
             self.discard(settings['token'], item['id'])
@@ -484,14 +556,22 @@ class TelegramBot:
                 # The preceding inbox item may have created a draft after this update arrived.
                 self.tasks.on_message('telegram', bot_scope(settings['token'], item['sender']),
                                       item['chat'], item['arrived'] + 1)
-            if task_input and not task_needs_model:
+            local_reply = (item['state'] == 'running' and not task_needs_model
+                           or task_input and not task_needs_model
+                           or not item['media'] and item['text'] in ('/start', '/help', '/reset'))
+            if local_reply:
                 self.answer(settings, item, task_input=task_input)
-            elif self.reserve():
+                return 0
+            dynamic = settings['model_mode'] == 'dynamic'
+            route = self.model_route(item, task_input)
+            if dynamic:
+                settings = {**settings, 'model': settings['models'][route], 'thinking': 'auto'}
+            if self.reserve(settings['model'], dynamic):
                 self.status = 'Generating'
                 try:
                     self.answer(settings, item, task_input=task_input, task_needs_model=task_needs_model)
                 finally:
-                    self.release()
+                    self.release(settings['model'])
             else:
                 self.status = 'Waiting for Ollama to be free'
                 return 1
@@ -546,4 +626,5 @@ class TelegramBot:
             log_telegram('worker_started')
             self.thread = threading.Thread(target=self.loop, name='telegram-replies', daemon=True)
             self.thread.start()
+            threading.Thread(target=self.loop, name='telegram-replies-2', daemon=True).start()
             threading.Thread(target=self.polling_loop, name='telegram-polling', daemon=True).start()

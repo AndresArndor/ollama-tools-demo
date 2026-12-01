@@ -101,6 +101,7 @@ def context_memory_plan(model, ollama_url):
                 'shared_gpu_memory': shared, 'kv_bytes_per_token': kv_per_token,
                 'resident_contexts': resident_contexts,
                 'budget_bytes': max(0, budget),
+                'reclaimable_model_bytes': reclaim,
                 'available_bytes': available, 'reserve_bytes': reserve,
                 'model_ram_bytes': model_ram, 'workspace_bytes': workspace,
                 'reason': (('Shared CPU/GPU RAM. ' if shared is True else '') +
@@ -140,3 +141,17 @@ def check_context_memory(model, context_tokens, ollama_url):
             'estimated_ram_bytes': needed or None, 'kv_bytes': kv or None,
             'suggested_context_tokens': suggested,
             'reason': reason}
+
+
+def can_share_model_memory(allocations, ollama_url):
+    """Admit overlapping requests only when both model allocations fit."""
+    plans = [check_context_memory(model, context, ollama_url) for model, context in allocations]
+    if any(not plan['allowed'] or not plan['estimated_ram_bytes'] for plan in plans):
+        return False
+    available = min(plan['available_bytes'] for plan in plans)
+    reserve = max(plan['reserve_bytes'] for plan in plans)
+    # Sample MemAvailable before crediting any resident allocation. Credit only
+    # these models, since Ollama might need other resident allocations too.
+    needed = sum(max(0, plan['estimated_ram_bytes'] - plan['reclaimable_model_bytes'])
+                 for plan in plans)
+    return needed + reserve <= available

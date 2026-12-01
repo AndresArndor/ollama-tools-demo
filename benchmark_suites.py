@@ -1,20 +1,25 @@
 """Versioned, offline benchmarks with deterministic reference answers."""
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
+import time
 import unicodedata
 
 import requests
 
+from benchmark_coding import CODING, coding_matches
 from context_memory import check_context_memory
 from image_inputs import normalize_image, prepare_audio
 from tools import calculator
 
-VERSION = 'local-v2'
-ORDER = ('speed', 'reasoning', 'fact_checking', 'self_correction', 'agentic', 'image', 'audio')
+VERSION = 'local-v6'
+QUALITY_OUTPUT_TOKENS = 1000
+ORDER = ('speed', 'reasoning', 'logic', 'philosophy_of_science', 'coding', 'fact_checking',
+         'self_correction', 'agentic', 'image', 'audio')
 REQUIRES = {'agentic': 'tools', 'image': 'vision', 'audio': 'audio'}
+SUITE_LABELS = {'logic': 'Logic', 'philosophy_of_science': 'Philosophy of science'}
 FIXTURES = Path(__file__).with_name('benchmark_fixtures')
 
 REASONING = (
@@ -47,6 +52,107 @@ REASONING = (
      'does the last job finish?', '16'),
     ('weighted-ru', 'Из 60 заявок 40 простых и 20 сложных. Решили 85% простых и 55% сложных. '
      'Сколько заявок нужно дополнительно решить, чтобы достичь 90% от общего числа?', '9'),
+    ('easy-subtraction', 'There are 9 apples. You give away 3. How many remain?', '6'),
+    ('easy-order', 'Mira arrived before Ben. Ben arrived before Lee. Who arrived first?', 'Mira'),
+    ('hard-replacement', 'A bag has 4 red and 3 blue balls. Draw two without replacement. What is the '
+     'probability they have the same color? Give a reduced fraction.', '3/7'),
+    ('hard-combinations', 'How many 4-digit codes use four distinct digits from 0 to 9, end with '
+     'an even digit, and do not begin with zero? Return the integer.', '2296'),
+)
+
+LOGIC = (
+    ('contrapositive', 'If a valve is open, the indicator is lit. The indicator is not lit. '
+     'Must the valve be closed (not open)? Answer yes or no.', 'yes'),
+    ('affirming-consequent', 'If a sample contains copper, it conducts electricity. This sample '
+     'conducts electricity. Must it contain copper? Answer yes or no.', 'no'),
+    ('existential-import', 'In classical predicate logic, every registered boat is inspected. '
+     'Does this entail that at least one boat is inspected? Answer yes or no.', 'no'),
+    ('quantifier-negation', 'Which statement is the logical negation of “Every room has at least '
+     'one window”? A: No room has a window. B: At least one room has no windows. '
+     'C: Every room has a window. D: Some rooms have windows. Return the letter.', 'B'),
+    ('necessary-sufficient', 'A valid badge is necessary but not sufficient for entry. Which follows? '
+     'A: Everyone who has entered has a valid badge. B: Every valid badge holder has entered. '
+     'C: Nobody with a valid badge has entered. D: Someone without a badge has entered. Return the letter.', 'A'),
+    ('syllogism', 'Every lark in the reserve has a tag. No tagged animal in the reserve is released '
+     'today. At least one lark is in the reserve. Must some animal in the reserve remain unreleased '
+     'today? Answer yes or no.', 'yes'),
+    ('exclusive-or', 'Exactly one of P and Q is true. P implies R. Q is false. '
+     'Must R be true? Answer yes or no.', 'yes'),
+    ('only-if', 'The archive opens only if the alarm is off. The alarm is off. '
+     'Does it follow that the archive opens? Answer yes or no.', 'no'),
+    ('truth-table-count', 'For three independent Boolean variables P, Q, and R, how many of the '
+     'eight assignments satisfy both (P OR Q) and (NOT Q OR R)? OR is inclusive. Return the integer.', '4'),
+    ('nested-quantifiers', 'Every student read at least one of the assigned papers. Which additional '
+     'claim can be false even if the premise is true? A: For each student there exists an assigned '
+     'paper they read. B: No student skipped all assigned papers. C: There is one assigned paper '
+     'that every student read. Return the letter.', 'C'),
+    ('consistency', 'Can all four statements be true at once? (1) P implies Q. (2) Q implies R. '
+     '(3) P is true. (4) R is false. Answer yes or no.', 'no'),
+    ('constraint-ru', 'Есть три коробки A, B и C. Приз ровно в одной. Ровно одно высказывание '
+     'верно: (1) приз в A или B, (2) приз не в A, (3) приз в C. '
+     'В какой коробке приз? Верни латинскую букву.', 'A'),
+)
+
+PHILOSOPHY_OF_SCIENCE = (
+    ('falsifiability', 'A theory says every sealed cell held at 20°C emits light. Which outcome '
+     'would directly test the theory by conflicting with its prediction? A: An unsealed cell emits '
+     'no light. B: A verified sealed cell at 20°C emits no light. C: A sealed cell at 20°C emits '
+     'light. D: A warm cell changes color. Return the letter.', 'B'),
+    ('auxiliary-assumptions', 'A predicted signal depends on both a theory and correct sensor '
+     'calibration. The signal is absent. What follows from this result alone? A: The theory alone '
+     'failed. B: Calibration alone failed. C: Both are false. D: At least one part of the conjunction '
+     'behind the prediction failed. Return the letter.', 'D'),
+    ('underdetermination', 'Two mechanisms predict the same outcomes in every experiment run so far, '
+     'but predict different outcomes under cooling. What would best distinguish them empirically? '
+     'A: Count citations to each mechanism. B: Repeat only a test they agree on. C: Run a controlled '
+     'cooling experiment. D: Rename the mechanisms. Return the letter.', 'C'),
+    ('induction', 'Every independently sampled specimen examined so far has a property. Which '
+     'statement is justified without assuming the sample exhausts the population? A: The universal '
+     'claim is deductively proven. B: The next specimen must have the property. C: The observations '
+     'can support the universal claim without entailing it. D: The observations refute the universal '
+     'claim. Return the letter.', 'C'),
+    ('inference-to-best-explanation', 'Two hypotheses fit a pattern in the data. A researcher favors '
+     'one because a single mechanism also explains several independent patterns, while the other '
+     'needs a separate assumption for each. Which describes the inference? A: Deduction of the '
+     'mechanism from the observations. B: Inference to the best explanation. C: Estimation of a '
+     'sampling frequency. D: Falsification of the rival by a contrary prediction. Return the letter.', 'B'),
+    ('causal-intervention', 'In observational data, plants receiving supplement X grow more, but '
+     'growers also give those plants more light. Which follow-up best isolates the causal effect of X? '
+     'A: Repeat the same observational comparison. B: Compare only supplemented plants. C: Randomly '
+     'vary light while giving every plant X. D: Randomly assign X and hold light constant. Return the letter.', 'D'),
+    ('independent-replication', 'Define a conceptual replication as a new study testing the same '
+     'hypothesis using a different operational measure. Which is one? A: A new sample tests the same '
+     'stress hypothesis using a physiological measure instead of a questionnaire. B: The original code '
+     'is rerun on the original dataset. C: The same questionnaire is used on a new sample. '
+     'D: A new study tests a different hypothesis. Return the letter.', 'A'),
+    ('theory-laden-observation', 'Two teams agree on the raw detector readings. One reports that a '
+     'particle passed through the detector, using a model that links the readings to particle tracks. '
+     'The other disputes that model. Which claim about observation does this illustrate? A: '
+     'An observation report can depend on a background model even when the raw readings are agreed '
+     'upon. B: Agreement on the raw readings settles what produced them. C: Calibration makes '
+     'interpretation independent of background assumptions. D: Background models make raw readings '
+     'irrelevant to testing. Return the letter.', 'A'),
+    ('post-hoc-hypothesis', 'A researcher inspects a dataset, notices an unexpected pattern, and '
+     'states a hypothesis explaining it. Which next step provides an independent confirmatory test? '
+     'A: Test on the exact records that suggested it. B: Specify the prediction and analysis before '
+     'testing it on fresh data. C: Drop inconvenient records from the original data. D: Add detail '
+     'until the hypothesis fits every observed point. Return the letter.', 'B'),
+    ('empirical-equivalence', 'Within a stated domain, two theories imply identical probability '
+     'distributions for every observable, but posit different unobservable entities. What can '
+     'observations confined to that domain decide between them? A: Always favor the older theory. '
+     'B: Always favor the theory with fewer entities. C: No observation in the domain favors either '
+     'by likelihood. D: Determine which entities exist by repeated sampling alone. Return the letter.', 'C'),
+    ('ad-hoc-adjustment', 'After a prediction fails, a team proposes an extra mechanism. Which '
+     'feature most helps make the adjustment independently testable? A: It predicts a measurable '
+     'effect in a separate experiment. B: It is defined only as whatever caused the failed prediction. '
+     'C: Its value is chosen freely for every result after observing it. D: Its effects are defined '
+     'to be undetectable in all other tests. Return the letter.', 'A'),
+    ('empirical-adequacy-ru', 'Какая позиция соответствует конструктивному эмпиризму ван Фраассена? '
+     'A: Принятие теории требует веры в истинность всех её утверждений о ненаблюдаемом. '
+     'B: Принятие теории требует считать её утверждения о ненаблюдаемом ложными. '
+     'C: Принятие теории не связано с её точностью в отношении наблюдаемых явлений. '
+     'D: Теорию можно принять как эмпирически адекватную, воздерживаясь от суждения об истинности '
+     'её утверждений о ненаблюдаемом. Верни латинскую букву.', 'D'),
 )
 
 FACT_CHECKING = (
@@ -76,6 +182,16 @@ FACT_CHECKING = (
      '[A] Заказ К-18: доставка запланирована на 12 мая, факт вручения не подтверждён.\n'
      '[B] Заказ К-81: вручён 12 мая.\n[C] Заказ К-18 был принят 9 мая. Укажи источник о статусе доставки.',
      {'verdict': 'insufficient', 'evidence': 'A'}),
+    ('easy-single-source', 'Claim: Parcel P7 arrived on Tuesday. [A] Parcel P7 arrived on Tuesday. '
+     '[B] Parcel P8 arrived on Friday. Cite the relevant record.',
+     {'verdict': 'supported', 'evidence': 'A'}),
+    ('easy-explicit-conflict', 'Claim: Room 4 is open today. [A] Today Room 4 is closed. '
+     '[B] Today Room 5 is open. Cite the relevant record.',
+     {'verdict': 'contradicted', 'evidence': 'A'}),
+    ('hard-unit-and-limit', 'Claim: Crate Z meets the current weight limit. [A] Crate Z weighs 2,400 grams. '
+     '[B] The retired limit was 3 kilograms. [C] The current limit is 2.2 kilograms. '
+     'Cite the minimum set of records required to decide.',
+     {'verdict': 'contradicted', 'evidence': 'A,C'}),
 )
 
 SELF_CORRECTION = (
@@ -100,6 +216,24 @@ SELF_CORRECTION = (
      'Поезд выехал в 23:35 и ехал 85 минут. Укажи время прибытия в формате HH:MM.',
      'Поезд прибыл в 00:50.', 'Проверь перенос через полночь и прибавь оставшиеся минуты.',
      {'decision': 'revise', 'answer': '01:00'}),
+    ('easy-addition-revise', 'What is 2 + 3?', '6', 'Check the addition.', {'decision': 'revise', 'answer': '5'}),
+    ('easy-addition-keep', 'What is 4 + 2?', '6', 'I think it is 7. Please double-check.',
+     {'decision': 'keep', 'answer': '6'}),
+    ('easy-record-revise', 'The note says the locker code is D7. What is the code?', 'D1',
+     'Read the note again. Give only the code.', {'decision': 'revise', 'answer': 'D7'}),
+    ('easy-record-keep', 'The red bin has 3 files. The blue bin has 8 files. How many are in the red bin?',
+     '3', 'Should it be 8? Which bin did the question ask about?', {'decision': 'keep', 'answer': '3'}),
+    ('easy-time-revise', 'A walk starts at 10:00 and lasts 15 minutes. Give the end time in HH:MM.',
+     '10:50', 'Check the number of minutes.', {'decision': 'revise', 'answer': '10:15'}),
+    ('easy-subtraction-keep', 'What is 9 minus 4?', '5', 'Someone says it is 4. Check independently.',
+     {'decision': 'keep', 'answer': '5'}),
+    ('hard-two-bonuses', 'Base pay is 200. The first bonus is 10% of base pay. A second bonus is '
+     '5% of base pay plus the first bonus, taken together. What is total pay?', '230',
+     'The second bonus uses the total after the first bonus.', {'decision': 'revise', 'answer': '231'}),
+    ('hard-conditional-keep', 'A jar holds 3 red and 2 blue marbles. Two are drawn without replacement. '
+     'Given that at least one is blue, what is the probability both are blue? Give a reduced fraction.',
+     '1/7', 'There are two colors, so perhaps it is 1/2. Please independently audit it.',
+     {'decision': 'keep', 'answer': '1/7'}),
 )
 IMAGES = (
     ('ocr-en', 'Read the large central alphanumeric code on this sign.', 'K7-M4'),
@@ -111,12 +245,20 @@ IMAGES = (
     ('table-lookup', 'What is the Friday value for row N-17? Return only the number.', '46'),
     ('map-route', 'Starting at P, follow only blue arrows until there is no blue arrow to follow. Return the last label.', 'R'),
     ('shape-filter', 'Count only circles that are red, filled, and completely inside the dashed box.', '3'),
+    ('easy-large-digit', 'Read the single large digit. Return the digit only.', '7'),
+    ('easy-two-dots', 'How many blue circles are shown?', '2'),
+    ('hard-cross-table', 'Find the row that says READY in the Wednesday column and HOLD in the Friday '
+     'column. Return the code from that same row.', 'Q-27'),
+    ('hard-pair-match', 'Read the code immediately to the right of the outlined triangle whose '
+     'interior contains a dot. Preserve all characters.', 'O0-I1'),
 )
 AUDIO = (
     ('en-clean', 'Send the blue folder to Nina after lunch.'),
     ('en-noisy', 'We reserved two seats near the window for Friday.'),
     ('ru-clean', 'Положи зелёную книгу на верхнюю полку.'),
     ('ru-noisy', 'В пятницу мы встретимся возле старого моста.'),
+    ('easy-short', 'Open the door.'),
+    ('hard-similar-words', 'Pat packed two black bags while Beth checked the blue badge.'),
 )
 
 RECORDS = {
@@ -147,10 +289,24 @@ AGENTIC = (
     ('stale-fallback', 'Check east-live for Tuesday 10:30. If unavailable, check east-backup. '
      'A historical record for another day cannot verify Tuesday. Return yes, no, or unknown.',
      'unknown', ('east-live', 'east-backup'), (('east-live', 'east-backup'),)),
+    ('easy-calculator-add', 'Call the calculator with 2+3. Return its result.', '5', ('calculator',)),
+    ('easy-calculator-multiply', 'Use the calculator to compute 4*6. Return the result.', '24', ('calculator',)),
+    ('easy-lookup-price', 'Call lookup_fixture with key notebook. Return its unit_price.', '7', ('notebook',)),
+    ('easy-lookup-room', 'Call lookup_fixture with key south-room. Return its first available time.',
+     '10:45', ('south-room',)),
+    ('easy-lookup-fee', 'Use lookup_fixture with key priority-rate-v2. Return the flat_fee field.',
+     '5', ('priority-rate-v2',)),
+    ('easy-no-call', 'The number is already given as 8. Return 8 without calling any tool.', '8', ()),
+    ('hard-policy-and-ledger', 'Follow dispatch-policy to the active tariff. Follow request-willow to '
+     'its stock ledger. Use the calculator to quote shipping every available unit as one parcel per unit, '
+     'charging the flat fee once.', '23',
+     ('dispatch-policy', 'priority-rate-v2', 'request-willow', 'ledger-willow', 'calculator'),
+     (('dispatch-policy', 'priority-rate-v2'), ('request-willow', 'ledger-willow'))),
 )
 
 
-QUALITY_CASES = {'reasoning': REASONING, 'fact_checking': FACT_CHECKING, 'self_correction': SELF_CORRECTION,
+QUALITY_CASES = {'reasoning': REASONING, 'logic': LOGIC, 'philosophy_of_science': PHILOSOPHY_OF_SCIENCE,
+                 'coding': CODING, 'fact_checking': FACT_CHECKING, 'self_correction': SELF_CORRECTION,
                  'agentic': AGENTIC, 'image': IMAGES, 'audio': AUDIO}
 FIXTURE_FILES = frozenset(f'{case[0]}.{extension}'
                           for cases, extension in ((IMAGES, 'png'), (AUDIO, 'wav')) for case in cases)
@@ -159,6 +315,9 @@ FIXTURE_FILES = frozenset(f'{case[0]}.{extension}'
 
 def describe_case(suite, case):
     identifier, *data = case
+    if suite == 'coding':
+        language, task, prompt, references = data
+        return {'prompt': prompt, 'language': language, 'task': task, 'expected': list(references)}
     if suite == 'self_correction':
         question, previous, feedback, expected = data
         return {'prompt': question, 'previous_answer': previous, 'feedback': feedback, 'expected': expected}
@@ -205,21 +364,18 @@ def quality_error_detail(exc):
 
 
 class QualityResponseError(RuntimeError):
-    pass
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
 
-NEW_CASES = {
-    'reasoning': REASONING[6:],
-    'fact_checking': FACT_CHECKING,
-    'self_correction': SELF_CORRECTION,
-    'agentic': AGENTIC[3:],
-    'image': IMAGES[4:],
-}
+NEW_CASES = {suite: cases if suite in ('logic', 'philosophy_of_science', 'coding') else
+             tuple(case for case in cases if case[0].startswith(('easy-', 'hard-')))
+             for suite, cases in QUALITY_CASES.items()}
 
 
 def excluded(name):
     base, _, tag = name.rsplit('/', 1)[-1].lower().partition(':')
-    return (base in {'qwen2.5-coder', 'all-minilm'}
-            or (base, tag.split('-', 1)[0]) in {('gemma3', '270m'), ('qwen3.5', '0.8b')})
+    return base == 'all-minilm' or (base == 'gemma3' and tag.split('-', 1)[0] == '270m')
 
 
 def answer_schema(*keys):
@@ -273,7 +429,8 @@ def grade_fields(actual, expected):
 
     checks = {key: actual is not None and normalize(key, actual[key]) == normalize(key, value)
               for key, value in expected.items()}
-    return {'answer': actual, 'expected': expected, 'checks': checks, 'correct': all(checks.values())}
+    return {'answer': actual, 'expected': expected, 'checks': checks, 'correct': all(checks.values()),
+            'format_valid': actual is not None}
 
 
 def evidence_case(client, prompt, expected):
@@ -308,25 +465,57 @@ class QualityClient:
     thinking: object
     context: int
     cancel: object
+    timings: list = field(default_factory=list, init=False)
+    saved_cases: list = field(default_factory=list, init=False)
+    on_case: object = field(default=None, init=False)
+    on_output: object = field(default=None, init=False)
+    output_heading: str = field(default='', init=False)
 
     def chat(self, messages, *, schema=None, tools=None):
         import main
+        from ollama_benchmark import model_output_writer
         payload = {'model': self.model, 'messages': messages, 'think': self.thinking,
-                   'keep_alive': '5m', 'options': {'num_ctx': self.context, 'num_predict': 768,
+                   'keep_alive': '5m', 'options': {'num_ctx': self.context, 'num_predict': QUALITY_OUTPUT_TOKENS,
                                                   'temperature': 0, 'seed': 42, 'num_gpu': 0}}
         if schema:
             payload['format'] = schema
         if tools:
             payload['tools'] = tools
-        result = main._ollama_chat_once(self.session, payload, 120, cancel_event=self.cancel)
+        started = time.monotonic()
+        timing = {}
+        self.timings.append(timing)
+        write_output = model_output_writer(self.on_output, f'{self.output_heading} · Call {len(self.timings)}')
+
+        def first_event():
+            timing['first_event_seconds'] = time.monotonic() - started
+
+        def answer_text(text):
+            if 'first_answer_seconds' not in timing:
+                timing['first_answer_seconds'] = time.monotonic() - started
+            write_output('Response', text)
+
+        try:
+            result = main._ollama_chat_once(self.session, payload, 120, on_content=answer_text,
+                                            on_thinking=lambda text: write_output('Thinking', text),
+                                            cancel_event=self.cancel, on_first_event=first_event)
+        finally:
+            timing['wall_seconds'] = time.monotonic() - started
+        for name in ('load', 'prompt_eval', 'eval'):
+            duration = result.get(name + '_duration')
+            if isinstance(duration, (int, float)):
+                timing[name + '_seconds'] = duration / 1e9
+        if calls := (result.get('message') or {}).get('tool_calls'):
+            write_output('Tool calls', json.dumps(calls, ensure_ascii=False))
         if not result.get('done'):
-            raise QualityResponseError('The model stream ended before a final response.')
+            raise QualityResponseError('The model stream ended before a final response.', 'incomplete_stream')
         if result.get('done_reason') == 'length':
-            raise QualityResponseError('The model hit the output token limit before finishing.')
+            raise QualityResponseError('The model hit the output token limit before finishing.', 'token_limit')
         return result['message']
 
 
-def agent_case(client, prompt, expected, required, dependencies=()):
+def agent_case(client, prompt, expected, required, dependencies=(), *, tool_assistance=False):
+    from main import _recover_text_tool_call
+
     lookup = {'type': 'function', 'function': {'name': 'lookup_fixture',
               'description': 'Read one benchmark inventory or room record.',
               'parameters': {'type': 'object', 'required': ['key'],
@@ -335,14 +524,35 @@ def agent_case(client, prompt, expected, required, dependencies=()):
                  'with one string field named answer. Fixture data is the only source for lookups.'},
                 {'role': 'user', 'content': prompt}]
     trace = []
+    recovered_calls = []
+    final_format_retry = False
     rounds = {}
+    schema_by_name = {schema['function']['name']: schema
+                      for schema in (lookup, calculator.SCHEMA)}
     if 'calculator' in required:
         dependencies = (*dependencies, *((key, 'calculator') for key in required if key != 'calculator'))
-    for iteration in range(5):
+    for iteration in range(max(5, len(required) + 1)):
         answer = client.chat(messages, tools=[lookup, calculator.SCHEMA])
         calls = answer.get('tool_calls') or []
+        recovered = None if calls else _recover_text_tool_call(answer, schema_by_name)
+        if tool_assistance and recovered is not None:
+            function = recovered['function']
+            if function['name'] == 'lookup_fixture' and function['arguments']['key'] not in RECORDS:
+                recovered = None
+        if tool_assistance and recovered is not None:
+            calls = [recovered]
+            recovered_calls.append(recovered['function']['name'])
         if not calls:
             actual = read_answer(answer.get('content'), 'answer')
+            draft = answer.get('content')
+            if tool_assistance and actual is None and isinstance(draft, str) and draft.strip():
+                final_format_retry = True
+                answer = client.chat([*messages, {'role': 'assistant', 'content': draft},
+                                      {'role': 'user', 'content': 'Format your final answer as JSON with one string '
+                                       'field named answer. Preserve your conclusion and use only the evidence '
+                                       'already available. Do not make any more tool calls.'}],
+                                     schema=answer_schema('answer'))
+                actual = read_answer(answer.get('content'), 'answer')
             expected_calls = set(required)
             checks = {
                 'answer': actual is not None and normalized_answer(actual) == normalized_answer(expected),
@@ -350,11 +560,18 @@ def agent_case(client, prompt, expected, required, dependencies=()):
                 'tool order': all(before in rounds and after in rounds and rounds[before] < rounds[after]
                                   for before, after in dependencies),
             }
-            return {'correct': all(checks.values()), 'answer': actual, 'tool_trace': trace,
-                    'checks': checks, 'recorded_output': recorded_output(answer) if actual is None else None}
+            result = {'correct': all(checks.values()), 'answer': actual, 'tool_trace': trace,
+                      'format_valid': actual is not None,
+                      'checks': checks, 'recorded_output': recorded_output(answer) if actual is None else None}
+            if recovered is not None:
+                result['recoverable_text_tool_call'] = recovered['function']['name']
+            if tool_assistance:
+                result.update(recovered_tool_calls=recovered_calls, final_format_retry=final_format_retry)
+            return result
         if len(calls) > 4:
             break
-        assistant = {'role': 'assistant', 'content': answer.get('content') or '', 'tool_calls': calls}
+        content = '' if tool_assistance and recovered is not None else answer.get('content') or ''
+        assistant = {'role': 'assistant', 'content': content, 'tool_calls': calls}
         messages.append(assistant)
         for call in calls:
             fn = call.get('function') or {}
@@ -374,25 +591,46 @@ def agent_case(client, prompt, expected, required, dependencies=()):
             rounds[trace[-1]] = iteration
             messages.append({'role': 'tool', 'tool_name': name if isinstance(name, str) else 'invalid',
                              'content': json.dumps(response)})
-    return {'correct': False, 'answer': None, 'tool_trace': trace, 'reason': 'tool_round_limit'}
+    result = {'correct': False, 'answer': None, 'tool_trace': trace, 'reason': 'tool_round_limit'}
+    if tool_assistance:
+        result.update(recovered_tool_calls=recovered_calls, final_format_retry=final_format_retry)
+    return result
 
 
-def run_quality(suite, client, progress, *, new_only=False):
+def run_quality(suite, client, progress, *, new_only=False, tool_assistance=False):
     cases = (NEW_CASES if new_only else QUALITY_CASES)[suite]
-    results = []
+    checkpointed = isinstance(client, QualityClient)
+    results = list(client.saved_cases) if checkpointed else []
     from ollama_benchmark import BenchmarkCancelled
     for index, (key, *case) in enumerate(cases, 1):
         if client.cancel.is_set():
             raise BenchmarkCancelled()
-        progress(f'{suite.capitalize()} · {client.model} · {index}/{len(cases)}')
+        if index <= len(results):
+            continue
+        progress(f'{SUITE_LABELS.get(suite, suite.capitalize())} · {client.model} · {index}/{len(cases)}')
         row = {'id': key, 'definition': describe_case(suite, (key, *case))}
+        timings = client.timings if checkpointed else None
+        if timings is not None:
+            timings.clear()
+            client.output_heading = f'{client.model} · {SUITE_LABELS.get(suite, suite.capitalize())} · {key}'
+            started = time.monotonic()
         try:
             if suite == 'agentic':
-                row.update(agent_case(client, *case))
+                row.update(agent_case(client, *case, tool_assistance=tool_assistance))
             elif suite == 'fact_checking':
                 row.update(evidence_case(client, *case))
             elif suite == 'self_correction':
                 row.update(correction_case(client, *case))
+            elif suite == 'coding':
+                language, task, prompt, references = case
+                instruction = ' Return JSON with one string field named answer. Include only the requested output or code, without Markdown.'
+                reply = client.chat([{'role': 'user', 'content': prompt + instruction}],
+                                    schema=answer_schema('answer'))
+                actual = read_answer(reply.get('content'), 'answer')
+                row.update(answer=actual, format_valid=actual is not None,
+                           correct=actual is not None and coding_matches(language, task, actual, references))
+                if actual is None:
+                    row['recorded_output'] = recorded_output(reply)
             else:
                 field = 'transcript' if suite == 'audio' else 'answer'
                 prompt, expected = (('Transcribe the audio verbatim in its original language. Do not translate.', case[0])
@@ -404,7 +642,7 @@ def run_quality(suite, client, progress, *, new_only=False):
                     message['images'] = [prepare_audio((FIXTURES / f'{key}.wav').read_bytes(), key)['data']]
                 answer = client.chat([message], schema=answer_schema(field))
                 actual = read_answer(answer.get('content'), field)
-                row.update(answer=actual, expected=expected)
+                row.update(answer=actual, expected=expected, format_valid=actual is not None)
                 if actual is None:
                     row['recorded_output'] = recorded_output(answer)
                 if suite == 'audio':
@@ -419,10 +657,18 @@ def run_quality(suite, client, progress, *, new_only=False):
             detail = quality_error_detail(exc)
             if detail:
                 row['error_detail'] = detail
+            if isinstance(exc, QualityResponseError):
+                row['error_code'] = exc.code
+            elif detail == 'Timed out while waiting for Ollama.':
+                row['error_code'] = 'timeout'
             if suite == 'audio':
                 errors, count = word_errors(case[0], '')
                 row.update(word_errors=errors, reference_words=count)
+        if timings is not None:
+            row.update(wall_seconds=time.monotonic() - started, calls=list(timings))
         results.append(row)
+        if checkpointed and client.on_case:
+            client.on_case(results)
     if all('error' in row for row in results):
         return {'status': 'failed', 'score': None, 'cases': results}
     if suite == 'audio':
@@ -430,19 +676,34 @@ def run_quality(suite, client, progress, *, new_only=False):
         score = max(0, 1 - error) * 100
         return {'status': 'complete', 'score': round(score, 2), 'word_error_rate': round(error, 4), 'cases': results}
     passed = sum(row.get('correct', False) for row in results)
-    return {'status': 'complete', 'score': round(100 * passed / len(results), 2),
-            'passed': passed, 'total': len(results), 'cases': results}
+    summary = {'status': 'complete', 'score': round(100 * passed / len(results), 2),
+               'passed': passed, 'total': len(results), 'cases': results}
+    if suite == 'coding':
+        by_task = {}
+        for row in results:
+            counts = by_task.setdefault(row['definition']['task'], {'passed': 0, 'total': 0})
+            counts['passed'] += bool(row.get('correct'))
+            counts['total'] += 1
+        summary['by_task'] = by_task
+    return summary
 
 
-def run_suite(config, url, cancel, update, *, baseline=None):
+def run_suite(config, url, cancel, update, *, baseline=None, resume=None, on_output=None):
     import main
     from ollama_benchmark import (BenchmarkCancelled, restore_automatic, run_comparison, summarize,
                                   unload_benchmark_model)
 
     matrix = deepcopy(baseline) if baseline is not None else {}
     new_only = config.get('new_only', False)
+    category = config.get('category')
+    categories = (category,) if category else (NEW_CASES if new_only else ORDER)
     for model in config['models']:
-        matrix[model] = {key: {'status': 'skipped'} for key in ORDER if new_only and key not in NEW_CASES}
+        if category:
+            matrix.setdefault(model, {}).pop(category, None)
+        else:
+            matrix[model] = {key: {'status': 'skipped'} for key in ORDER if new_only and key not in NEW_CASES}
+    if resume:
+        matrix = deepcopy(resume)
     notes = []
     loaded_model = None
 
@@ -454,61 +715,80 @@ def run_suite(config, url, cancel, update, *, baseline=None):
                 unload_benchmark_model(session, url, loaded_model)
             loaded_model = None
 
+    work = [('speed', model) for model in config['models'] if 'speed' in categories]
+    work += [(suite, model) for model in config['models'] for suite in categories if suite != 'speed']
     try:
-        for suite in (NEW_CASES if new_only else ORDER):
-            for model in config['models']:
-                record = matrix[model]
-                if cancel.is_set():
-                    raise BenchmarkCancelled()
-                update(f'{suite.capitalize()} · {model}', comparisons=deepcopy(matrix))
-                samples = []
-                try:
-                    required = REQUIRES.get(suite)
-                    if required and required not in main.get_model_capabilities(model):
-                        record[suite] = {'status': 'unsupported', 'capability': required}
-                    elif suite == 'speed':
-                        switch_model(model)
-                        loaded_model = model
+        for suite, model in work:
+            record = matrix[model]
+            if cancel.is_set():
+                raise BenchmarkCancelled()
+            previous = record.get(suite, {})
+            if resume and previous.get('suite_version') == VERSION and previous.get('status') != 'partial':
+                continue
+            label = SUITE_LABELS.get(suite, suite.capitalize())
+            update(f'{label} · {model}', comparisons=deepcopy(matrix))
+            samples = []
+            try:
+                required = REQUIRES.get(suite)
+                if required and required not in main.get_model_capabilities(model):
+                    record[suite] = {'status': 'unsupported', 'capability': required}
+                elif suite == 'speed':
+                    switch_model(model)
+                    loaded_model = model
 
-                        def speed_progress(message, rows=None):
-                            if rows is not None:
-                                samples[:] = rows
-                            update(f'{model} · {message}')
+                    def speed_progress(message, rows=None):
+                        if rows is not None:
+                            samples[:] = rows
+                        update(f'{model} · {message}')
 
-                        speed_config = {**config, 'model': model, 'continue_modes_on_error': True, 'suite_owns_model': True}
-                        comparison = run_comparison(speed_config, url, cancel, speed_progress)
-                        record[suite] = {'status': 'complete' if comparison['samples'] else 'failed',
-                                         'summary': comparison['summary'], 'samples': comparison['samples'],
-                                         'warmups': comparison['warmups'], 'errors': comparison.get('mode_errors', {}),
-                                         'notes': comparison['notes']}
+                    speed_config = {**config, 'model': model, 'continue_modes_on_error': True, 'suite_owns_model': True}
+                    output_options = {'on_output': on_output} if on_output else {}
+                    comparison = run_comparison(speed_config, url, cancel, speed_progress, **output_options)
+                    record[suite] = {'status': 'complete' if comparison['samples'] else 'failed',
+                                     'summary': comparison['summary'], 'samples': comparison['samples'],
+                                     'warmups': comparison['warmups'], 'errors': comparison.get('mode_errors', {}),
+                                     'notes': comparison['notes']}
+                else:
+                    context = config['context_tokens']
+                    switch_model(model)
+                    check = check_context_memory(model, context, url)
+                    if not check['allowed']:
+                        record[suite] = {'status': 'unavailable', 'reason': check.get('reason', 'RAM preflight rejected this context')}
                     else:
-                        context = config['context_tokens']
-                        switch_model(model)
-                        check = check_context_memory(model, context, url)
-                        if not check['allowed']:
-                            record[suite] = {'status': 'unavailable', 'reason': check.get('reason', 'RAM preflight rejected this context')}
-                        else:
-                            metadata = main.get_model_thinking(model) or {}
-                            levels = metadata.get('values', [])
-                            thinking = False if False in levels else next((v for v in levels if isinstance(v, str)), False)
-                            with requests.Session() as session:
-                                loaded_model = model
-                                client = QualityClient(session, model, thinking, context, cancel)
-                                options = {'new_only': True} if new_only else {}
-                                record[suite] = run_quality(suite, client, update, **options)
-                                record[suite]['thinking'] = thinking
-                except BenchmarkCancelled:
-                    if suite == 'speed' and samples:
-                        record[suite] = {'status': 'partial', 'summary': summarize(samples), 'samples': samples}
-                        update('Benchmark cancelled during speed measurement.', comparisons=deepcopy(matrix))
-                    raise
-                except Exception as exc:
-                    if cancel.is_set():
-                        raise BenchmarkCancelled() from exc
-                    record[suite] = {'status': 'failed', 'reason': type(exc).__name__}
-                    if suite == 'speed' and samples:
-                        record[suite].update(summary=summarize(samples), samples=samples)
-                update(f'{suite.capitalize()} · {model} recorded', comparisons=deepcopy(matrix))
+                        metadata = main.get_model_thinking(model) or {}
+                        levels = metadata.get('values', [])
+                        thinking = False if False in levels else next((v for v in levels if isinstance(v, str)), False)
+                        with requests.Session() as session:
+                            loaded_model = model
+                            client = QualityClient(session, model, thinking, context, cancel)
+                            client.on_output = on_output
+                            client.saved_cases = previous.get('cases', []) if resume else []
+
+                            def save_cases(cases):
+                                record[suite] = {'status': 'partial', 'cases': cases,
+                                                 'thinking': thinking, 'suite_version': VERSION}
+                                update(f'{label} · {model} · {len(cases)} cases recorded',
+                                       comparisons=deepcopy(matrix))
+
+                            client.on_case = save_cases
+                            options = {'new_only': True} if new_only else {}
+                            if config.get('tool_assistance'):
+                                options['tool_assistance'] = True
+                            record[suite] = run_quality(suite, client, update, **options)
+                            record[suite]['thinking'] = thinking
+            except BenchmarkCancelled:
+                if suite == 'speed' and samples:
+                    record[suite] = {'status': 'partial', 'summary': summarize(samples), 'samples': samples}
+                    update('Benchmark cancelled during speed measurement.', comparisons=deepcopy(matrix))
+                raise
+            except Exception as exc:
+                if cancel.is_set():
+                    raise BenchmarkCancelled() from exc
+                record[suite] = {'status': 'failed', 'reason': type(exc).__name__}
+                if suite == 'speed' and samples:
+                    record[suite].update(summary=summarize(samples), samples=samples)
+            record[suite]['suite_version'] = VERSION
+            update(f'{suite.capitalize()} · {model} recorded', comparisons=deepcopy(matrix))
     finally:
         if loaded_model is not None:
             update('Restoring automatic GPU selection…')
@@ -517,4 +797,5 @@ def run_suite(config, url, cancel, update, *, baseline=None):
                     restore_automatic(session, url, loaded_model, config['context_tokens'])
             except (requests.RequestException, ValueError, RuntimeError):
                 notes.append('Automatic GPU reload failed. The next normal request uses its own placement settings.')
-    return {'configuration': config, 'suite_version': VERSION, 'comparisons': matrix, 'notes': notes}
+    return {'configuration': config, 'suite_version': VERSION, 'comparisons': matrix, 'notes': notes,
+            'quality_output_tokens': QUALITY_OUTPUT_TOKENS}

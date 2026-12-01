@@ -57,9 +57,20 @@ function applyCodingRoundDefault(){
 function readGenerationSettings(){return {temperature:Number($('setting-temperature').value),max_output_tokens:Number($('setting-max-output').value),max_tool_iterations:Number($('setting-tool-iterations').value),timeout:Number($('setting-timeout').value),keep_alive:$('setting-keep-alive').value.trim()};}
 function showGenerationSettings(value){
   const settings={...defaultGenerationSettings,...(value||{})};
-  $('setting-temperature').value=settings.temperature;$('setting-max-output').value=settings.max_output_tokens;
+  restoreTemperature('setting-temperature',settings.temperature);
+  syncGenerationTemperature();
+  $('setting-max-output').value=settings.max_output_tokens;
   $('setting-tool-iterations').value=settings.max_tool_iterations;$('setting-timeout').value=settings.timeout;
   $('setting-keep-alive').value=settings.keep_alive;
+}
+function restoreTemperature(id,value){
+  const slider=$(id);
+  // Preserve values saved by API clients between the slider's usual ticks.
+  slider.step=Number.isInteger(value*10)?'0.1':'any';
+  slider.value=value;
+}
+function syncGenerationTemperature(){
+  if($('setting-temperature-value'))$('setting-temperature-value').value=$('setting-temperature').value;
 }
 // Older cached HTML may still be served while an active generation delays activation.
 if(!$('coding-mode')){
@@ -143,7 +154,7 @@ $('messages').before(backgroundGeneration);
 function updateBackgroundGeneration(){
   const running=state.historyChats.filter(c=>c.generating&&c.id!==state.chat);
   backgroundGeneration.classList.toggle('hidden',!running.length&&!state.benchmarkRunning);
-  if(state.benchmarkRunning){backgroundGeneration.textContent=`Benchmarking ${state.benchmarkModel||'model'} · Open dashboard`;backgroundGeneration.onclick=openSystemDashboard;}
+  if(state.benchmarkRunning){backgroundGeneration.textContent=`Benchmarking ${state.benchmarkModel||'model'} · Open dashboard`;backgroundGeneration.onclick=()=>openSystemDashboard(true);}
   else if(running.length){backgroundGeneration.textContent=`Generating in ${running[0].title||running[0].id} · Open live chat`;backgroundGeneration.onclick=()=>openChat(running[0].id);}
   clearTimeout(state.historyTimer);
   if(running.length||state.historyChats.some(c=>c.title_pending))state.historyTimer=setTimeout(()=>loadChats().catch(()=>updateBackgroundGeneration()),3000);
@@ -235,6 +246,7 @@ layoutComposer();
 const systemPanel=document.createElement('section');systemPanel.id='system-dashboard';systemPanel.className='system-dashboard hidden';
 systemPanel.setAttribute('role','dialog');systemPanel.setAttribute('aria-modal','false');systemPanel.setAttribute('aria-labelledby','system-heading');
 systemPanel.innerHTML=`
+  <div class="system-dashboard-content">
   <header class="system-heading"><div><h2 id="system-heading">Computer load</h2><span id="system-subtitle">Server computer · updates about once a second</span></div><div class="system-heading-actions"><button id="benchmark-view" type="button" aria-controls="benchmark-panel" aria-expanded="false">Benchmarks</button><button id="system-close" type="button" aria-label="Close computer load dashboard">×</button></div></header>
   <div id="system-status" class="system-status" role="status">Connecting…</div>
   <div class="system-grid">
@@ -266,18 +278,85 @@ systemPanel.innerHTML=`
   </div>
   <section id="benchmark-panel" class="benchmark-panel hidden" aria-label="Benchmarks">
     <fieldset><legend>Models to compare</legend><div id="benchmark-models">Loading models…</div></fieldset>
-    <p>Speed runs first on CPU and GPU. Reasoning, fact-checking, self-correction, tool use, image recognition, and voice recognition run on CPU.</p>
+    <p>Speed runs first on CPU and GPU. All scored question and fixture tests run on CPU.</p>
     <label><input id="benchmark-new-only" type="checkbox"> Run only the new cases</label>
     <div class="benchmark-actions">
       <button id="benchmark-start" type="button" disabled>Run benchmark suite</button>
+      <button id="benchmark-resume" type="button" class="hidden">Resume benchmark</button>
       <button id="benchmark-stop" type="button" class="hidden">Cancel benchmark</button>
       <button id="benchmark-download" type="button" class="hidden">Download report</button>
     </div>
     <p id="benchmark-status" role="status">Not running.</p>
+    <section id="benchmark-activity" class="benchmark-activity hidden" aria-label="Benchmark progress">
+      <label for="benchmark-progress" id="benchmark-progress-label">Overall progress</label>
+      <progress id="benchmark-progress"></progress>
+      <div id="benchmark-log" role="log" aria-label="Benchmark activity log" aria-live="off" tabindex="0"></div>
+      <h3 id="benchmark-output-title">Model output</h3>
+      <pre id="benchmark-output" role="log" aria-labelledby="benchmark-output-title" aria-live="off" tabindex="0"></pre>
+    </section>
     <p id="benchmark-version" class="hidden"></p>
     <div id="benchmark-results"></div>
-  </section>`;
+  </section>
+  </div>
+  ${['top-left','top-right','bottom-left','bottom-right'].map(corner=>
+    `<div class="system-dashboard-resize" data-corner="${corner}" title="Resize dashboard" aria-hidden="true"></div>`
+  ).join('')}`;
 document.body.append(systemPanel);
+const systemPanelContent=systemPanel.querySelector('.system-dashboard-content');
+const desktopDashboard=matchMedia('(min-width:721px) and (pointer:fine) and (hover:hover)');
+const dashboardMargin=8;
+function placeSystemDashboard({left,top,width,height}){
+  const availableWidth=document.documentElement.clientWidth-2*dashboardMargin;
+  const availableHeight=document.documentElement.clientHeight-2*dashboardMargin;
+  width=Math.min(width,availableWidth);
+  height=Math.min(height,availableHeight);
+  left=Math.max(dashboardMargin,Math.min(left,availableWidth+dashboardMargin-width));
+  top=Math.max(dashboardMargin,Math.min(top,availableHeight+dashboardMargin-height));
+  Object.assign(systemPanel.style,{
+    left:`${left}px`,top:`${top}px`,width:`${width}px`,height:`${height}px`,
+    right:'auto',maxHeight:'none'
+  });
+}
+function fitSystemDashboard(){
+  if(desktopDashboard.matches&&systemMonitor.open&&systemPanel.style.left){
+    placeSystemDashboard(systemPanel.getBoundingClientRect());
+  }
+}
+for(const handle of [
+  systemPanel.querySelector('.system-heading'),
+  ...systemPanel.querySelectorAll('.system-dashboard-resize')
+]){
+  const corner=handle.dataset.corner;
+  let gesture;
+  handle.addEventListener('pointerdown',event=>{
+    if(!desktopDashboard.matches||event.pointerType!=='mouse'||event.button!==0||event.target.closest('button'))return;
+    gesture={id:event.pointerId,x:event.clientX,y:event.clientY,rect:systemPanel.getBoundingClientRect()};
+    handle.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  handle.addEventListener('pointermove',event=>{
+    if(!desktopDashboard.matches||gesture?.id!==event.pointerId)return;
+    const {left,top,right,bottom,width,height}=gesture.rect;
+    const dx=event.clientX-gesture.x,dy=event.clientY-gesture.y;
+    if(!corner){
+      placeSystemDashboard({left:left+dx,top:top+dy,width,height});
+      return;
+    }
+    const fromLeft=corner.endsWith('left'),fromTop=corner.startsWith('top');
+    const maxWidth=(fromLeft?right:document.documentElement.clientWidth-left)-dashboardMargin;
+    const maxHeight=(fromTop?bottom:document.documentElement.clientHeight-top)-dashboardMargin;
+    const newWidth=Math.min(Math.max(360,width+(fromLeft?-dx:dx)),maxWidth);
+    const newHeight=Math.min(Math.max(180,height+(fromTop?-dy:dy)),maxHeight);
+    placeSystemDashboard({
+      left:fromLeft?right-newWidth:left,
+      top:fromTop?bottom-newHeight:top,
+      width:newWidth,height:newHeight
+    });
+  });
+  handle.addEventListener('lostpointercapture',()=>{gesture=null;});
+}
+desktopDashboard.addEventListener('change',()=>{systemPanel.removeAttribute('style');});
+window.addEventListener('resize',fitSystemDashboard);
 state.benchmarkRunning=false;state.benchmarkTimer=null;state.benchmarkId=null;
 const systemMonitor={open:false,timer:null,controller:null,epoch:0,history:[],updated:null};
 function systemText(id,text){$(id).textContent=text;}
@@ -375,10 +454,14 @@ function renderSystemMetrics(data){
   systemPanel.classList.remove('stale');
 }
 const benchmarkView={open:false,models:[],choices:new Map(),version:null,job:{state:'idle'},
-  activeRequests:0,starting:false,loading:false,graphKey:null,cases:{}};
+  activeRequests:0,starting:false,loading:false,graphKey:null,cases:{},activity:null,
+  outputJob:null,outputFollow:true};
 const benchmarkGraphs=[
   ['speed','Generation speed','tokens/s'],
   ['reasoning','Reasoning precision','%'],
+  ['logic','Logic','%'],
+  ['philosophy_of_science','Philosophy of science','%'],
+  ['coding','Coding','%'],
   ['fact_checking','Fact-checking with sources','%'],
   ['self_correction','Self-correction','%'],
   ['agentic','Fixture tool tasks','%'],
@@ -392,8 +475,16 @@ function chosenBenchmarkModels(){
 function updateBenchmarkControls(){
   $('benchmark-start').disabled=state.benchmarkRunning||benchmarkView.starting||state.busy||
     benchmarkView.activeRequests>0||!chosenBenchmarkModels().length;
+  $('benchmark-results').querySelectorAll('button[data-category]').forEach(button=>{
+    button.disabled=$('benchmark-start').disabled;
+  });
   $('benchmark-new-only').disabled=state.benchmarkRunning||benchmarkView.starting;
   $('benchmark-stop').classList.toggle('hidden',!state.benchmarkRunning);
+  const job=benchmarkView.job,resume=$('benchmark-resume');
+  const canResume=['interrupted','cancelled','failed'].includes(job.state)&&
+    !!job.configuration?.models&&!!benchmarkView.version&&job.report?.suite_version===benchmarkView.version;
+  resume.classList.toggle('hidden',!canResume);
+  resume.disabled=benchmarkView.starting||state.busy||benchmarkView.activeRequests>0;
   $('benchmark-download').classList.toggle('hidden',!benchmarkView.job.report);
   $('benchmark-models').querySelectorAll('input').forEach(input=>{input.disabled=state.benchmarkRunning||benchmarkView.starting;});
 }
@@ -412,6 +503,7 @@ async function loadBenchmarkModels(){
       label.append(input,document.createTextNode(model.name));return label;
     }));
     if(!models.length)systemText('benchmark-models','No eligible installed models.');
+    renderBenchmarkActivity(benchmarkView.job);
     renderBenchmarkGraphs();
   }catch(err){systemText('benchmark-models',err.message);}
   finally{benchmarkView.loading=false;updateBenchmarkControls();}
@@ -423,7 +515,134 @@ function benchmarkComparison(job){
   return model&&summary?{[model]:{speed:{status:job.state,summary,samples:job.report.samples,
                                       warmups:job.report.warmups,notes:job.report.notes}}}:{};
 }
-function benchmarkBar(label,value,scale,unit,mode,count){
+function recordedBenchmarkOutput(job){
+  const config=job.configuration||{},comparisons=benchmarkComparison(job);
+  const responses=[];
+  for(const model of config.models||[]){
+    for(const [category] of benchmarkGraphs){
+      if(config.category&&category!==config.category)continue;
+      for(const test of (comparisons[model]?.[category]?.cases||[]).slice(-8)){
+        const answer=test.recorded_output??test.answer;
+        const text=answer==null
+          ?`No response recorded${test.error_detail||test.error?` (${test.error_detail||test.error})`:''}.`
+          :typeof answer==='string'?answer:JSON.stringify(answer);
+        responses.push(`${model} · ${category} · ${test.id}\n${text}`);
+      }
+    }
+  }
+  return responses.slice(-8).join('\n\n');
+}
+function renderBenchmarkOutput(job){
+  const pane=$('benchmark-output');
+  const fresh=benchmarkView.outputJob!==job.id;
+  benchmarkView.outputJob=job.id;
+  if(fresh)benchmarkView.outputFollow=true;
+  else if(pane.clientHeight)benchmarkView.outputFollow=followsLatest(pane);
+  let title='Model output',text=job.model_output?.trimStart();
+  if(job.model_output===undefined){
+    text=recordedBenchmarkOutput(job);
+    if(text)title='Recorded model responses';
+  }
+  if(!text)text=job.state==='running'?'Waiting for model output…':'No model output was recorded.';
+  systemText('benchmark-output-title',title);
+  const previous=pane.textContent;
+  if(text!==previous){
+    const position=pane.scrollTop;
+    if(!fresh&&previous&&text.startsWith(previous)&&pane.firstChild)
+      pane.firstChild.appendData(text.slice(previous.length));
+    else if(fresh||benchmarkView.outputFollow)
+      pane.textContent=text;
+    if(!benchmarkView.outputFollow)pane.scrollTop=position;
+  }
+  if(benchmarkView.outputFollow)pane.scrollTop=pane.scrollHeight;
+}
+$('benchmark-output').addEventListener('scroll',event=>{
+  const pane=event.currentTarget;
+  if(!pane.clientHeight)return;
+  const wasFollowing=benchmarkView.outputFollow;
+  benchmarkView.outputFollow=followsLatest(pane);
+  if(!wasFollowing&&benchmarkView.outputFollow)renderBenchmarkOutput(benchmarkView.job);
+});
+function renderBenchmarkActivity(job){
+  $('benchmark-activity').classList.toggle('hidden',!job.id);
+  if(!job.id)return;
+  const log=$('benchmark-log'),progress=$('benchmark-progress');
+  const first=benchmarkView.activity?.id!==job.id;
+  if(first){
+    benchmarkView.activity={id:job.id,phase:null,counts:new Map()};
+    log.replaceChildren();
+  }
+  const activity=benchmarkView.activity,config=job.configuration||{};
+  const comparisons=benchmarkComparison(job);
+  const models=config.models||(config.model?[config.model]:[]);
+  const savedCategories=job.state==='complete'&&job.report?.suite_version
+    ?new Set(models.flatMap(model=>Object.keys(comparisons[model]||{}))):null;
+  const categories=config.category?[config.category]:config.model?['speed']:
+    benchmarkGraphs.map(([key])=>key).filter(key=>{
+      if(key==='speed'&&config.new_only)return false;
+      return savedCategories?savedCategories.has(key):
+        key==='speed'||Object.hasOwn(benchmarkView.cases,key);
+    });
+  const entries=[];
+  let done=0,fraction=0,total=models.length*categories.length,currentCases='';
+  for(const model of models){
+    for(const category of categories){
+      const result=comparisons[model]?.[category];
+      if(!result||result.status==='skipped')continue;
+      if(['complete','failed','unsupported','unavailable'].includes(result.status)&&
+         !(config.model&&job.state!=='complete'))done++;
+      const cases=result.cases||[];
+      const count=Object.keys(benchmarkView.cases[category]||{}).length;
+      if(result.status==='partial'&&cases.length){
+        const fullCount=!config.new_only&&count;
+        if(fullCount)fraction+=Math.min(cases.length/count,1);
+        currentCases=fullCount?`${cases.length}/${count} cases recorded`:
+          `${cases.length} cases recorded`;
+      }
+      const key=JSON.stringify([model,category]);
+      const seen=activity.counts.get(key)??(first?Math.max(0,cases.length-8):0);
+      for(const test of cases.slice(seen)){
+        const outcome=test.error_code|| (test.error?'request error':
+          typeof test.correct==='boolean'?(test.correct?'pass':'miss'):
+            Number.isInteger(test.word_errors)?test.word_errors+' word errors':'recorded');
+        entries.push(`${model} · ${category} · ${test.id} · ${outcome.replaceAll('_',' ')}`);
+      }
+      activity.counts.set(key,Math.max(seen,cases.length));
+    }
+  }
+  let unit='sections';
+  if(config.model){
+    unit='measurements';
+    total=2*(config.repeats||0);
+    done=(job.report?.samples||job.samples||[]).length;
+  }
+  const last=job.message||job.state;
+  if(last!==activity.phase){
+    activity.phase=last;
+    entries.push(last);
+  }
+  const known=total>0&&(config.category||config.model||savedCategories||Object.keys(benchmarkView.cases).length);
+  if(known){
+    progress.max=total;
+    progress.value=Math.min(total,done+fraction);
+    const label=`${done}/${total} ${unit} processed`;
+    systemText('benchmark-progress-label',[label,currentCases].filter(Boolean).join(' · '));
+  }else{
+    progress.removeAttribute('value');
+    systemText('benchmark-progress-label','Overall progress');
+  }
+  if(!entries.length)return;
+  const follow=log.scrollHeight-log.scrollTop-log.clientHeight<24;
+  const stamp=new Date().toLocaleTimeString();
+  for(const entry of (first?entries.slice(-9):entries)){
+    const line=document.createElement('div');
+    line.textContent=`[${stamp}] ${entry}`;
+    log.append(line);
+  }
+  while(log.childElementCount>160)log.firstElementChild.remove();
+  if(follow)log.scrollTop=log.scrollHeight;
+}
+function benchmarkBar(label,value,scale,unit,mode,details,key){
   const row=document.createElement('div');row.className='benchmark-bar-row';
   const name=document.createElement('span');name.textContent=label;
   const gauge=document.createElement('span');gauge.className='benchmark-bar';
@@ -433,14 +652,10 @@ function benchmarkBar(label,value,scale,unit,mode,count){
   }
   const metric=document.createElement('span');
   metric.textContent=Number.isFinite(value)?`${value.toFixed(unit==='%'?0:2)} ${unit}`:'Unavailable';
-  if(count){
-    const passed=document.createElement('small');passed.className='benchmark-passed-count';
-    passed.textContent=count;
-    metric.append(passed);
-  }
+  appendBenchmarkCounts(metric,details,key);
   row.append(name,gauge,metric);return row;
 }
-function benchmarkPassCount(details,key){
+function appendBenchmarkCounts(target,details,key){
   const cases=details?.cases||[];
   const errors=cases.filter(test=>test.error).length;
   let count;
@@ -452,7 +667,12 @@ function benchmarkPassCount(details,key){
   }else if(cases.length&&errors===cases.length){
     count='0/'+cases.length+' passed';
   }
-  return [count,errors?errors+' request '+(errors===1?'error':'errors'):null].filter(Boolean).join(' · ');
+  for(const label of [count,errors?errors+' request '+(errors===1?'error':'errors'):null]){
+    if(!label)continue;
+    const line=document.createElement('small');line.className='benchmark-passed-count';
+    line.textContent=label;
+    target.append(line);
+  }
 }
 function benchmarkCaseField(target,label,value){
   if(value===undefined||value===null||value==='')return;
@@ -494,7 +714,9 @@ function benchmarkCaseWhy(test,definition){
     else if(!reasons.length&&definition.dependencies?.length)
       reasons.push('The saved trace does not show the separate rounds needed to verify tool order.');
   }
-  if(!reasons.length)reasons.push('The recorded answer did not match the reference answer.');
+  if(!reasons.length)reasons.push(definition.task==='write'
+    ?'The snippet did not match any accepted reference form.'
+    :'The recorded answer did not match the reference answer.');
   return reasons;
 }
 function benchmarkFixturePreview(box,target,filename){
@@ -524,17 +746,24 @@ function benchmarkCase(test,key){
   const definition=test.definition||benchmarkView.cases[key]?.[test.id]||{};
   const box=document.createElement('details');box.className='benchmark-case';
   const title=document.createElement('summary');
-  const outcome=test.error?'Request error':typeof test.correct==='boolean'?(test.correct?'Pass':'Miss'):
+  const outcome=test.error_code==='token_limit'?'Output limit':test.error_code==='timeout'?'Request timeout':
+    test.error?'Request error':test.format_valid===false?'Invalid answer format':
+      typeof test.correct==='boolean'?(test.correct?'Pass':'Miss'):
     test.word_errors===0?'Exact transcript':Number.isInteger(test.word_errors)?test.word_errors+' word errors':'No result';
   const name=String(test.id).replaceAll('-',' ');
   title.textContent=name.charAt(0).toUpperCase()+name.slice(1)+' · '+outcome;
   const columns=document.createElement('div');columns.className='benchmark-case-columns';
   const prompt=document.createElement('dl'),result=document.createElement('dl');
+  benchmarkCaseField(prompt,'Language',definition.language);
+  if(definition.task==='read'||definition.task==='write')
+    benchmarkCaseField(prompt,'Task',definition.task==='read'?'Read code':'Write code');
   benchmarkCaseField(prompt,'Test',definition.prompt||'The description was not saved for this case.');
   benchmarkCaseField(prompt,'Fixture',definition.fixture);
   benchmarkCaseField(prompt,'Previous answer',definition.previous_answer);
   benchmarkCaseField(prompt,'Feedback',definition.feedback);
-  benchmarkCaseField(prompt,'Expected result',test.expected??definition.expected);
+  if(key==='coding'&&Array.isArray(definition.expected))
+    benchmarkCaseField(prompt,'Accepted answers',definition.expected.join('\n'));
+  else benchmarkCaseField(prompt,'Expected result',test.expected??definition.expected);
   if(Array.isArray(definition.required_tools)){
     benchmarkCaseField(prompt,'Required tool calls',definition.required_tools.join(', ')||'None');
     benchmarkCaseField(prompt,'Required dependency order',definition.dependencies?.map(pair=>pair.join(' → ')).join(', '));
@@ -542,7 +771,16 @@ function benchmarkCase(test,key){
   benchmarkCaseField(result,'Recorded answer',test.answer);
   benchmarkCaseField(result,'Recorded output',test.recorded_output);
   if(Array.isArray(test.tool_trace))benchmarkCaseField(result,'Tool calls made',test.tool_trace.join(' → ')||'None');
+  benchmarkCaseField(result,'Recoverable text tool call',test.recoverable_text_tool_call);
   benchmarkCaseField(result,'Why it scored this way',benchmarkCaseWhy(test,definition).join('\n'));
+  if(Array.isArray(test.calls)){
+    const metrics=[['load_seconds','load'],['first_event_seconds','first stream event'],
+      ['first_answer_seconds','first answer text'],['wall_seconds','total']];
+    const calls=test.calls.map((call,index)=>'Call '+(index+1)+' · '+metrics
+      .filter(([field])=>Number.isFinite(call[field]))
+      .map(([field,label])=>label+' '+call[field].toFixed(2)+' s').join(' · '));
+    benchmarkCaseField(result,'Timing',calls.join('\n'));
+  }
   const testColumn=document.createElement('div');testColumn.append(prompt);
   benchmarkFixturePreview(box,testColumn,definition.fixture);
   columns.append(testColumn,result);box.append(title,columns);
@@ -565,13 +803,27 @@ function benchmarkDetails(details,unit,key){
     if(Number.isFinite(details.summary?.gpu_speedup)){
       const line=document.createElement('p');line.textContent=`GPU / CPU: ${details.summary.gpu_speedup.toFixed(2)}×`;box.append(line);
     }
+    const exclusions=new Set((details.samples||[]).map(sample=>sample.excluded_reason).filter(Boolean));
+    for(const reason of exclusions){
+      const line=document.createElement('p');line.textContent=reason;box.append(line);
+    }
   }else{
+    for(const [task,label] of [['read','Read code'],['write','Write code']]){
+      const counts=details.by_task?.[task];
+      if(!counts)continue;
+      const line=document.createElement('p');line.textContent=`${label}: ${counts.passed}/${counts.total}`;box.append(line);
+    }
     if(Number.isFinite(details.word_error_rate)){
       const line=document.createElement('p');line.textContent=`Word error rate: ${(details.word_error_rate*100).toFixed(1)}%`;box.append(line);
     }
     for(const test of details.cases||[])box.append(benchmarkCase(test,key));
   }
   return box;
+}
+function benchmarkRank(details,key){
+  if(key!=='speed')return Number.isFinite(details?.score)?details.score:-Infinity;
+  const rates=['cpu','gpu'].map(mode=>details?.summary?.[mode]?.generation_tokens_per_second);
+  return Math.max(-Infinity,...rates.filter(Number.isFinite));
 }
 function renderBenchmarkGraphs(){
   if(!benchmarkView.open)return;
@@ -590,23 +842,39 @@ function renderBenchmarkGraphs(){
   const versionLabel=$('benchmark-version');
   versionLabel.textContent=reportVersion&&availableVersion&&reportVersion!==availableVersion
     ?'Showing '+reportVersion+' results. The '+availableVersion+' suite is ready to run.'
-    :reportVersion?'Suite '+reportVersion+(job.configuration?.new_only?' · New cases only':''):'';
+    :reportVersion?'Suite '+reportVersion+(job.report?.mixed_coverage?' · Mixed case coverage':
+      job.configuration?.new_only?' · New cases only':''):'';
+  if(job.configuration?.tool_assistance){
+    versionLabel.textContent=[versionLabel.textContent,'Tool assistance'].filter(Boolean).join(' · ');
+  }
   versionLabel.classList.toggle('hidden',!versionLabel.textContent);
   const names=[...new Set([...benchmarkView.models.map(model=>model.name),...Object.keys(comparisons)])];
-  const graphKey=JSON.stringify([job.state,comparisons,benchmarkView.models]);
+  const codingAvailable=Boolean(benchmarkView.cases.coding);
+  const graphKey=JSON.stringify([job.state,comparisons,benchmarkView.models,codingAvailable]);
   if(graphKey===benchmarkView.graphKey)return;
   benchmarkView.graphKey=graphKey;
   const results=$('benchmark-results');results.replaceChildren();
   if(!names.length)return;
   for(const [key,title,unit] of benchmarkGraphs){
+    if(key==='coding'&&!codingAvailable)continue;
     const graph=document.createElement('section');graph.className='system-card benchmark-graph';
-    const heading=document.createElement('h3');heading.textContent=title;graph.append(heading);
+    const header=document.createElement('div');header.className='benchmark-graph-heading';
+    const heading=document.createElement('h3');heading.textContent=title;
+    const run=document.createElement('button');run.type='button';run.textContent='Run tests';
+    run.dataset.category=key;
+    run.setAttribute('aria-label','Run '+title.toLowerCase()+' tests');
+    run.onclick=()=>startBenchmark(key);
+    header.append(heading,run);graph.append(header);
     if(key==='audio'){
       const note=document.createElement('p');note.textContent='English and Russian synthetic speech, with clean and noisy samples. Score is based on word error rate.';graph.append(note);
     }
     const scale=key==='speed'?Math.max(1,...names.flatMap(name=>['cpu','gpu'].map(mode=>
       comparisons[name]?.speed?.summary?.[mode]?.generation_tokens_per_second||0))):100;
-    for(const name of names){
+    const ranked=[...names].sort((a,b)=>{
+      const first=benchmarkRank(comparisons[a]?.[key],key),second=benchmarkRank(comparisons[b]?.[key],key);
+      return first===second?a.localeCompare(b):second-first;
+    });
+    for(const name of ranked){
       const row=document.createElement('div');row.className='benchmark-model-row';
       const label=document.createElement('b');label.textContent=name;row.append(label);
       const details=Object.hasOwn(comparisons,name)?comparisons[name][key]:undefined;
@@ -617,35 +885,42 @@ function renderBenchmarkGraphs(){
         const date=source.completed_at?new Date(source.completed_at).toLocaleDateString():null;
         label.textContent=['Previous run',source.version,date].filter(Boolean).join(' · ');
         label.title=source.report_id;row.append(label);
+      }else if(details?.suite_version&&details.suite_version!==availableVersion){
+        const source=document.createElement('small');source.textContent='Suite '+details.suite_version;
+        row.append(source);
       }
       if(key==='speed'&&details?.summary){
         for(const mode of ['cpu','gpu'])
           row.append(benchmarkBar(mode.toUpperCase(),details.summary[mode]?.generation_tokens_per_second,scale,unit,mode));
         row.append(benchmarkDetails(details,unit,key));
       }else if(Number.isFinite(details?.score)){
-        row.append(benchmarkBar('Score',details.score,scale,unit,null,benchmarkPassCount(details,key)));
+        row.append(benchmarkBar('Score',details.score,scale,unit,null,details,key));
         row.append(benchmarkDetails(details,unit,key));
       }else{
         const status=document.createElement('p');
         status.textContent=(details?.status==='unsupported'||(!details&&required&&Array.isArray(model?.capabilities)&&!model.capabilities.includes(required)))
           ?'Unsupported by model':details?.status==='unavailable'?(details.reason||'Unavailable'):
-            details?.status==='failed'?'Benchmark failed':details?.status==='skipped'?'Skipped in this run':'No result yet';
+            details?.status==='failed'?'Benchmark failed':details?.status==='skipped'?'Skipped in this run':
+              details?.status==='partial'?(details.cases?.length||0)+' cases recorded':'No result yet';
         row.append(status);
-        const count=benchmarkPassCount(details,key);
-        if(count){const line=document.createElement('small');line.className='benchmark-passed-count';line.textContent=count;row.append(line);}
+        appendBenchmarkCounts(row,details,key);
         if(details?.cases?.length)row.append(benchmarkDetails(details,unit,key));
       }
       graph.append(row);
     }
     results.append(graph);
   }
+  updateBenchmarkControls();
 }
 function renderBenchmark(job){
   benchmarkView.job=job;
   state.benchmarkRunning=job.state==='running';state.benchmarkId=job.id||null;state.benchmarkModel=job.configuration?.model||(job.configuration?.models?job.configuration.models.length+' models':null);
   updateBackgroundGeneration();updateBenchmarkControls();
   const model=job.configuration?.model;
-  systemText('benchmark-status',job.state==='idle'?'Not running.':`${model?model+' · ':''}${job.message||job.state}`);
+  systemText('benchmark-status',job.state==='idle'?'Not running.':
+    [model,job.message||job.state,job.checkpoint_warning].filter(Boolean).join(' · '));
+  renderBenchmarkActivity(job);
+  if(job.id)renderBenchmarkOutput(job);
   renderBenchmarkGraphs();
   clearTimeout(state.benchmarkTimer);
   if(state.benchmarkRunning)state.benchmarkTimer=setTimeout(refreshBenchmark,2000);
@@ -655,9 +930,8 @@ async function refreshBenchmark(){
   try{renderBenchmark(await api('/api/benchmarks/current'));}
   catch(err){if(state.benchmarkRunning){systemText('benchmark-status',`Cannot refresh benchmark: ${err.message}`);state.benchmarkTimer=setTimeout(refreshBenchmark,3000);}}
 }
-$('benchmark-view').onclick=()=>{
-  benchmarkView.open=!benchmarkView.open;
-  const open=benchmarkView.open;
+function setBenchmarkView(open){
+  benchmarkView.open=open;
   $('benchmark-panel').classList.toggle('hidden',!open);
   $('system-status').classList.toggle('hidden',open);
   systemPanel.querySelector('.system-grid').classList.toggle('hidden',open);
@@ -665,14 +939,30 @@ $('benchmark-view').onclick=()=>{
   $('benchmark-view').textContent=open?'Computer load':'Benchmarks';
   systemText('system-heading',open?'Benchmarks':'Computer load');
   $('system-subtitle').classList.toggle('hidden',open);
-  systemPanel.scrollTop=0;
-  if(open){loadBenchmarkModels();refreshBenchmark();renderBenchmarkGraphs();}
-};
-$('benchmark-start').onclick=async()=>{
+  systemPanel.scrollTop=0;systemPanelContent.scrollTop=0;
+  if(open){
+    loadBenchmarkModels();refreshBenchmark();renderBenchmarkGraphs();
+    const log=$('benchmark-log');log.scrollTop=log.scrollHeight;
+    const output=$('benchmark-output');
+    if(benchmarkView.outputFollow)output.scrollTop=output.scrollHeight;
+  }
+}
+$('benchmark-view').onclick=()=>setBenchmarkView(!benchmarkView.open);
+async function startBenchmark(category){
   const models=chosenBenchmarkModels();
   if(!models.length||benchmarkView.starting||state.benchmarkRunning)return;
   benchmarkView.starting=true;updateBenchmarkControls();
-  try{renderBenchmark(await api('/api/benchmarks',{method:'POST',body:JSON.stringify({models,new_only:$('benchmark-new-only').checked})}));}
+  const options=category?{category}:{new_only:$('benchmark-new-only').checked};
+  try{renderBenchmark(await api('/api/benchmarks',{method:'POST',body:JSON.stringify({models,...options})}));}
+  catch(err){systemText('benchmark-status',err.message);}
+  finally{benchmarkView.starting=false;updateBenchmarkControls();}
+}
+$('benchmark-start').onclick=()=>startBenchmark();
+$('benchmark-resume').onclick=async()=>{
+  const job=benchmarkView.job;
+  benchmarkView.starting=true;updateBenchmarkControls();
+  try{renderBenchmark(await api('/api/benchmarks',{method:'POST',
+    body:JSON.stringify({...job.configuration,resume_from:job.id})}));}
   catch(err){systemText('benchmark-status',err.message);}
   finally{benchmarkView.starting=false;updateBenchmarkControls();}
 };
@@ -708,16 +998,29 @@ async function pollSystemMetrics(epoch){
   }
 }
 function resumeSystemPolling(){stopSystemPolling();if(systemMonitor.open&&!document.hidden)pollSystemMetrics(systemMonitor.epoch);}
-function closeSystemDashboard(){
-  systemMonitor.open=false;stopSystemPolling();systemPanel.classList.add('hidden');monitorTrigger.setAttribute('aria-expanded','false');monitorTrigger.focus({preventScroll:true});
+function closeSystemDashboard(restoreFocus=true){
+  systemMonitor.open=false;stopSystemPolling();systemPanel.classList.add('hidden');monitorTrigger.setAttribute('aria-expanded','false');
+  if(restoreFocus)monitorTrigger.focus({preventScroll:true});
 }
-function openSystemDashboard(){
-  if(systemMonitor.open)return;
+function openSystemDashboard(showBenchmarks=false){
+  if(systemMonitor.open){
+    if(showBenchmarks&&!benchmarkView.open)setBenchmarkView(true);
+    return;
+  }
   systemMonitor.open=true;systemMonitor.history=[];$('system-cpu-history').querySelector('polyline').setAttribute('points','');systemPanel.classList.remove('hidden');monitorTrigger.setAttribute('aria-expanded','true');
+  setBenchmarkView(showBenchmarks);
+  fitSystemDashboard();
   systemText('system-status','Connecting…');$('system-close').focus({preventScroll:true});resumeSystemPolling();
 }
 monitorTrigger.onclick=()=>systemMonitor.open?closeSystemDashboard():openSystemDashboard();
-$('system-close').onclick=closeSystemDashboard;
+$('system-close').onclick=()=>closeSystemDashboard();
+document.addEventListener('click',event=>{
+  if(!desktopDashboard.matches||!systemMonitor.open||!event.detail)return;
+  const target=event.target;
+  if(systemPanel.contains(target)||monitorTrigger.contains(target))return;
+  if(state.benchmarkRunning&&backgroundGeneration.contains(target))return;
+  closeSystemDashboard(false);
+},{capture:true});
 systemPanel.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeSystemDashboard();}});
 document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!event.target.closest('#image-viewer,#context-dialog,#auth')&&systemMonitor.open&&$('context-dialog').classList.contains('hidden')&&$('image-viewer').classList.contains('hidden'))closeSystemDashboard();});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){stopSystemPolling();}else if(systemMonitor.open)resumeSystemPolling();});
@@ -1171,6 +1474,7 @@ async function changeThinking(){
 }
 $('think').addEventListener('change',changeThinking);
 showGenerationSettings(state.lastGenerationSettings);
+$('setting-temperature').addEventListener('input',syncGenerationTemperature);
 document.querySelectorAll('.generation-settings-grid input').forEach(input=>input.addEventListener('change',()=>{
   state.lastGenerationSettings=readGenerationSettings();
   localStorage.setItem('ollamaLastGenerationSettings',JSON.stringify(state.lastGenerationSettings));
@@ -1317,7 +1621,7 @@ document.addEventListener('keydown',event=>{if(event.key==='Escape')setHistoryMe
 
 let historySwipe=null;
 function startHistorySwipe(event,opening){
-  if(event.pointerType==='mouse'||!matchMedia('(max-width:720px)').matches)return;
+  if(event.pointerType==='mouse'||event.target.matches('input[type="range"]')||!matchMedia('(max-width:720px)').matches)return;
   historySwipe={id:event.pointerId,x:event.clientX,y:event.clientY,opening};
   event.currentTarget.setPointerCapture?.(event.pointerId);
 }
@@ -1346,7 +1650,7 @@ document.addEventListener('pointercancel',()=>{historySwipe=null;});
 // touch fallback so the same gesture works in the native client.
 let historyTouchSwipe=null;
 function startHistoryTouch(event,opening){
-  if(event.touches.length!==1||!matchMedia('(max-width:720px)').matches)return;
+  if(event.touches.length!==1||event.target.matches('input[type="range"]')||!matchMedia('(max-width:720px)').matches)return;
   const touch=event.touches[0];historyTouchSwipe={x:touch.clientX,y:touch.clientY,opening};
 }
 function moveHistoryTouch(event){
@@ -1421,7 +1725,7 @@ const settingsGestureArea=$('prompt-form');
 let settingsSwipe=null;
 settingsGestureArea.addEventListener('touchstart',event=>{
   settingsSwipe=null;
-  if(event.touches.length!==1||!matchMedia('(max-width:720px)').matches)return;
+  if(event.touches.length!==1||event.target.matches('input[type="range"]')||!matchMedia('(max-width:720px)').matches)return;
   const eligible=generationSettings.open
     ?generationSettings.contains(event.target)
     :settingsSummary.contains(event.target)||event.target===$('prompt');
@@ -1476,8 +1780,7 @@ async function api(path, options={}) {
   return data;
 }
 
-function followsLatest(){
-  const box=$('messages');
+function followsLatest(box=$('messages')){
   return box.scrollHeight-box.scrollTop-box.clientHeight<=1;
 }
 function scrollToLatest(){
@@ -2231,8 +2534,15 @@ $('prompt-form').onsubmit=e=>{
                 images:state.attachments.map(({data,name,source_url})=>({data,name,source_url})),
                 previews:[...state.attachments]});
 };
-$('prompt').onkeydown=e=>{
-  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){
+const touchKeyboard=matchMedia('(pointer: coarse) and (hover: none)');
+const promptInput=$('prompt');
+function updatePromptEnterHint(){
+  promptInput.enterKeyHint=touchKeyboard.matches?'enter':'send';
+}
+touchKeyboard.addEventListener('change',updatePromptEnterHint);
+updatePromptEnterHint();
+promptInput.onkeydown=e=>{
+  if(!touchKeyboard.matches&&e.key==='Enter'&&!e.shiftKey&&!e.isComposing){
     e.preventDefault();
     $('prompt-form').requestSubmit();
   }
@@ -2270,8 +2580,10 @@ const telegramDialog=$('telegram-dialog');
 const telegramStatus=$('telegram-status');
 const telegramFields=$('telegram-fields');
 const telegramSave=$('telegram-save');
+const telegramRoutes=['text','vision','audio','video','task'];
 let telegramSubmitting=false;
 let telegramThinkingRequest=0;
+let telegramStaticThinking='auto';
 
 async function refreshTelegramThinking(preferred='auto'){
   const request=++telegramThinkingRequest;
@@ -2289,7 +2601,28 @@ async function refreshTelegramThinking(preferred='auto'){
     if(request===telegramThinkingRequest)select.title='Could not load thinking options for this model.';
   }
 }
-$('telegram-model').onchange=()=>refreshTelegramThinking();
+$('telegram-model').onchange=()=>{
+  telegramStaticThinking='auto';
+  refreshTelegramThinking();
+};
+$('telegram-thinking').onchange=()=>{telegramStaticThinking=$('telegram-thinking').value;};
+$('telegram-model-mode').onchange=()=>{
+  const dynamic=$('telegram-model-mode').value==='dynamic';
+  $('telegram-static-model').hidden=dynamic;
+  $('telegram-thinking-field').hidden=dynamic;
+  document.querySelectorAll('.telegram-dynamic-model').forEach(label=>{label.hidden=!dynamic;});
+  if(dynamic)telegramThinkingRequest++;
+  else refreshTelegramThinking(telegramStaticThinking);
+};
+
+function syncTelegramTemperature(){
+  const slider=$('telegram-temperature');
+  const useDefault=$('telegram-default-temperature').checked;
+  slider.disabled=useDefault;
+  $('telegram-temperature-value').value=useDefault?'Model default':slider.value;
+}
+$('telegram-temperature')?.addEventListener('input',syncTelegramTemperature);
+$('telegram-default-temperature')?.addEventListener('change',syncTelegramTemperature);
 
 function showTelegramSettings(settings){
   telegramFields.disabled=!settings.configurable;
@@ -2305,13 +2638,27 @@ function showTelegramSettings(settings){
   if(settings.model&&!names.includes(settings.model))names.push(settings.model);
   model.replaceChildren(...names.map(name=>new Option(name,name)));
   model.value=settings.model||names[0]||'';
+  for(const route of telegramRoutes){
+    const selected=settings.models?.[route]||'';
+    const routeNames=selected&&!names.includes(selected)?[...names,selected]:names;
+    const select=$(`telegram-model-${route}`);
+    select.replaceChildren(new Option('Choose a model',''),...routeNames.map(name=>new Option(name,name)));
+    select.value=selected;
+  }
+  telegramStaticThinking=settings.thinking;
+  $('telegram-model-mode').value=settings.model_mode||'static';
+  $('telegram-model-mode').onchange();
   $('telegram-device').value=settings.device||'auto';
-  refreshTelegramThinking(settings.thinking);
   $('telegram-instructions').value=settings.instructions;
   $('telegram-access').value=settings.allow_all?'anyone':'restricted';
   $('telegram-users').value=settings.allowed_users.join(', ');
   $('telegram-idle').value=settings.idle_minutes;
   $('telegram-output').value=settings.max_output_tokens;
+  if($('telegram-temperature')){
+    $('telegram-default-temperature').checked=settings.temperature==null;
+    restoreTemperature('telegram-temperature',settings.temperature??0.8);
+    syncTelegramTemperature();
+  }
   $('telegram-enabled').checked=settings.enabled;
   $('telegram-access').onchange();
 }
@@ -2361,11 +2708,18 @@ $('telegram-form').onsubmit=event=>{
     if(allowed.some(value=>!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value)))){
       throw new Error('Enter numeric Telegram user IDs.');
     }
-    const body={enabled:$('telegram-enabled').checked,model:$('telegram-model').value,
-      thinking:$('telegram-thinking').value,device:$('telegram-device').value,
+    const modelMode=$('telegram-model-mode').value;
+    const modelSettings=modelMode==='dynamic'
+      ?{models:Object.fromEntries(telegramRoutes.map(route=>[route,$(`telegram-model-${route}`).value]))}
+      :{model:$('telegram-model').value,thinking:$('telegram-thinking').value};
+    const body={enabled:$('telegram-enabled').checked,model_mode:modelMode,...modelSettings,
+      device:$('telegram-device').value,
       instructions:$('telegram-instructions').value,allow_all:$('telegram-access').value==='anyone',
       allowed_users:allowed.map(Number),idle_minutes:Number($('telegram-idle').value),
       max_output_tokens:Number($('telegram-output').value),...(token?{token}:{})};
+    if($('telegram-temperature')){
+      body.temperature=$('telegram-default-temperature').checked?null:Number($('telegram-temperature').value);
+    }
     showTelegramSettings(await api('/api/telegram',{method:'PUT',body:JSON.stringify(body)}));
     telegramStatus.textContent='Settings saved.';
   });

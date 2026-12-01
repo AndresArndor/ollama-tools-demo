@@ -20,17 +20,33 @@ class BenchmarkTests(unittest.TestCase):
     def test_wrong_placement_is_not_a_speed_comparison(self):
         session=Mock();session.get.return_value.json.return_value={'models':[{'name':'test','size':100,'size_vram':90}]}
         with self.assertRaisesRegex(RuntimeError,'placement was not observed'):bench.placement(session,'http://local','test','cpu')
+
+    def test_speed_ratio_uses_only_paired_trials(self):
+        samples = [{'trial': trial, 'mode': mode, 'verified': True, 'generation_tokens_per_second': rate}
+                   for trial, mode, rate in [(1, 'cpu', 2), (1, 'gpu', 4), (2, 'cpu', 20)]]
+        summary = bench.summarize(samples)
+        self.assertEqual(summary['paired_runs'], 1)
+        self.assertEqual(summary['gpu_speedup'], 2)
     def test_manager_reserves_once_and_saves_report(self):
         entered,release=threading.Event(),threading.Event()
-        def run(config,url,cancel,update):entered.set();release.wait(3);return {'summary':{'gpu_speedup':2},'samples':[]}
+        def run(config,url,cancel,update,*,on_output):
+            on_output('x' * bench.OUTPUT_TAIL_CHARS)
+            on_output('model answer')
+            entered.set()
+            release.wait(3)
+            return {'summary':{'gpu_speedup':2},'samples':[]}
         with tempfile.TemporaryDirectory() as directory,patch.object(bench,'run_comparison',side_effect=run):
             manager=bench.BenchmarkManager(Path(directory));job=manager.start({'model':'test'},'url');self.assertTrue(entered.wait(2))
+            output = manager.snapshot()['model_output']
+            self.assertEqual(len(output), bench.OUTPUT_TAIL_CHARS)
+            self.assertTrue(output.endswith('model answer'))
             with self.assertRaises(RuntimeError):manager.start({'model':'test'},'url')
             release.set()
             for _ in range(200):
                 if not manager.running():break
                 time.sleep(.01)
             result=manager.snapshot();self.assertEqual(result['state'],'complete');self.assertTrue((Path(directory)/result['report_file']).exists())
+            self.assertNotIn('model_output', result['report'])
             restored=bench.BenchmarkManager(Path(directory));self.assertFalse(restored.running());self.assertEqual(restored.snapshot()['id'],job['id'])
     def test_wrong_context_is_rejected(self):
         session=Mock();session.get.return_value.json.return_value={'models':[{'name':'test','size':100,'size_vram':0,'context_length':16384}]}

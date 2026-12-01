@@ -20,7 +20,7 @@ class WebApiTests(unittest.TestCase):
         self.thinking_patch = patch.object(web_app.main, 'get_model_thinking',
                                            return_value={'values': [False, True], 'default': True})
         self.thinking_patch.start()
-        self.title_patch = patch.object(web_app, 'generate_title', side_effect=lambda model, instruction, answer, url, device="cpu": web_app.fallback_title(instruction))
+        self.title_patch = patch.object(web_app, 'generate_title', side_effect=lambda model, instruction, *args, **kwargs: web_app.fallback_title(instruction))
         self.title_patch.start()
         self.memory_patch = patch.object(web_app, 'check_context_memory', return_value={'allowed': True})
         self.memory_patch.start()

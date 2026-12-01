@@ -551,6 +551,8 @@ def _ollama_chat_once(
     on_content: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     diagnostic: DiagnosticLog | None = None,
+    *,
+    on_first_event: Callable[[], None] | None = None,
 ) -> dict:
     """Stream an Ollama chat response and assemble its chunks into one response."""
     control = ACTIVE_CONTEXT.get()
@@ -619,6 +621,9 @@ def _ollama_chat_once(
                 raise InterruptedError("generation cancelled")
             if not raw_line:
                 continue
+            if on_first_event:
+                on_first_event()
+                on_first_event = None
             try:
                 chunk = json.loads(raw_line)
             except (json.JSONDecodeError, UnicodeDecodeError) as exc:

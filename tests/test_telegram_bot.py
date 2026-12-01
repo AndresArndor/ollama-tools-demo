@@ -3,6 +3,7 @@ import io
 import os
 import wave
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime
@@ -27,7 +28,7 @@ class TelegramBotTests(unittest.TestCase):
         self.capabilities = capabilities.start()
         self.addCleanup(capabilities.stop)
         self.generate = Mock(side_effect=lambda settings, history, text, **_: f'{len(history)} {text}')
-        self.bot = telegram_bot.TelegramBot(self.path, self.generate, lambda: True, lambda: None)
+        self.bot = telegram_bot.TelegramBot(self.path, self.generate, lambda *_: True, lambda *_: None)
         self.bot.save({'token': TOKEN, 'enabled': True, 'model': 'model',
                        'allowed_users': [1, 2], 'idle_minutes': 1}, ['model'],
                       validate_thinking=web_app.validate_thinking)
@@ -49,6 +50,136 @@ class TelegramBotTests(unittest.TestCase):
             for _ in range(count * 2):
                 self.bot.step()
         return [(call.kwargs['chat_id'], call.kwargs['text']) for call in remote.call_args_list]
+
+    def enable_dynamic(self):
+        models = {'text': 'writer', 'vision': 'camera', 'audio': 'listener',
+                  'video': 'film', 'task': 'planner'}
+        self.bot.save({'model_mode': 'dynamic', 'models': models}, list(models.values()),
+                      validate_thinking=web_app.validate_thinking,
+                      capabilities=lambda _: {'vision', 'audio'})
+        return models
+
+    def test_dynamic_routes_media_and_replies_but_shares_text_history(self):
+        self.enable_dynamic()
+        photo = self.update(10, 1, '')
+        photo['message'].update(photo=[{'file_id': 'photo'}], caption='Describe this')
+        followup = self.update(11, 1, 'What did you say it looked like?')
+        inspect = self.update(12, 1, 'Look again at its color')
+        inspect['message']['reply_to_message'] = photo['message']
+        voice = self.update(13, 1, '')
+        voice['message']['voice'] = {'file_id': 'voice'}
+        video = self.update(14, 1, '')
+        video['message']['video_note'] = {'file_id': 'video'}
+        self.receive(photo, followup, inspect, voice, video)
+        self.drain(5)
+        calls = self.generate.call_args_list
+        self.assertEqual([call.args[0]['model'] for call in calls],
+                         ['camera', 'writer', 'camera', 'listener', 'film'])
+        self.assertNotIn('media', calls[1].kwargs)
+        self.assertEqual(calls[1].args[1], [
+            {'role': 'user', 'content': '[Photo attachment] Describe this'},
+            {'role': 'assistant', 'content': '0 Describe this'},
+        ])
+        self.assertEqual(calls[2].kwargs['media']['file_id'], 'photo')
+        self.assertEqual(calls[2].args[2], 'Look again at its color')
+
+    def test_two_workers_preserve_chat_order_and_process_another_chat(self):
+        self.enable_dynamic()
+        photo = self.update(12, 2, '')
+        photo['message']['photo'] = [{'file_id': 'photo'}]
+        self.receive(self.update(10, 1, 'first'), self.update(11, 1, 'follow-up'), photo)
+        entered, finish = threading.Event(), threading.Event()
+
+        def generate(settings, history, text, **kwargs):
+            if text == 'first':
+                entered.set()
+                if not finish.wait(5):
+                    raise RuntimeError('Test generation timed out')
+            return f'{settings["model"]} {len(history)}'
+
+        self.generate.side_effect = generate
+        worker = threading.Thread(target=self.bot.step)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            self.bot.step()
+            self.assertEqual([call.args[0]['model'] for call in self.generate.call_args_list],
+                             ['writer', 'camera'])
+        finally:
+            finish.set()
+            worker.join(5)
+        replies = self.drain(3)
+        self.assertEqual([reply for chat, reply in replies if chat == 1], ['writer 0', 'writer 2'])
+
+    def test_concurrency_reservation_requires_distinct_models(self):
+        self.assertTrue(web_app.reserve_telegram('writer', True))
+        try:
+            self.assertFalse(web_app.reserve_telegram('writer:latest', True))
+            self.assertTrue(web_app.reserve_telegram('camera', True))
+            try:
+                self.assertFalse(web_app.reserve_telegram('planner', True))
+            finally:
+                web_app.release_telegram('camera')
+            self.assertTrue(web_app._TELEGRAM_ACTIVE)
+        finally:
+            web_app.release_telegram('writer')
+        self.assertFalse(web_app._TELEGRAM_ACTIVE)
+
+    def test_ram_admission_uses_actual_context_and_waits_when_models_do_not_fit(self):
+        waiting, admitted = threading.Event(), threading.Event()
+
+        def run_photo():
+            with web_app.telegram_inference('camera', 9216, lambda *_, **__: waiting.set()) as plan:
+                if plan['allowed']:
+                    admitted.set()
+
+        with patch.object(web_app, 'check_context_memory', return_value={'allowed': True}), \
+             patch.object(web_app, 'can_share_model_memory', return_value=False) as budget:
+            with web_app.telegram_inference('writer', 3072):
+                worker = threading.Thread(target=run_photo, daemon=True)
+                worker.start()
+                self.assertTrue(waiting.wait(5))
+                self.assertFalse(admitted.is_set())
+                budget.assert_called_with([('writer', 3072), ('camera', 9216)], web_app.main.OLLAMA_URL)
+            worker.join(5)
+            self.assertTrue(admitted.is_set())
+            budget.return_value = True
+            with web_app.telegram_inference('writer', 3072), web_app.telegram_inference('camera', 9216):
+                self.assertEqual(len(web_app._TELEGRAM_ALLOCATIONS), 2)
+        self.assertFalse(web_app._TELEGRAM_ALLOCATIONS)
+
+    def test_photo_context_expands_with_full_reply_budget_and_reports_ram_failure(self):
+        self.capabilities.return_value = {'vision'}
+        settings = {'model': 'camera', 'token': TOKEN, 'instructions': '',
+                    'max_output_tokens': 2048, 'thinking': 'auto'}
+        media = {'kind': 'vision', 'file_id': 'fixture'}
+        with patch.object(web_app, 'prepare_media', return_value={'data': 'fixture-image'}), \
+             patch.object(web_app.main, 'estimated_input_tokens', return_value=5371), \
+             patch.object(web_app, 'check_context_memory') as memory, \
+             patch.object(web_app.main, '_ollama_chat_once', return_value={
+                 'done': True, 'message': {'content': 'photo understood'}}) as stream:
+            memory.return_value = {'allowed': True, 'model_max_context_tokens': 131072}
+            self.assertEqual(web_app.telegram_answer(settings, [], 'Describe this photo', media=media),
+                             'photo understood')
+            self.assertEqual(stream.call_args.args[1]['options'], {'num_ctx': 9216, 'num_predict': 3072})
+            stream.reset_mock()
+            memory.return_value = {'allowed': False, 'model_max_context_tokens': 131072}
+            with self.assertRaisesRegex(web_app.TelegramError, 'available RAM'):
+                web_app.telegram_answer(settings, [], 'Describe this photo', media=media)
+            memory.return_value = {'allowed': True, 'model_max_context_tokens': None}
+            with self.assertRaisesRegex(web_app.TelegramError, 'could not verify'):
+                web_app.telegram_answer(settings, [], 'Describe this photo', media=media)
+            stream.assert_not_called()
+
+    def test_dynamic_settings_require_installed_and_compatible_models(self):
+        models = self.enable_dynamic()
+        with self.assertRaisesRegex(ValueError, 'Voice and audio.*installed'):
+            self.bot.save({'models': {'audio': 'missing'}}, list(models.values()),
+                          validate_thinking=web_app.validate_thinking)
+        with self.assertRaisesRegex(ValueError, 'Voice and audio.*support audio'):
+            self.bot.save({}, list(models.values()), validate_thinking=web_app.validate_thinking,
+                          capabilities=lambda _: {'vision'})
+        self.assertEqual(self.bot.public_settings()['models'], models)
 
     def test_media_is_queued_for_authorized_users_and_bytes_are_not_saved_in_history(self):
         voice = self.update(10, 1, '', 'private')
@@ -178,7 +309,7 @@ class TelegramBotTests(unittest.TestCase):
         receive(datetime(2026, 11, 10, 20, 0, 20), self.update(16, 1, 'Same session'))
         receive(datetime(2026, 11, 10, 20, 0, 30), self.update(17, 2, 'Another user'))
         now = datetime(2026, 11, 10, 20, 0, 40).timestamp()
-        reopened = telegram_bot.TelegramBot(self.path, self.generate, lambda: True, lambda: None)
+        reopened = telegram_bot.TelegramBot(self.path, self.generate, lambda *_: True, lambda *_: None)
         stats = reopened.usage_metrics(now)
         self.assertEqual(stats['active_users'], 2)
         self.assertEqual(stats['periods'], {
@@ -197,7 +328,7 @@ class TelegramBotTests(unittest.TestCase):
         with patch.object(telegram_bot, 'telegram_call', side_effect=telegram_bot.TelegramError('Offline')):
             with self.assertRaises(telegram_bot.TelegramError):
                 self.bot.step()
-        self.bot = telegram_bot.TelegramBot(self.path, self.generate, lambda: True, lambda: None)
+        self.bot = telegram_bot.TelegramBot(self.path, self.generate, lambda *_: True, lambda *_: None)
         self.assertEqual(self.deliver_once(), [(1, '0 Retried')])
         self.receive(update)
         self.assertIsNone(self.bot.next_item()[2])
@@ -219,6 +350,7 @@ class TelegramBotTests(unittest.TestCase):
         self.generate.assert_not_called()
 
     def test_free_form_task_waits_for_capacity_and_skips_normal_chat(self):
+        self.enable_dynamic()
         self.bot.tasks = TaskScheduler(self.path.with_name('tasks.sqlite3'))
         self.bot.reserve = Mock(side_effect=[False, True])
         self.bot.task_interpreter = Mock(return_value={
@@ -229,6 +361,7 @@ class TelegramBotTests(unittest.TestCase):
         self.bot.task_interpreter.assert_not_called()
         self.assertIn('Task scheduled', self.drain(1)[0][1])
         self.bot.task_interpreter.assert_called_once()
+        self.assertEqual(self.bot.task_interpreter.call_args.kwargs['model'], 'planner')
         self.generate.assert_not_called()
         with self.bot.database() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM sessions').fetchone()[0], 0)
@@ -316,6 +449,26 @@ class TelegramBotTests(unittest.TestCase):
             check = admin.post(path + '/test', json={}, headers=headers)
         self.assertEqual(check.json, {'username': 'example_bot', 'webhook_configured': False})
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_temperature_persists_and_is_forwarded_to_ollama(self):
+        self.assertIsNone(self.bot.public_settings()['temperature'])
+        response = {'done': True, 'message': {'content': 'Answer'}}
+        with patch.object(web_app, 'check_context_memory', return_value={'allowed': True}), \
+             patch.object(web_app.main, '_ollama_chat_once', return_value=response) as request:
+            for temperature in (0.7, 0, None):
+                self.bot.save({'temperature': temperature}, ['model'],
+                              validate_thinking=web_app.validate_thinking)
+                self.assertEqual(self.bot.public_settings()['temperature'], temperature)
+                web_app.telegram_answer(self.bot.settings(), [], 'Question')
+                options = request.call_args.args[1]['options']
+                if temperature is None:
+                    self.assertNotIn('temperature', options)
+                else:
+                    self.assertEqual(options['temperature'], temperature)
+        for invalid in (-0.1, 2.1, True, '0.7', float('nan'), float('inf')):
+            with self.assertRaisesRegex(ValueError, 'Temperature'):
+                self.bot.save({'temperature': invalid}, ['model'],
+                              validate_thinking=web_app.validate_thinking)
 
     def test_ollama_payload_has_only_explicit_bot_context(self):
         settings = {'model': 'model', 'instructions': 'Bot policy', 'max_output_tokens': 128}

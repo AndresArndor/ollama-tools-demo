@@ -12,6 +12,27 @@ import requests
 from context_memory import check_context_memory
 from gpu_monitor import vulkan_inventory
 
+OUTPUT_TAIL_CHARS = 64 * 1024
+
+
+def model_output_writer(on_output, heading):
+    """Label each generation and distinguish its thinking from answer text."""
+    channel = None
+
+    def write(kind, text):
+        nonlocal channel
+        if not on_output or not text:
+            return
+        prefix = ''
+        if channel is None:
+            prefix = f'\n\n{heading}\n'
+        if kind != channel:
+            prefix += ('\n' if channel else '') + f'{kind}\n'
+            channel = kind
+        on_output(prefix + text)
+
+    return write
+
 
 class BenchmarkCancelled(Exception):
     pass
@@ -32,6 +53,14 @@ def summarize(samples):
                         'prompt_tokens_per_second': median('prompt_tokens_per_second'),
                         'first_token_seconds': median('first_token_seconds'), 'wall_seconds': median('wall_seconds')}
     cpu, gpu = result['cpu']['generation_tokens_per_second'], result['gpu']['generation_tokens_per_second']
+    timed = {(s['trial'], s['mode']): s['generation_tokens_per_second'] for s in samples
+             if s.get('verified') and 'trial' in s and s.get('generation_tokens_per_second')}
+    if timed:
+        pairs = [(rate, timed[trial, 'gpu']) for (trial, mode), rate in timed.items()
+                 if mode == 'cpu' and (trial, 'gpu') in timed]
+        result['paired_runs'] = len(pairs)
+        cpu = statistics.median(pair[0] for pair in pairs) if pairs else None
+        gpu = statistics.median(pair[1] for pair in pairs) if pairs else None
     result['gpu_speedup'] = round(gpu / cpu, 3) if cpu and gpu else None
     result['scope'] = 'Short text generation only; image processing and answer quality are not measured.'
     return result
@@ -53,9 +82,12 @@ def placement(session, base, model, mode, context=None):
             'context_tokens': item.get('context_length'), 'digest': item.get('digest')}
 
 
-def generate(session, url, model, mode, prompt, context, tokens, cancel):
+def generate(session, url, model, mode, prompt, context, tokens, cancel, *, on_output=None):
     if cancel.is_set():
         raise BenchmarkCancelled()
+    started_at = datetime.now().astimezone().isoformat()
+    boot_clock = getattr(time, 'CLOCK_BOOTTIME', None)
+    boot_start = time.clock_gettime(boot_clock) if boot_clock is not None else None
     started = time.monotonic(); first = None; final = None
     payload = {'model': model, 'raw': True, 'prompt': prompt, 'stream': True, 'think': False, 'keep_alive': '5m',
                'options': {'num_ctx': context, 'num_predict': tokens, 'temperature': 0, 'seed': 42,
@@ -70,6 +102,9 @@ def generate(session, url, model, mode, prompt, context, tokens, cancel):
             chunk = json.loads(line)
             if chunk.get('error'):
                 raise RuntimeError(str(chunk['error']))
+            if on_output:
+                on_output('Thinking', chunk.get('thinking'))
+                on_output('Response', chunk.get('response'))
             if first is None and (chunk.get('response') or chunk.get('thinking')):
                 first = time.monotonic() - started
             if chunk.get('done'):
@@ -81,13 +116,17 @@ def generate(session, url, model, mode, prompt, context, tokens, cancel):
         raise RuntimeError('The model stopped too early for a useful benchmark. No speedup will be claimed.')
     if not throughput(count, duration):
         raise RuntimeError('Ollama did not return usable token timing metrics.')
+    wall_seconds = time.monotonic() - started
+    suspended_seconds = (max(0, time.clock_gettime(boot_clock) - boot_start - wall_seconds)
+                         if boot_start is not None else None)
     return {'generated_tokens': count, 'generation_seconds': duration / 1e9,
             'generation_tokens_per_second': throughput(count, duration),
             'prompt_tokens': final.get('prompt_eval_count'),
             'prompt_tokens_per_second': throughput(final.get('prompt_eval_count'), final.get('prompt_eval_duration')),
             'prompt_seconds': (final.get('prompt_eval_duration') or 0) / 1e9,
             'load_seconds': (final.get('load_duration') or 0) / 1e9,
-            'first_token_seconds': first, 'wall_seconds': time.monotonic() - started}
+            'first_token_seconds': first, 'wall_seconds': wall_seconds, 'started_at': started_at,
+            'suspended_seconds': suspended_seconds}
 
 
 def unload_benchmark_model(session, url, model):
@@ -108,7 +147,7 @@ def restore_automatic(session, url, model, context):
     restored.raise_for_status()
 
 
-def run_comparison(config, url, cancel, update):
+def run_comparison(config, url, cancel, update, *, on_output=None):
     model, context, tokens, repeats = (config[k] for k in ('model', 'context_tokens', 'tokens', 'repeats'))
     report = {'configuration': config, 'samples': [], 'warmups': [], 'devices': vulkan_inventory(),
               'notes': ['Identical model, prompts, context, temperature, seed and output allowance in both modes.',
@@ -116,6 +155,15 @@ def run_comparison(config, url, cancel, update):
                         'GPU placement is verified using Ollama allocation; activity/engine utilization is a separate measurement.',
                         'System load and thermal changes can affect results; short prefill measurements are noisy.']}
     base = url.rsplit('/api/', 1)[0]
+    interrupted = set()
+
+    def exclude_interrupted(row):
+        if (row.get('suspended_seconds') or 0) >= 1:
+            interrupted.add(row['trial'])
+        for sample in report['samples']:
+            if sample['trial'] in interrupted:
+                sample.update(verified=False, excluded_reason='System suspended during this trial pair.')
+
     with requests.Session() as session:
         version = session.get(base + '/api/version', timeout=(3, 10)); version.raise_for_status()
         report['ollama_version'] = version.json().get('version')
@@ -136,16 +184,21 @@ def run_comparison(config, url, cancel, update):
                             raise RuntimeError(check['reason'])
                         update(f'Trial {trial + 1}/{repeats}: warming {mode.upper()}')
                         changed = True
-                        warm = generate(session, url, model, mode, f'Warm-up {trial}. Count steadily: 1, 2, 3,', context, 8, cancel)
+                        heading = f'{model} · {mode.upper()} · Trial {trial + 1}'
+                        warm_options = {'on_output': model_output_writer(on_output, f'{heading} warm-up')} if on_output else {}
+                        warm = generate(session, url, model, mode, f'Warm-up {trial}. Count steadily: 1, 2, 3,', context, 8, cancel, **warm_options)
                         observed = placement(session, base, model, mode, context)
                         report['warmups'].append({'mode': mode, 'trial': trial + 1, **warm, 'placement': observed})
+                        exclude_interrupted(report['warmups'][-1])
                         update(f'Trial {trial + 1}/{repeats}: measuring {mode.upper()}')
                         prompt = (f'Trial {trial + 1}. Write a numbered list of at least 100 short practical tips '
                                   'for organizing a workspace. Continue the list without a conclusion.\n1.')
-                        sample = generate(session, url, model, mode, prompt, context, tokens, cancel)
+                        sample_options = {'on_output': model_output_writer(on_output, heading)} if on_output else {}
+                        sample = generate(session, url, model, mode, prompt, context, tokens, cancel, **sample_options)
                         observed = placement(session, base, model, mode, context)
                         report['samples'].append({'mode': mode, 'trial': trial + 1, 'verified': True,
                                                   'placement': observed, **sample})
+                        exclude_interrupted(report['samples'][-1])
                         update(f'Trial {trial + 1}/{repeats}: {mode.upper()} recorded', deepcopy(report['samples']))
                     except BenchmarkCancelled:
                         raise
@@ -162,6 +215,8 @@ def run_comparison(config, url, cancel, update):
                     restore_automatic(session, url, model, context)
                 except (requests.RequestException, RuntimeError):
                     report['notes'].append('Automatic GPU reload failed. The next normal chat request uses its own default placement.')
+    if interrupted:
+        report['notes'].append('Trial pairs interrupted by system suspend were excluded.')
     report['summary'] = summarize(report['samples'])
     return report
 
@@ -181,6 +236,16 @@ class BenchmarkManager:
                         'configuration': report['configuration'], 'samples': report.get('samples', []),
                         'report': report, 'report_file': path.name}
             break
+        checkpoint = self.directory / 'suite.checkpoint'
+        try:
+            if checkpoint.exists():
+                saved = json.loads(checkpoint.read_text(encoding='utf-8'))
+                final = self.directory / (uuid.UUID(saved['id']).hex + '.json')
+                if not final.exists():
+                    saved.update(state='interrupted', message='Benchmark interrupted. Resume to continue.')
+                    self.job = {**saved, 'report': saved, 'samples': []}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
 
     def _saved_reports(self, limit):
         try:
@@ -255,30 +320,63 @@ class BenchmarkManager:
                 keys = ('id', 'state', 'message', 'configuration')
                 return {**deepcopy({key: self.job[key] for key in keys}), 'compact': True}
             snapshot = deepcopy(self.job)
-            if not compact and self.job['configuration'].get('new_only'):
+            report = self.job.get('report') or {}
+            if not compact and (self.job['configuration'].get('new_only')
+                                or self.job['configuration'].get('category')
+                                or self.job.get('mixed_coverage') or report.get('mixed_coverage')):
                 snapshot['previous_results'] = deepcopy(self._previous_speed_and_voice(self.job))
             return snapshot
 
-    def start(self, config, url, *, retry_from=None):
+    def start(self, config, url, *, retry_from=None, resume_from=None):
         with self.lock:
             if self.job and self.job['state'] == 'running':
                 raise RuntimeError('A benchmark is already running.')
             baseline = None
+            resume = None
+            mixed_coverage = False
+            if config.get('category'):
+                report = (self.job or {}).get('report') or {}
+                if not isinstance(report.get('comparisons'), dict):
+                    report = next((saved for _, saved in self._saved_reports(30)
+                                   if isinstance(saved.get('comparisons'), dict)), {})
+                baseline = deepcopy(report.get('comparisons', {}))
+                for row in baseline.values():
+                    for result in row.values():
+                        result.setdefault('suite_version', report.get('suite_version'))
+                mixed_coverage = bool(baseline)
             if retry_from is not None:
                 from benchmark_suites import VERSION
                 report = self.job.get('report') if self.job and self.job['id'] == retry_from else None
                 if (not report or report.get('suite_version') != VERSION or report.get('state') != 'complete'
-                        or not set(config['models']) <= set(report.get('comparisons', {}))
+                        or not isinstance(report.get('comparisons'), dict)
                         or any(config[key] != report['configuration'].get(key)
-                               for key in ('context_tokens', 'tokens', 'repeats'))
-                        or config.get('new_only', False) != report['configuration'].get('new_only', False)):
+                               for key in ('context_tokens', 'tokens', 'repeats'))):
                     raise RuntimeError('The retry must use the latest completed suite and its settings.')
                 baseline = deepcopy(report['comparisons'])
+                coverage_changed = config.get('new_only', False) != report['configuration'].get('new_only', False)
+                if coverage_changed and set(config['models']).intersection(baseline):
+                    raise RuntimeError('Use the same case coverage when retrying models in the comparison.')
+                mixed_coverage = bool(baseline and coverage_changed) or report.get('mixed_coverage', False)
+            if resume_from is not None:
+                from benchmark_suites import VERSION
+                report = self.job.get('report') if self.job and self.job['id'] == resume_from else None
+                if (not report or report.get('suite_version') != VERSION
+                        or report.get('state') not in ('interrupted', 'cancelled', 'failed')
+                        or config != report.get('configuration')
+                        or not isinstance(report.get('comparisons'), dict)):
+                    raise RuntimeError('Resume the latest interrupted suite with its original settings.')
+                resume = deepcopy(report['comparisons'])
+                mixed_coverage = report.get('mixed_coverage', False)
             cancel = threading.Event(); self.cancel = cancel
             job = {'id': uuid.uuid4().hex, 'state': 'running', 'configuration': dict(config), 'samples': [],
+                   'model_output': '',
                    'message': 'Starting benchmark suite…' if 'models' in config else 'Starting CPU/GPU benchmark…', 'started_at': datetime.now().astimezone().isoformat()}
             if baseline is not None:
                 job['comparisons'] = deepcopy(baseline)
+            if resume is not None:
+                job['comparisons'] = resume
+            if mixed_coverage:
+                job['mixed_coverage'] = True
             self.job = job
         def update(message, samples=None, *, comparisons=None):
             with self.lock:
@@ -287,15 +385,35 @@ class BenchmarkManager:
                     job['samples'] = samples
                 if comparisons is not None:
                     job['comparisons'] = comparisons
+            if comparisons is not None and 'models' in config:
+                from benchmark_suites import VERSION, QUALITY_OUTPUT_TOKENS
+                try:
+                    self.directory.mkdir(parents=True, exist_ok=True)
+                    path = self.directory / 'suite.checkpoint'
+                    temporary = path.with_suffix('.tmp')
+                    temporary.write_text(json.dumps({
+                        'id': job['id'], 'configuration': config, 'comparisons': comparisons,
+                        'suite_version': VERSION, 'quality_output_tokens': QUALITY_OUTPUT_TOKENS,
+                        'mixed_coverage': mixed_coverage, 'started_at': job['started_at'],
+                    }, ensure_ascii=False), encoding='utf-8')
+                    temporary.replace(path)
+                except OSError:
+                    with self.lock:
+                        job['checkpoint_warning'] = 'Unable to save benchmark progress to disk.'
+        def append_output(text):
+            with self.lock:
+                job['model_output'] = (job.get('model_output', '') + text)[-OUTPUT_TAIL_CHARS:]
+
         def worker():
             state = 'complete'
             suite = 'models' in config
             try:
                 if suite:
                     from benchmark_suites import run_suite
-                    report = run_suite(config, url, cancel, update, baseline=baseline)
+                    options = {'resume': resume} if resume is not None else {}
+                    report = run_suite(config, url, cancel, update, baseline=baseline, on_output=append_output, **options)
                 else:
-                    report = run_comparison(config, url, cancel, update)
+                    report = run_comparison(config, url, cancel, update, on_output=append_output)
                 message = 'Benchmark complete.'
             except BenchmarkCancelled:
                 state, message = 'cancelled', 'Benchmark cancelled. Partial results are available.'
@@ -311,6 +429,10 @@ class BenchmarkManager:
             report.setdefault('configuration', dict(config))
             if retry_from is not None:
                 report['retry_from'] = retry_from
+            if resume_from is not None:
+                report['resume_from'] = resume_from
+            if mixed_coverage:
+                report['mixed_coverage'] = True
             report.update(id=job['id'], state=state, message=message,
                           completed_at=datetime.now().astimezone().isoformat())
             try:
@@ -320,6 +442,11 @@ class BenchmarkManager:
                 temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
                 temporary.replace(path)
                 filename = path.name
+                if suite:
+                    try:
+                        (self.directory / 'suite.checkpoint').unlink(missing_ok=True)
+                    except OSError:
+                        pass
             except OSError:
                 filename = None
                 message += ' Could not save the report file.'

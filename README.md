@@ -626,11 +626,13 @@ image links, retries, selection/deletion, and live generation remain intact.
 The title stays unchanged during follow-up questions. Cancelled/failed attempts
 do not trigger naming.
 
-A request-based fallback is saved immediately. A background, text-only request to
-the selected model then refines it using the first request and answer, with
-Thinking Off, a 32-token output allowance, and a short timeout. It does not send
-images, tools, or the complete history. If naming fails or the model returns no
-title, the fallback remains. The UI refreshes pending titles automatically.
+A request-based fallback is saved immediately. A short, text-only background
+request can refine it using the first request and answer. It reuses the reply's
+context size, device, and keep-alive after checking the loaded model. The
+fallback remains when the runner is unavailable, keep-alive is zero, or naming
+fails. Naming uses Thinking Off where supported, with a bounded low-thinking
+request for models that require thinking and support Low. The UI refreshes
+pending titles automatically.
 
 ## Live output and connection recovery
 
@@ -757,31 +759,40 @@ Optional `vulkaninfo --summary` metadata is cached to identify integrated/shared
 memory. Sampling still runs only while the dashboard is being polled.
 
 Open **Computer load → Benchmarks** to choose installed models and view the
-results in the same dashboard. **Run only the new cases** runs the additions
-from `local-v2`, skipping speed, voice and the original reasoning, tools and
-image cases. Those scores use only the new cases as their denominator. The
-graphs keep earlier speed and voice measurements visible, labeled by their
-source run. The downloaded report describes the selected run itself.
-The full suite runs models in this order:
+results in the same dashboard. **Run tests** beside a chart runs that category's
+full set for the checked models and carries forward the rest of the comparison.
+**Run only the new cases** applies to the main suite button and includes every
+Logic and Philosophy of science question alongside the previously designated
+newer fixture cases. Each score uses the cases selected for that category as
+its denominator. The graphs label older results by version
+or source run, and show pass counts alongside percentages.
+The full suite runs the speed comparison first, then runs each model's quality
+categories together to reuse loaded weights.
 
 | Test | What it scores |
 | --- | --- |
 | Speed | Verified CPU and GPU text generation with warmed runs |
-| Reasoning precision | Twelve exact-answer tasks, including conditional probability, constrained paths, logic, scheduling, and arithmetic |
-| Fact-checking with sources | Five source packets graded on both the verdict and the supporting record IDs |
-| Self-correction | Five follow-ups graded on whether the model changes or keeps its prior answer and the final value |
-| Fixture tool tasks | Six tasks covering dependent lookups, calculation, unavailable records, stale data, and clarification |
-| Image recognition | Eight fixed images covering English and Russian OCR, similar-looking serial characters, table lookup, filtered counting, and route tracing |
-| Voice recognition | Four fixed English and Russian synthetic clips, clean and with background noise, scored by word error rate |
+| Reasoning precision | 16 exact-answer tasks, including arithmetic, ordering, probability and constrained codes |
+| Logic | 12 exact-answer questions on entailment, conditionals, quantifiers, consistency and Boolean constraints |
+| Philosophy of science | 12 multiple-choice questions on scientific inference, testability, causation, replication and theory acceptance |
+| Coding | 32 short tasks across Bash, Ruby, C, C++, C#, Python, Go, and Brainfuck, with two code-reading and two code-writing tasks per language |
+| Fact-checking with sources | 8 source packets graded on both the verdict and the supporting record IDs |
+| Self-correction | 13 follow-ups graded on whether the model changes or keeps its prior answer and the final value |
+| Fixture tool tasks | 13 tasks including single lookups, calculation, dependent lookups and stale records |
+| Image recognition | 12 fixed images including single-digit OCR, shape counting, similar characters and table filtering |
+| Voice recognition | 6 fixed English and Russian synthetic clips, clean and with background noise, scored by word error rate |
 
-The reasoning and recognition runs use CPU, a 4,096-token context by default,
-and no external services or saved chat contents. The tool tasks use local
+The quality tests use CPU and a 4,096-token context by default. The
+`local-v6` suite caps each call at 1,000 generated tokens. It runs with
+local fixtures and without saved chat contents. The tool tasks use local
 fixture records and a calculator. Capability checks leave unsupported tests
-blank in the graphs. The suite excludes `gemma3:270m`, `qwen3.5:0.8b`,
-`qwen2.5-coder`, and `all-minilm`. Image and voice fixtures are under
+blank in the graphs. The suite excludes `gemma3:270m` and `all-minilm`. Image and voice fixtures are under
 `benchmark_fixtures/`. These are small repeatable test sets. The synthetic
 speech score covers these clips and does not characterize human accents or
 microphone quality.
+Coding tasks use exact output and constrained snippet references. The benchmark
+compares text and never executes generated code. Equivalent snippets outside the
+accepted reference forms can be marked as misses.
 
 The speed portion defaults to 4,096-token context, up to 64 output tokens, three trials per mode.
 The test alternates CPU/GPU order, performs warm-up before every measured run,
@@ -800,6 +811,8 @@ The selected model is left cached at the benchmark context (normal chat requests
 set their own context). The benchmark status is polled while running even when
 the dashboard is closed, to unlock the composer when it ends; this is separate
 from hardware-metric polling. JSON reports are saved in `benchmark_results/`.
+The Benchmarks window includes recent streamed model output. The live buffer is
+kept in memory, and earlier runs display recorded responses when available.
 No benchmark prompt/output is added to chat history.
 
 For a coordinated command-line run through the same app API:
@@ -813,12 +826,22 @@ different app address. CLI Ctrl+C requests server-side cancellation. The API
 provides authenticated `POST /api/benchmarks`, `GET /api/benchmarks/current`,
 and `POST /api/benchmarks/<id>/cancel`. Supply `models` as an array to run the
 full suite, or `model` as a string to run the speed-only comparison used by
-the CLI. Set `retry_from` to the latest completed suite ID and supply the
-selected models and identical settings to retry a subset while retaining the
-other scores. Each quality score shows its pass count. Open **Details** and
+the CLI. Supply `category` with `models` to run one full category and retain
+other scores. Set `retry_from` to the latest completed suite ID and supply the
+selected models and matching context, token, and repeat settings to add models
+or retry a subset while retaining the other scores. A run that only adds new
+models can use different case coverage. Each quality score shows its pass count. Open **Details** and
 select a case to see its prompt, expected result, model response, and grading
 checks. The suite releases its previous model when switching models to
 keep warm model allocations from blocking the next model’s RAM check. `GET /api/benchmarks/models` lists eligible models and capabilities.
+For a controlled tool comparison, send `category: "agentic"` and
+`tool_assistance: true`. This variant attempts to recover validated single
+JSON tool calls and retries a plain-text final answer once with a JSON schema.
+It uses the same fixtures and scoring as the default tool category.
+Quality cases are checkpointed on disk. Use **Resume benchmark** to continue the
+latest interrupted or cancelled suite. Completed categories and quality cases
+carry forward, and an interrupted speed category repeats from its first trial.
+Pairs that overlap system suspend are excluded from speed summaries.
 Reports keep their suite version. A subset retry requires the same version as
 the current suite, so older scores stay identifiable. Benchmark creation validates model and
 size limits and rejects overlapping jobs. The Android client gets these dashboard

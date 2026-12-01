@@ -273,7 +273,13 @@ paths:
                   maxItems: 64
                   items: {type: string}
                 retry_from: {type: string, description: Latest completed suite ID to retain results for other models}
+                resume_from: {type: string, description: Latest interrupted suite ID. Send the original benchmark configuration.}
                 new_only: {type: boolean, description: Run only cases added in the current suite version}
+                tool_assistance: {type: boolean, description: Enable validated text tool calls and a structured final answer retry for the agentic category}
+                category:
+                  type: string
+                  enum: [speed, reasoning, logic, philosophy_of_science, coding, fact_checking, self_correction, agentic, image, audio]
+                  description: Run just this category for the supplied models and carry forward other results. Requires models.
                 context_tokens: {type: integer}
                 tokens: {type: integer}
                 repeats: {type: integer}
@@ -699,8 +705,11 @@ components:
         status: { type: string }
         enabled: { type: boolean }
         model: { type: string }
+        model_mode: { type: string, enum: [static, dynamic] }
+        models: { $ref: '#/components/schemas/TelegramModelRoutes' }
         device: { type: string, enum: [auto, cpu, gpu] }
         thinking: { type: string, description: Auto or a thinking mode supported by the selected model }
+        temperature: { type: number, minimum: 0, maximum: 2, nullable: true, description: Null uses the model default }
         instructions: { type: string }
         allow_all: { type: boolean }
         allowed_users:
@@ -717,8 +726,11 @@ components:
           description: Omit to keep the saved token. Send an empty string with enabled false to remove it and clear conversations.
         enabled: { type: boolean }
         model: { type: string, maxLength: 200 }
+        model_mode: { type: string, enum: [static, dynamic], default: static }
+        models: { $ref: '#/components/schemas/TelegramModelRoutes' }
         device: { type: string, enum: [auto, cpu, gpu] }
         thinking: { type: string, description: Auto is encoded as auto. Explicit modes are validated against the selected model. }
+        temperature: { type: number, minimum: 0, maximum: 2, nullable: true, description: Null restores the model default }
         instructions: { type: string, maxLength: 4000 }
         allow_all: { type: boolean }
         allowed_users:
@@ -727,6 +739,16 @@ components:
           items: { type: integer, format: int64 }
         idle_minutes: { type: integer, minimum: 1, maximum: 1440 }
         max_output_tokens: { type: integer, minimum: 32, maximum: 2048 }
+    TelegramModelRoutes:
+      type: object
+      description: Installed model for each Dynamic route. Updates merge by route. All five are required to enable Dynamic mode.
+      additionalProperties: false
+      properties:
+        text: { type: string, maxLength: 200 }
+        vision: { type: string, maxLength: 200 }
+        audio: { type: string, maxLength: 200 }
+        video: { type: string, maxLength: 200 }
+        task: { type: string, maxLength: 200 }
     Health:
       type: object
       required: [status, checks]
