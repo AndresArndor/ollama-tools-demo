@@ -175,6 +175,33 @@ paths:
             application/json:
               schema: {type: object}
         default: {$ref: '#/components/responses/Error'}
+  /api/images/compare-faces:
+    post:
+      summary: Compare one detected face from each of two local photos
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [photos]
+              properties:
+                photos:
+                  type: array
+                  minItems: 2
+                  maxItems: 2
+                  items: {type: string, description: 'Base64 JPEG, PNG or WebP, up to 16 MiB decoded'}
+      responses:
+        '200':
+          description: Cosine similarity between the two aligned face embeddings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [similarity]
+                properties:
+                  similarity: {type: number, minimum: -1, maximum: 1}
+        default: {$ref: '#/components/responses/Error'}
   /api/system/metrics:
     get:
       summary: Get host and generation metrics
@@ -250,10 +277,23 @@ paths:
       summary: Get the current benchmark state
       responses:
         '200':
-          description: Get the current benchmark state
+          description: Current benchmark status, checkpoints, and recent live model output when available
           content:
             application/json:
-              schema: {type: object}
+              schema:
+                type: object
+                required: [state]
+                properties:
+                  state: {type: string}
+                  id: {type: string}
+                  message: {type: string}
+                  configuration: {type: object}
+                  comparisons: {type: object}
+                  report: {type: object}
+                  model_output:
+                    type: string
+                    maxLength: 65536
+                    description: Recent streamed output held in memory. Older saved runs may omit this field.
         default: {$ref: '#/components/responses/Error'}
   /api/benchmarks:
     post:
@@ -274,7 +314,7 @@ paths:
                   items: {type: string}
                 retry_from: {type: string, description: Latest completed suite ID to retain results for other models}
                 resume_from: {type: string, description: Latest interrupted suite ID. Send the original benchmark configuration.}
-                new_only: {type: boolean, description: Run only cases added in the current suite version}
+                new_only: {type: boolean, description: Skip speed and run the curated new-case subset of the full suite}
                 tool_assistance: {type: boolean, description: Enable validated text tool calls and a structured final answer retry for the agentic category}
                 category:
                   type: string
@@ -738,7 +778,7 @@ components:
           maxItems: 100
           items: { type: integer, format: int64 }
         idle_minutes: { type: integer, minimum: 1, maximum: 1440 }
-        max_output_tokens: { type: integer, minimum: 32, maximum: 2048 }
+        max_output_tokens: { type: integer, minimum: 32, maximum: 12288 }
     TelegramModelRoutes:
       type: object
       description: Installed model for each Dynamic route. Updates merge by route. All five are required to enable Dynamic mode.

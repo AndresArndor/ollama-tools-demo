@@ -60,7 +60,7 @@ AUDIO_REPLACED = """previous => {
 
 
 def inspect(data):
-    from playwright.sync_api import TimeoutError as playwright_timeout
+    from playwright.sync_api import Error as PlaywrightError, TimeoutError as playwright_timeout
     from playwright.sync_api import sync_playwright
     from site_preview import TYPES, CSP, MOBILE_VIEWPORT_MAX_WIDTH
     files, name = data['files'], data['site']
@@ -69,7 +69,11 @@ def inspect(data):
     errors, failed, blocked = [], [], []
     requests = 0
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, channel="chromium", chromium_sandbox=True)
+        try:
+            browser = p.chromium.launch(headless=True, channel="chromium", chromium_sandbox=True)
+        except PlaywrightError as exc:
+            return {'ok': False, 'error_code': 'browser_startup_failed',
+                    'message': str(exc)[:1000]}
         mobile = data['width'] <= MOBILE_VIEWPORT_MAX_WIDTH
         context = browser.new_context(viewport={'width': data['width'], 'height': 768},
                                       is_mobile=mobile, has_touch=mobile,

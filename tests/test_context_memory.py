@@ -55,6 +55,32 @@ class MemoryPlanTests(unittest.TestCase):
             plan=cm.context_memory_plan('coder','http://local/api/chat')
         self.assertEqual(plan['model_max_context_tokens'],32768)
         self.assertEqual(plan['useful_context_tokens'],32768)
+    def test_hybrid_model_per_layer_kv_heads_allow_context_expansion(self):
+        info = {
+            'general.architecture': 'qwen35',
+            'qwen35.block_count': 24,
+            'qwen35.attention.head_count_kv': [0, 0, 0, 2] * 6,
+            'qwen35.attention.key_length': 256,
+            'qwen35.attention.value_length': 256,
+            'qwen35.context_length': 262144,
+        }
+        show = Mock()
+        show.json.return_value = {'model_info': info}
+        tags = Mock()
+        tags.json.return_value = {'models': [{'name': 'test', 'size': G}]}
+        ps = Mock()
+        ps.json.return_value = {'models': []}
+        with patch.object(cm, 'memory_usage', return_value={'total_bytes': 32*G, 'free_bytes': 25*G}), \
+             patch.object(cm.requests, 'post', return_value=show), \
+             patch.object(cm.requests, 'get', side_effect=[ps, tags] * 4):
+            for tokens in (24576, 32768):
+                result = cm.check_context_memory('test', tokens, 'http://local/api/chat')
+                self.assertTrue(result['allowed'])
+                self.assertEqual(result['kv_bytes'], tokens * 24 * 2 * (256 + 256) * 2)
+            for invalid in ([2], [0] * 24):
+                info['qwen35.attention.head_count_kv'] = invalid
+                self.assertFalse(cm.check_context_memory('test', 32768, 'http://local/api/chat')['allowed'])
+
     def test_unavailable_metadata_does_not_allow_large_expansion(self):
         with patch.object(cm.requests,'get',side_effect=requests.ConnectionError):
             self.assertFalse(cm.check_context_memory('m',65536,'http://local/api/chat')['allowed'])

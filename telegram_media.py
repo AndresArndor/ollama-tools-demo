@@ -3,6 +3,7 @@ import io
 import json
 import math
 import re
+import struct
 import subprocess
 import time
 import wave
@@ -15,15 +16,19 @@ MAX_FILE_BYTES = 8 * 1024 * 1024
 _AUDIO_RATE = 16000
 _MAX_SAMPLES = 30 * _AUDIO_RATE
 MAX_VIDEO_SECONDS = 30
+MAX_AUDIO_SECONDS = 180
 _VIDEO_INPUT = ['-protocol_whitelist', 'cache,pipe', '-format_whitelist',
                 'mov,matroska,webm', '-read_ahead_limit', str(MAX_FILE_BYTES)]
 _FILE_PATH = re.compile(r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*')
 
 
 class TelegramMediaError(ValueError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, stage=None, error_type=None, http_status=None):
         super().__init__(message)
         self.code = code
+        self.stage = stage
+        self.error_type = error_type
+        self.http_status = http_status
 
 
 def message_media(message):
@@ -60,49 +65,60 @@ def _download(token, media, get_file):
     _check_size(media.get('file_size'))
     try:
         remote = get_file(media['file_id'])
-    except Exception:
-        raise TelegramMediaError('media_download_failed', 'I could not retrieve that attachment from Telegram.') from None
+    except Exception as exc:
+        raise TelegramMediaError('media_download_failed', 'I could not retrieve that attachment from Telegram.',
+                                 stage='get_file', error_type=getattr(exc, 'code', None) or type(exc).__name__,
+                                 http_status=getattr(exc, 'http_status', None)) from None
     if not isinstance(remote, dict):
-        raise TelegramMediaError('media_download_failed', 'Telegram did not return an attachment.')
+        raise TelegramMediaError('media_download_failed', 'Telegram did not return an attachment.',
+                                 stage='file_metadata', error_type='invalid_response')
     _check_size(remote.get('file_size'))
     path = remote.get('file_path')
     if not isinstance(path, str) or len(path) > 512 or not _FILE_PATH.fullmatch(path):
-        raise TelegramMediaError('media_download_failed', 'Telegram did not return a supported attachment path.')
+        raise TelegramMediaError('media_download_failed', 'Telegram did not return a supported attachment path.',
+                                 stage='file_metadata', error_type='invalid_path')
     data = bytearray()
     deadline = time.monotonic() + 20
+    stage = 'download_headers'
+    status = None
     try:
         with requests.get(f'https://api.telegram.org/file/bot{token}/{path}', stream=True,
                           timeout=(4, 5), allow_redirects=False) as response:
-            if response.status_code != 200:
-                raise TelegramMediaError('media_download_failed', 'I could not download that attachment from Telegram.')
+            status = response.status_code
+            if status != 200:
+                raise TelegramMediaError('media_download_failed', 'I could not download that attachment from Telegram.',
+                                         stage=stage, error_type='http_error', http_status=status)
             length = response.headers.get('Content-Length')
             if length and length.isascii() and length.isdecimal() and len(length) <= 18:
                 _check_size(int(length))
+            stage = 'download_body'
             for chunk in response.iter_content(64 * 1024):
                 if time.monotonic() > deadline:
-                    raise TelegramMediaError('media_download_timeout', 'Downloading that Telegram attachment took too long.')
+                    raise TelegramMediaError('media_download_timeout', 'Downloading that Telegram attachment took too long.',
+                                             stage=stage, error_type='deadline', http_status=status)
                 _check_size(len(data) + len(chunk))
                 data.extend(chunk)
-    except requests.RequestException:
-        raise TelegramMediaError('media_download_failed', 'I could not download that attachment from Telegram.') from None
+    except requests.RequestException as exc:
+        raise TelegramMediaError('media_download_failed', 'I could not download that attachment from Telegram.',
+                                 stage=stage, error_type=type(exc).__name__, http_status=status) from None
     return bytes(data)
 
 
-def _normalize_audio(data):
+def _decode_audio(data, max_seconds):
     try:
         # Decode a little beyond the allowed length so overlong clips are rejected
         # instead of silently truncated. Pipe is the only permitted input protocol.
         result = subprocess.run([
             'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'pipe',
             '-format_whitelist', 'ogg,mp3,wav,mov,flac,matroska,webm,aac',
-            '-threads', '1', '-i', 'pipe:0', '-map', '0:a:0', '-t', '30.01',
+            '-threads', '1', '-i', 'pipe:0', '-map', '0:a:0', '-t', str(max_seconds + 0.01),
             '-ac', '1', '-ar', str(_AUDIO_RATE), '-f', 's16le', 'pipe:1',
         ], input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=True)
     except FileNotFoundError:
         raise TelegramMediaError('media_decoder_unavailable', 'Audio decoding is unavailable on the server.') from None
     except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
         raise TelegramMediaError('media_invalid_audio', 'I could not decode that audio. Try a Telegram voice note or an audio file.') from None
-    return _pcm_attachment(result.stdout)
+    return result.stdout
 
 
 def _pcm_attachment(samples):
@@ -207,6 +223,35 @@ def prepare_video(token, media, get_file, *, include_audio):
 def prepare_media(token, media, get_file):
     data = _download(token, media, get_file)
     try:
-        return _normalize_audio(data) if media['kind'] == 'audio' else normalize_image(data, 'Telegram photo', max_edge=1024)
+        return _pcm_attachment(_decode_audio(data, 30)) if media['kind'] == 'audio' else normalize_image(data, 'Telegram photo', max_edge=1024)
     except ImageInputError as exc:
         raise TelegramMediaError('media_invalid', str(exc)) from None
+
+def prepare_audio_segments(token, media, get_file):
+    """Return (end time, attachment) pairs and the decoded duration in seconds."""
+    samples = _decode_audio(_download(token, media, get_file), MAX_AUDIO_SECONDS)
+    total = len(samples) // 2
+    if total > MAX_AUDIO_SECONDS * _AUDIO_RATE:
+        raise TelegramMediaError('media_audio_too_long', 'Send an audio clip of 3 minutes or less.')
+    segments = []
+    start = 0
+    try:
+        while start < total:
+            end = min(start + _MAX_SAMPLES, total)
+            if end < total:
+                # Look for a quiet 50 ms interval near the cut without adding a chunk.
+                remaining_chunks = math.ceil((total - start) / _MAX_SAMPLES) - 1
+                earliest = max(end - _AUDIO_RATE, total - remaining_chunks * _MAX_SAMPLES)
+                window = _AUDIO_RATE // 20
+                for cut in range(end, earliest - 1, -window):
+                    block = samples[(cut - window) * 2:cut * 2]
+                    if all(abs(value) <= 256 for (value,) in struct.iter_unpack('<h', block)):
+                        end = cut
+                        break
+            segments.append((end / _AUDIO_RATE, _pcm_attachment(samples[start * 2:end * 2])))
+            start = end
+        if not segments:
+            raise ImageInputError('The audio clip is empty.')
+    except ImageInputError as exc:
+        raise TelegramMediaError('media_invalid', str(exc)) from None
+    return segments, total / _AUDIO_RATE

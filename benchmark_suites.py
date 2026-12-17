@@ -14,7 +14,7 @@ from context_memory import check_context_memory
 from image_inputs import normalize_image, prepare_audio
 from tools import calculator
 
-VERSION = 'local-v6'
+VERSION = 'local-v8'
 QUALITY_OUTPUT_TOKENS = 1000
 ORDER = ('speed', 'reasoning', 'logic', 'philosophy_of_science', 'coding', 'fact_checking',
          'self_correction', 'agentic', 'image', 'audio')
@@ -58,6 +58,40 @@ REASONING = (
      'probability they have the same color? Give a reduced fraction.', '3/7'),
     ('hard-combinations', 'How many 4-digit codes use four distinct digits from 0 to 9, end with '
      'an even digit, and do not begin with zero? Return the integer.', '2296'),
+    ('hard-math-radicals',
+     'Solve sqrt(x+4-4*sqrt(x)) + sqrt(x+16-8*sqrt(x)) = (sqrt(x)-3)^2/2 + 7/4 for x >= 0. '
+     'Write each root in the form (A+B*sqrt(2))/2 with integer A and B. Return only the '
+     'comma-separated (A,B) pairs in increasing order of x.',
+     '(3,-2),(3,2),(19,-6),(19,6),(51,-10),(51,10)'),
+    ('hard-math-variable-log-bases',
+     'Solve 4*log_2(x)*log_2(16/x) + log_x(16/x) + log_(16/x)(x) = 18 over the reals. '
+     'Write each root in the form 2^(A+B*sqrt(3)) with integer A and B. Return only the '
+     'comma-separated (A,B) pairs in increasing order of x.',
+     '(2,-1),(2,0),(2,1)'),
+    ('hard-math-trig-product',
+     'Find every solution of cos(x)*cos(2*x)*cos(4*x) = cos(x)/4 in 0 <= x < 2*pi. '
+     'For each solution write x = k*pi/30. Return only the distinct integer k values, '
+     'comma-separated in increasing order.',
+     '3,9,10,15,20,21,27,33,39,40,45,50,51,57'),
+    ('hard-math-nonlinear-system',
+     'Find all ordered real triples (x,y,z) with x+y+z=3, x^2+y^2+z^2=21, and x^5+y^5+z^5=993. '
+     'Return only the comma-separated (x,y,z) triples in lexicographic order.',
+     '(-2,1,4),(-2,4,1),(1,-2,4),(1,4,-2),(4,-2,1),(4,1,-2)'),
+    ('hard-math-quintic',
+     'Solve x^5+5*x^3+5*x=11 over the reals. Return the count of distinct real roots, '
+     'followed by all exact real roots in increasing order, as a single comma-separated list.',
+     '1,1'),
+    ('hard-math-trig-radical-domain',
+     'Find every solution of sqrt((1-sin(5*x)^2)/sin(2*x)^2) = cos(3*x)/sin(2*x) '
+     'in 0 <= x < 2*pi. Use the nonnegative square root and enforce the original domain. '
+     'For each solution write x = k*pi/8. Return only the distinct integer k values, '
+     'comma-separated in increasing order.',
+     '1,7,10,11,13,14'),
+    ('hard-math-trig-rational-domain',
+     'Find every solution of sin(13*x)/sin(3*x) = cos(9*x)/cos(x) in 0 <= x < 2*pi. '
+     'Both fractions must be defined. For each solution write x = k*pi/40. '
+     'Return only the distinct integer k values, comma-separated in increasing order.',
+     '4,5,8,12,15,16,24,25,28,32,35,36,44,45,48,52,55,56,64,65,68,72,75,76'),
 )
 
 LOGIC = (
@@ -251,6 +285,12 @@ IMAGES = (
      'column. Return the code from that same row.', 'Q-27'),
     ('hard-pair-match', 'Read the code immediately to the right of the outlined triangle whose '
      'interior contains a dot. Preserve all characters.', 'O0-I1'),
+    ('easy-ocr-zh-hant', 'Transcribe the Traditional Chinese text exactly as printed.', '圖書館服務臺'),
+    ('easy-ocr-zh-hans', 'Transcribe the Simplified Chinese text exactly as printed.', '图书馆服务台'),
+    ('easy-ocr-ja', 'Transcribe the Japanese text exactly as printed.', '忘れ物カウンター'),
+    ('easy-ocr-fa', 'Transcribe the Persian text exactly as printed.', 'گذرگاه پیاده'),
+    ('easy-ocr-ar', 'Transcribe the Arabic text exactly as printed.', 'مكتب الاستعلامات'),
+    ('easy-ocr-hi', 'Transcribe the Hindi text exactly as printed.', 'पुस्तकालय का प्रवेश द्वार'),
 )
 AUDIO = (
     ('en-clean', 'Send the blue folder to Nina after lunch.'),
@@ -648,6 +688,9 @@ def run_quality(suite, client, progress, *, new_only=False, tool_assistance=Fals
                 if suite == 'audio':
                     errors, count = word_errors(expected, actual or '')
                     row.update(word_errors=errors, reference_words=count)
+                elif suite == 'reasoning' and key.startswith('hard-math-'):
+                    row['correct'] = actual is not None and re.sub(
+                        r'\s*([(),])\s*', r'\1', normalized_answer(actual)) == expected
                 else:
                     row['correct'] = actual is not None and normalized_answer(actual) == normalized_answer(expected)
         except Exception as exc:

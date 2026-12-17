@@ -318,7 +318,7 @@ def list_chats() -> list[dict[str, Any]]:
                 row = {'id': data.get('id', path.stem),
                        'title': data.get('title') or data.get('id', path.stem),
                        'updated_at': data.get('updated_at', '?'), 'model': data.get('model', '?'),
-                       'thinking': data.get('thinking', 'auto'), 'turns': len(data.get('turns', []))}
+                       'dialogue': bool(data.get('dialogue')), 'thinking': data.get('thinking', 'auto'), 'turns': len(data.get('turns', []))}
             except (OSError, ValueError, TypeError, AttributeError):
                 row = {'id': path.stem, 'updated_at': 'invalid', 'model': '?', 'turns': 0}
                 _CHAT_INDEX.pop(path, None)

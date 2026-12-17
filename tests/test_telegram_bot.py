@@ -59,6 +59,28 @@ class TelegramBotTests(unittest.TestCase):
                       capabilities=lambda _: {'vision', 'audio'})
         return models
 
+    def test_text_reply_supplies_context_without_saved_history(self):
+        original = self.update(9, 1, 'Salve! Quid agis?')['message']
+        reply = self.update(10, 1, 'Translate this')
+        reply['message'].update(reply_to_message=original, quote={'text': 'Quid agis?'})
+        self.generate.return_value = 'Как дела?'
+        self.generate.side_effect = None
+        self.receive(reply)
+        self.drain(1)
+        _, history, request = self.generate.call_args.args
+        self.assertEqual(history, [])
+        self.assertIn('Quid agis?', request)
+        self.assertNotIn('Salve!', request)
+        self.assertTrue(request.endswith('Translate this'))
+        self.receive(self.update(11, 1, 'Cite the original'))
+        self.drain(1)
+        _, followup_history, followup = self.generate.call_args.args
+        self.assertEqual(followup, 'Cite the original')
+        self.assertEqual(followup_history, [
+            {'role': 'user', 'content': request},
+            {'role': 'assistant', 'content': 'Как дела?'},
+        ])
+
     def test_dynamic_routes_media_and_replies_but_shares_text_history(self):
         self.enable_dynamic()
         photo = self.update(10, 1, '')
@@ -275,6 +297,7 @@ class TelegramBotTests(unittest.TestCase):
             encoded = base64.b64encode(data.getvalue()).decode()
             with self.subTest(kind=kind), \
                  patch.object(web_app, 'prepare_media', return_value={'data': encoded}), \
+                 patch.object(web_app, 'prepare_audio_segments', return_value=([(1, {'data': encoded})], 1)), \
                  patch.object(web_app, 'check_context_memory', return_value={'allowed': True}), \
                  patch.object(web_app.main, '_ollama_chat_once', return_value=response) as stream:
                 self.capabilities.return_value = {kind}
@@ -282,6 +305,57 @@ class TelegramBotTests(unittest.TestCase):
                 self.assertEqual(reply, 'media understood')
                 user = stream.call_args.args[1]['messages'][-1]
                 self.assertEqual(user, {'role': 'user', 'content': 'Caption', 'images': [encoded]})
+
+    def test_long_audio_transcribes_in_order_and_answers_with_full_transcript(self):
+        self.capabilities.return_value = {'audio'}
+        settings = {'model': 'model', 'token': TOKEN, 'instructions': '', 'max_output_tokens': 128}
+        clips = []
+        for seconds in (30, 19):
+            data = io.BytesIO()
+            with wave.open(data, 'wb') as audio:
+                audio.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                audio.writeframes(bytes(seconds * 32000))
+            clips.append(base64.b64encode(data.getvalue()).decode())
+        segments = [(30, {'data': clips[0]}), (49, {'data': clips[1]})]
+        results = [{'done': True, 'message': {'content': text}}
+                   for text in ('First words', 'Last words', 'Summary')]
+        progress = Mock()
+        with patch.object(web_app, 'prepare_audio_segments', return_value=(segments, 49)), \
+             patch.object(web_app, 'check_context_memory', return_value={'allowed': True}), \
+             patch.object(web_app.main, '_ollama_chat_once', side_effect=results) as stream:
+            answer = web_app.telegram_answer(settings, [], 'Summarize', media={'kind': 'audio'},
+                                             on_audio_progress=progress)
+        self.assertEqual(answer, 'Summary')
+        messages = [call.args[1]['messages'][-1] for call in stream.call_args_list]
+        self.assertEqual([m.get('images') for m in messages], [[clips[0]], [clips[1]], None])
+        self.assertIn('First words\nLast words', messages[-1]['content'])
+        self.assertIn('Summarize', messages[-1]['content'])
+        self.assertEqual([call.args for call in progress.call_args_list], [(30, 49), (49, 49)])
+
+    def test_long_captioned_audio_passes_sound_evidence_to_the_reply(self):
+        self.capabilities.return_value = {'audio'}
+        settings = {'model': 'model', 'token': TOKEN, 'instructions': '', 'max_output_tokens': 128}
+        caption = "Can you identify the signal on the 30-meter band?"
+        clips = []
+        for end, seconds in ((30, 30), (49, 19)):
+            data = io.BytesIO()
+            with wave.open(data, 'wb') as audio:
+                audio.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                audio.writeframes(bytes(seconds * 32000))
+            clips.append((end, {'data': base64.b64encode(data.getvalue()).decode()}))
+        results = [{'done': True, 'message': {'content': value}} for value in
+                   ('No speech. A repeating short tone.', 'The pulses stop.', 'It contains pulsed tones.')]
+        with patch.object(web_app, 'prepare_audio_segments', return_value=(clips, 49)), \
+             patch.object(web_app, 'check_context_memory', return_value={'allowed': True}), \
+             patch.object(web_app.main, '_ollama_chat_once', side_effect=results) as stream:
+            answer = web_app.telegram_answer(settings, [], caption, media={'kind': 'audio'})
+        self.assertEqual(answer, 'It contains pulsed tones.')
+        first, second, reply = [call.args[1]['messages'][-1] for call in stream.call_args_list]
+        for message, (_, clip) in zip((first, second), clips):
+            self.assertEqual(message['images'], [clip['data']])
+            self.assertIn(caption, message['content'])
+        self.assertIn('A repeating short tone.\nThe pulses stop.', reply['content'])
+        self.assertNotIn('images', reply)
 
     def test_users_are_isolated_and_expiry_clears_only_local_memory(self):
         self.receive(self.update(10, 1, 'First'), self.update(11, 2, 'Second'),
@@ -582,6 +656,17 @@ class TelegramBotTests(unittest.TestCase):
         body, notice = answer.split('\n\n')
         self.assertTrue(body and reply.startswith(body + ' '))
         self.assertEqual(notice, '[Reply limit reached.]')
+
+    def test_long_telegram_prompt_reduces_reply_budget_to_fit(self):
+        settings = {'model': 'model', 'instructions': '', 'max_output_tokens': 4096, 'thinking': 'auto'}
+        result = {'done': True, 'done_reason': 'stop', 'message': {'content': 'Translation'}}
+        with patch.object(web_app, 'check_context_memory', return_value={'allowed': True}), \
+             patch.object(web_app.main, 'estimated_input_tokens', return_value=3831), \
+             patch.object(web_app.main, '_ollama_chat_once', return_value=result) as generate:
+            self.assertEqual(web_app.telegram_answer(settings, [], 'Translate this'), 'Translation')
+        options = generate.call_args.args[1]['options']
+        self.assertEqual(options['num_ctx'], 8192)
+        self.assertEqual(options['num_predict'], 8192 - 3831 - 512)
 
     def test_ollama_length_limit_marks_partial_reply(self):
         settings = {'model': 'model', 'instructions': '', 'max_output_tokens': 32, 'thinking': 'off'}

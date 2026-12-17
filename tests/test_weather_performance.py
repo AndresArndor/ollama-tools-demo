@@ -162,6 +162,25 @@ class CurrentWeatherTests(unittest.TestCase):
         self.assertIn('Which region or country', answer)
         self.assertTrue(main.current_weather_evidence(result, 'Springfield (Illinois)')['ok'])
 
+    def test_weather_location_must_come_from_the_request(self):
+        prepare = main.prepare_weather_arguments
+        self.assertEqual(prepare({'location': 'Россия / Москва'},
+                                 'Можешь обновить погоду на часах?'), {})
+        self.assertEqual(prepare({'location': 'Moscow'}, 'What is the weather like today?'), {})
+        self.assertEqual(prepare({'location': 'Ереван'}, 'Обнови погоду на часах для Еревана'),
+                         {'location': 'Ереван'})
+        for location in ('Erevan', 'Yerevan', 'Moscow'):
+            self.assertEqual(prepare({'location': location, 'days': 1},
+                                     'Отправь на часы прогноз погоды в Ереване на сегодня'),
+                             {'location': 'Ереване', 'days': 1})
+        self.assertEqual(prepare({'location': 'Moscow'}, 'Weather in Yerevan?'),
+                         {'location': 'Yerevan'})
+        with self.assertRaisesRegex(ValueError, 'Which city'):
+            prepare({'location': 'Moscow'}, 'Обнови погоду и для того города')
+        prior = [{'role': 'user', 'content': 'Weather in Yerevan?'}]
+        self.assertEqual(prepare({'location': 'Moscow'}, 'Update it there', prior),
+                         {'location': 'Yerevan'})
+
     def test_weather_calls_cannot_invent_coordinates(self):
         args = {'location': 'Margahovit', 'latitude': 39, 'longitude': 44}
         self.assertEqual(main.prepare_weather_arguments(args, self.question), {'location': 'Margahovit'})

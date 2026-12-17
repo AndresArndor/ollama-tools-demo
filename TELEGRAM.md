@@ -18,9 +18,10 @@ The worker polls Telegram over outbound HTTPS. The web app can stay on the local
 
 - Each private Telegram conversation has its own local memory. It keeps up to six recent successful exchanges and drops the oldest exchanges when the next request needs more context.
 - Local memory clears after 30 minutes of inactivity by default. You can set the timeout from 1 to 1,440 minutes. Use `/reset` to clear the current conversation’s memory immediately. Previously delivered messages remain in Telegram.
-- `/start` and `/help` show the bot’s basic commands. Regular web chat commands such as `/context` and `/compact` are outside the bot’s command set.
+- `/start` and `/help` list the bot’s commands. The same commands are available in Telegram’s command menu in private chats. Regular web chat commands such as `/context` and `/compact` are outside the bot’s command set.
 - Dynamic mode routes from the Telegram message type. An attachment and its caption go together to the corresponding media model. An ordinary text follow-up goes to the text model with recent conversation history, including earlier captions and answers. To have the bot inspect an attachment again, use Telegram’s **Reply** on the original attachment and type your question. The bot downloads it again and sends it to the configured media model.
-- The reply setting ranges from 32 to 2,048 tokens and defaults to 512. **Auto** leaves the thinking mode at the model default. With Auto or an enabled mode, the bot adds 1,024 tokens to the combined Ollama generation budget and applies an estimated token cap to visible text. Ollama can still use the combined budget on thinking. With **Off**, the configured reply budget is the entire generation ceiling.
+- Use Telegram’s **Reply** on a text message in the same chat to give the model that text even after the bot’s conversation memory expires. If you select a quote, the model receives just that excerpt. The replied-to text is also saved with the turn in the bot’s expiring history so follow-up questions can refer to it.
+- The reply setting ranges from 32 to 4,096 tokens and defaults to 512. **Auto** leaves the thinking mode at the model default. With Auto or an enabled mode, the bot adds 1,024 tokens to the combined Ollama generation budget and applies an estimated token cap to visible text. Ollama can still use the combined budget on thinking. With **Off**, the reply budget is the entire generation ceiling. The bot reduces the configured reply budget when the prompt and safety margin leave less room in the available context.
 - If Ollama emits thinking, the bot sends one short status line such as “Let me think…”. This also happens when a model emits thinking despite **Off**. The status line contains a stock phrase. The reply is delivered as plain text, split across Telegram messages when needed.
 
 ## Photos, audio, and video
@@ -37,8 +38,13 @@ soundtrack when present. Actions between frames may be missed. Video decoding
 uses `ffprobe` and `ffmpeg` on the server.
 
 The bot checks model capabilities before downloading. Each file is capped at
-8 MiB. Telegram audio is capped at 30 seconds and requires `ffmpeg` on the
-server to convert it to the 16 kHz mono PCM WAV used by Ollama. Attachment bytes
+8 MiB. Recordings up to three minutes are supported. Audio longer than 30 seconds
+is transcribed in clips of at most 30 seconds, with cuts near quiet points when
+possible. The bot updates one progress message (for example, “1:30 of 2:40 have
+been transcribed”). If you ask about a sound in the caption, the model receives
+the original audio and caption together for each clip. The reply uses the
+combined speech and sound observations. Telegram audio requires `ffmpeg` on
+the server to convert it to the 16 kHz mono PCM WAV used by Ollama. Attachment bytes
 are passed to the model for that reply. The bot retains the caption, attachment
 type, and answer in ordinary expiring conversation history.
 

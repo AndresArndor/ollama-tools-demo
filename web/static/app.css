@@ -424,3 +424,52 @@ dialog::backdrop {background:rgba(0,0,0,.5);}
 }
 .benchmark-fixture-preview img {display:block;width:100%;height:auto;border-radius:5px;}
 .benchmark-fixture-preview audio {width:100%;height:2.25rem;}
+
+.dialogue-setup { width:min(44rem, calc(100% - 2rem)); max-height:calc(100dvh - 2rem); overflow:auto; color:inherit; }
+.dialogue-setup:not([open]) { display:none; }
+.dialogue-setup::backdrop { background:#090a0de8; }
+.dialogue-setup label { display:grid; gap:.35rem; margin:.5rem 0; }
+.face-comparison {
+  width:min(38rem, calc(100% - 2rem));
+  max-height:calc(100dvh - 2rem);
+  overflow:auto;
+  background:var(--panel);
+  color:inherit;
+  border:1px solid var(--line);
+  border-radius:12px;
+}
+.face-comparison::backdrop { background:#090a0dbb; }
+.face-comparison form,.face-comparison-photos label { display:grid; gap:.6rem; min-width:0; }
+.face-comparison h2,.face-comparison p { margin:0; }
+#face-comparison-status strong,#face-comparison-status small { display:block; }
+#face-comparison-status small { color:var(--muted); }
+.face-comparison-photos { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap:1rem; }
+.face-comparison-photos input { width:100%; min-width:0; }
+.face-comparison-photos img { width:100%; height:9rem; object-fit:contain; }
+.face-comparison-actions { display:flex; justify-content:flex-end; gap:.6rem; }
+.dialogue-setup textarea { width:100%; resize:vertical; }
+.dialogue-speakers { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:.75rem; }
+.dialogue-speakers fieldset { min-width:0; border:1px solid #444b56; border-radius:.5rem; }
+.dialogue-options, .dialogue-controls { display:flex; align-items:center; flex-wrap:wrap; gap:.75rem; }
+.dialogue-options input { width:5rem; }
+.dialogue-controls span { flex:1 1 12rem; }
+@media (max-width:580px) {
+  .dialogue-speakers { grid-template-columns:1fr; }
+}
+
+.device-dialog { width: min(680px, calc(100vw - 24px)); }
+.device-dialog h3 { margin: 12px 0 5px; }
+.device-dialog > * + * { margin-top: 14px; }
+.device-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.device-list { display: grid; gap: 8px; }
+.device-row { border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: grid; gap: 8px; }
+.device-row p { overflow-wrap: anywhere; white-space: pre-wrap; }
+.device-row small { opacity: .8; }
+.device-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; }
+.device-recipients { display: grid; gap: 6px; }
+.device-recipients label { display: flex; align-items: center; gap: 8px; }
+.device-dialog .camera-preview { max-width: 100%; max-height: 340px; object-fit: contain; display: block; border-radius: 8px; margin: 10px auto; }
+.device-dialog .camera-preview[hidden] { display: none; }
+.camera-zone { display: grid; grid-template-columns: 1fr repeat(4, minmax(36px, .55fr)) auto; gap: 5px; align-items: end; margin-bottom: 8px; }
+.camera-zone label { min-width: 0; font-size: .8rem; }
+@media (max-width: 480px) { .camera-zone { grid-template-columns: repeat(4, minmax(0, 1fr)); } .camera-zone label:first-child { grid-column: span 3; } .camera-zone button { grid-row: 1; grid-column: 4; } }

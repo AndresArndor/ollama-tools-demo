@@ -20,7 +20,15 @@ def _read_model_metadata(base, model):
     show.raise_for_status()
     info = show.json()['model_info']; arch = info['general.architecture']
     layers = int(info[arch + '.block_count'])
-    heads = int(info[arch + '.attention.head_count_kv'])
+    kv_heads = info[arch + '.attention.head_count_kv']
+    if isinstance(kv_heads, list):
+        if len(kv_heads) != layers or any(type(heads) is not int or heads < 0 for heads in kv_heads):
+            raise ValueError('Invalid per-layer KV head counts')
+        # Budget like a dense model at the largest layer width. Hybrid models
+        # report zero for recurrent layers, which still consume runtime memory.
+        heads = max(kv_heads, default=0)
+    else:
+        heads = int(kv_heads)
     key = int(info.get(arch + '.attention.key_length') or
               int(info[arch + '.embedding_length']) // int(info[arch + '.attention.head_count']))
     value = int(info.get(arch + '.attention.value_length', key))

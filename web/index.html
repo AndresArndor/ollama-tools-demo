@@ -24,8 +24,11 @@
         <button id="new-chat" class="primary">+ New chat</button>
         <button id="select-chats" type="button" aria-pressed="false">Select</button>
       </div>
+      <button id="new-dialogue" type="button">LLM Dialogue</button>
       <button id="sites-button" type="button">Sites</button>
       <button id="telegram-button" type="button">Telegram bot</button>
+      <button id="cameras-button" type="button">Cameras</button>
+      <button id="watches-button" type="button">Smart Watches</button>
       <div id="history-selection" class="history-selection hidden">
         <label><input id="select-all-chats" type="checkbox"> Select all</label>
         <span id="selected-chat-count" aria-live="polite">0 selected</span>
@@ -49,12 +52,18 @@
         <button id="delete-chat" class="danger" disabled>Delete</button>
       </header>
       <section id="messages" class="messages"></section>
+      <div id="dialogue-controls" class="composer dialogue-controls hidden">
+        <span id="dialogue-status" role="status"></span>
+        <button id="stop-dialogue" class="danger hidden" type="button">Stop</button>
+        <button id="exit-dialogue" type="button">Exit to chats</button>
+      </div>
       <details id="task-results" class="task-results hidden">
         <summary id="task-results-label">Scheduled task results</summary>
         <div id="task-results-list" aria-live="polite"></div>
       </details>
       <form id="prompt-form" class="composer">
         <div class="attachment-toolbar">
+          <button id="compare-faces" class="hidden" type="button">Compare faces</button>
           <button id="attach-images" class="hidden" type="button" disabled>Attach images</button>
           <input id="image-files" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
           <button id="attach-audio" class="hidden" type="button" disabled>Attach audio</button>
@@ -84,7 +93,10 @@
               <div class="temperature-heading"><label for="setting-temperature">Temperature</label><output id="setting-temperature-value" for="setting-temperature">0</output></div>
               <input id="setting-temperature" type="range" min="0" max="2" step="0.1" value="0">
             </div>
-            <label>Maximum output tokens <input id="setting-max-output" type="number" min="1" max="8192" step="1" value="2048"></label>
+            <div>
+              <div class="temperature-heading"><label for="setting-max-output">Maximum output tokens</label><output id="setting-max-output-value" for="setting-max-output">2,048</output></div>
+              <input id="setting-max-output" type="range" min="1" max="73728" step="1" value="2048">
+            </div>
             <label>Tool iterations <input id="setting-tool-iterations" type="number" min="1" max="12" step="1" value="4"></label>
             <label>Timeout, seconds <input id="setting-timeout" type="number" min="10" max="3600" step="1" value="600"></label>
             <label>Model keep-alive <input id="setting-keep-alive" type="text" value="15m" placeholder="15m"></label>
@@ -112,6 +124,58 @@
       </form>
     </main>
   </div>
+  <dialog id="face-comparison" class="face-comparison" aria-labelledby="face-comparison-heading">
+    <form id="face-comparison-form">
+      <h2 id="face-comparison-heading">Compare faces</h2>
+      <p>Choose two photos with one clear face in each.</p>
+      <div class="face-comparison-photos">
+        <label>Photo 1
+          <input id="face-photo-1" type="file" accept="image/jpeg,image/png,image/webp" required>
+          <img id="face-preview-1" alt="Photo 1 preview" hidden>
+        </label>
+        <label>Photo 2
+          <input id="face-photo-2" type="file" accept="image/jpeg,image/png,image/webp" required>
+          <img id="face-preview-2" alt="Photo 2 preview" hidden>
+        </label>
+      </div>
+      <p id="face-comparison-status" role="status"></p>
+      <div class="face-comparison-actions">
+        <button id="face-comparison-close" type="button">Close</button>
+        <button id="face-comparison-submit" class="primary" type="submit">Compare</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="dialogue-setup" class="dialog dialogue-setup" aria-labelledby="dialogue-heading">
+    <form id="dialogue-form">
+      <h2 id="dialogue-heading">LLM Dialogue</h2>
+      <label>Shared situation <textarea id="dialogue-situation" rows="2" maxlength="4000"></textarea></label>
+      <div class="dialogue-speakers">
+        <fieldset>
+          <legend>Speaker A</legend>
+          <label>Model <select id="dialogue-model-a" required></select></label>
+          <label>Name <input id="dialogue-name-a" maxlength="60" placeholder="Speaker A"></label>
+          <label>Private instructions <textarea id="dialogue-instructions-a" rows="4" maxlength="4000"></textarea></label>
+        </fieldset>
+        <fieldset>
+          <legend>Speaker B</legend>
+          <label>Model <select id="dialogue-model-b" required></select></label>
+          <label>Name <input id="dialogue-name-b" maxlength="60" placeholder="Speaker B"></label>
+          <label>Private instructions <textarea id="dialogue-instructions-b" rows="4" maxlength="4000"></textarea></label>
+        </fieldset>
+      </div>
+      <div class="dialogue-options">
+        <label>First speaker <select id="dialogue-first">
+          <option value="random">Random</option><option value="a">Speaker A</option><option value="b">Speaker B</option>
+        </select></label>
+        <label>Maximum turns <input id="dialogue-max-turns" type="number" value="12" min="1" max="40" required></label>
+      </div>
+      <p id="dialogue-setup-error" role="status"></p>
+      <div class="dialogue-options">
+        <button id="dialogue-close" type="button">Cancel</button>
+        <button id="dialogue-start" class="primary" type="submit">Start dialogue</button>
+      </div>
+    </form>
+  </dialog>
   <div id="context-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="context-heading">
     <div class="dialog context-dialog">
       <h2 id="context-heading">Out of context</h2>
@@ -163,13 +227,69 @@
         <label>Access <select id="telegram-access"><option value="restricted">Allowed users only</option><option value="anyone">Anyone in a private chat</option></select></label>
         <label id="telegram-allowlist">Allowed Telegram user IDs <textarea id="telegram-users" rows="2" placeholder="Separate numeric IDs with commas or spaces"></textarea></label>
         <label>Clear context after idle minutes <input id="telegram-idle" type="number" min="1" max="1440" required></label>
-        <label>Maximum reply tokens <input id="telegram-output" type="number" min="32" max="2048" required></label>
+        <div>
+          <div class="temperature-heading"><label for="telegram-output">Maximum reply tokens</label><output id="telegram-output-value" for="telegram-output">512</output></div>
+          <input id="telegram-output" type="range" min="32" max="12288" step="1" value="512">
+        </div>
         <label class="telegram-enabled"><input id="telegram-enabled" type="checkbox"> Enable bot</label>
       </fieldset>
       <div class="telegram-actions">
         <button id="telegram-close" type="button">Close</button>
         <button id="telegram-save" class="primary" type="submit" disabled>Save</button>
       </div>
+    </form>
+  </dialog>
+  <dialog id="cameras-dialog" class="telegram-dialog device-dialog" aria-labelledby="cameras-heading">
+    <h2 id="cameras-heading">Cameras</h2>
+    <p id="cameras-status" role="status"></p>
+    <div class="device-actions"><button id="camera-add" type="button" class="primary">+ Add camera</button><button id="camera-refresh" type="button">Refresh</button><button id="cameras-close" type="button">Close</button></div>
+    <div id="camera-list" class="device-list"></div>
+    <form id="camera-form" hidden>
+      <h3 id="camera-form-title">Add camera</h3>
+      <fieldset id="camera-fields">
+        <label>Name <input id="camera-name" maxlength="100" required></label>
+        <div class="device-grid">
+          <label>Connection <select id="camera-type"><option value="onvif">ONVIF</option><option value="rtsp">RTSP</option></select></label>
+          <label>Local IP address <input id="camera-host" placeholder="192.168.0.155" required></label>
+          <label>Port <input id="camera-port" type="number" min="1" max="65535" required></label>
+          <label>Username <input id="camera-username" autocomplete="off"></label>
+        </div>
+        <label>Password <input id="camera-password" type="password" autocomplete="new-password"></label>
+        <label id="camera-path-field" hidden>RTSP stream path <input id="camera-path" placeholder="/live/channel0"></label>
+        <label>Vision model <select id="camera-model"></select></label>
+        <label>Analysis prompt <textarea id="camera-prompt" rows="4" maxlength="8000" placeholder="Describe the event that should trigger a notification."></textarea></label>
+        <div class="device-grid">
+          <label>Trigger <select id="camera-trigger"><option value="motion">Motion detection</option><option value="periodic">Periodic analysis</option><option value="manual">Manual only</option></select></label>
+          <label>Capture interval (seconds) <input id="camera-interval" type="number" min="5" max="3600" required></label>
+          <label>Notification cooldown (seconds) <input id="camera-cooldown" type="number" min="5" max="86400" required></label>
+        </div>
+        <fieldset><legend>Motion zones (optional)</legend><div id="camera-zones"></div><button id="camera-zone-add" type="button">+ Add zone</button><small>Coordinates are percentages of the image, from top left to bottom right.</small></fieldset>
+        <fieldset><legend>Notification recipients</legend><div id="camera-recipients" class="device-recipients"></div></fieldset>
+        <label class="telegram-enabled"><input id="camera-enabled" type="checkbox"> Enable monitoring</label>
+      </fieldset>
+      <div class="device-actions"><button type="submit" class="primary">Save camera</button><button id="camera-cancel" type="button">Cancel</button></div>
+    </form>
+    <section id="camera-inspect" hidden>
+      <h3 id="camera-inspect-title"></h3>
+      <div class="device-actions"><button id="camera-snapshot" type="button">Capture snapshot / test connection</button><button id="camera-analyze" type="button">Test AI analysis</button><button id="camera-events-refresh" type="button">Refresh history</button></div>
+      <img id="camera-preview" class="camera-preview" alt="Camera snapshot" hidden>
+      <h3>Event history</h3><div id="camera-events" class="device-list"></div>
+    </section>
+  </dialog>
+  <dialog id="watches-dialog" class="telegram-dialog device-dialog" aria-labelledby="watches-heading">
+    <h2 id="watches-heading">Smart Watches</h2>
+    <p id="watches-status" role="status"></p>
+    <div class="device-actions"><button id="watch-add" type="button" class="primary">+ Add watch</button><button id="watches-close" type="button">Close</button></div>
+    <div id="watch-list" class="device-list"></div>
+    <form id="watch-form" hidden>
+      <h3 id="watch-form-title">Add watch</h3>
+      <label>Name <input id="watch-name" maxlength="100" required></label>
+      <label>Device type <select id="watch-type"><option value="bip">Amazfit Bip (original)</option></select></label>
+      <label>Bluetooth address <input id="watch-address" placeholder="AA:BB:CC:DD:EE:FF" required></label>
+      <label>Pairing key file on server <input id="watch-key" autocomplete="off" placeholder="Path to your 16-byte key"></label>
+      <label class="telegram-enabled"><input id="watch-default" type="checkbox"> Default watch for chat tools</label>
+      <label class="telegram-enabled"><input id="watch-completion" type="checkbox"> Notify when replies finish</label>
+      <div class="device-actions"><button class="primary" type="submit">Save watch</button><button id="watch-cancel" type="button">Cancel</button></div>
     </form>
   </dialog>
   <script src="{{ url_for('static', filename='app.js', v=asset_version) }}"></script>

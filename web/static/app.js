@@ -60,6 +60,7 @@ function showGenerationSettings(value){
   restoreTemperature('setting-temperature',settings.temperature);
   syncGenerationTemperature();
   $('setting-max-output').value=settings.max_output_tokens;
+  syncTokenLimit('setting-max-output');
   $('setting-tool-iterations').value=settings.max_tool_iterations;$('setting-timeout').value=settings.timeout;
   $('setting-keep-alive').value=settings.keep_alive;
 }
@@ -1473,6 +1474,13 @@ async function changeThinking(){
   }
 }
 $('think').addEventListener('change',changeThinking);
+function syncTokenLimit(id){
+  const readout=$(`${id}-value`);
+  if(readout)readout.value=Number($(id).value).toLocaleString();
+}
+for(const id of ['setting-max-output','telegram-output']){
+  $(id).addEventListener('input',()=>syncTokenLimit(id));
+}
 showGenerationSettings(state.lastGenerationSettings);
 $('setting-temperature').addEventListener('input',syncGenerationTemperature);
 document.querySelectorAll('.generation-settings-grid input').forEach(input=>input.addEventListener('change',()=>{
@@ -1480,6 +1488,89 @@ document.querySelectorAll('.generation-settings-grid input').forEach(input=>inpu
   localStorage.setItem('ollamaLastGenerationSettings',JSON.stringify(state.lastGenerationSettings));
 }));
 $('attach-images').onclick=()=>$('image-files').click();
+const faceDialog=$('face-comparison');
+const faceForm=$('face-comparison-form');
+const faceStatus=$('face-comparison-status');
+const faceSubmit=$('face-comparison-submit');
+const faceInputs=[$('face-photo-1'),$('face-photo-2')];
+const facePreviews=[$('face-preview-1'),$('face-preview-2')];
+let faceRequest=null;
+
+function showFaceSimilarity(score) {
+  // Lowest and highest SFace cosine thresholds in OpenCV's benchmark table.
+  const referenceLow=0.212, referenceHigh=0.363;
+  const title=document.createElement('strong');
+  const detail=document.createElement('small');
+  if(score<referenceLow){
+    title.textContent='Unlikely match';
+    detail.textContent='Below OpenCV’s reference thresholds.';
+  } else if(score>=referenceHigh){
+    title.textContent='Possible match';
+    detail.textContent='Meets all of OpenCV’s reference thresholds.';
+  } else {
+    title.textContent='Inconclusive';
+    detail.textContent='Falls between OpenCV’s reference thresholds.';
+  }
+  detail.textContent=`Similarity score: ${score.toFixed(3)}. ${detail.textContent}`;
+  faceStatus.replaceChildren(title,detail);
+}
+
+function updateFacePreview(index) {
+  const preview=facePreviews[index];
+  if(preview.hasAttribute('src'))URL.revokeObjectURL(preview.src);
+  preview.removeAttribute('src');
+  const file=faceInputs[index].files[0];
+  preview.hidden=!file;
+  if(file)preview.src=URL.createObjectURL(file);
+}
+faceInputs.forEach((input,index)=>input.addEventListener('change',()=>{
+  updateFacePreview(index);
+  faceStatus.textContent='';
+}));
+$('compare-faces').onclick=()=>faceDialog.showModal();
+$('face-comparison-close').onclick=()=>faceDialog.close();
+faceDialog.addEventListener('close',()=>{
+  faceRequest?.abort();
+  faceRequest=null;
+  faceForm.reset();
+  faceInputs.forEach((input,index)=>{input.disabled=false;updateFacePreview(index);});
+  faceSubmit.disabled=false;
+  faceStatus.textContent='';
+});
+faceForm.addEventListener('submit',async event=>{
+  event.preventDefault();
+  if(faceRequest)return;
+  const files=faceInputs.map(input=>input.files[0]);
+  if(files.some(file=>!file||file.size>16*1024*1024)){
+    faceStatus.textContent='Choose two images of at most 16 MiB each.';
+    return;
+  }
+  const controller=new AbortController();
+  faceRequest=controller;
+  faceSubmit.disabled=true;
+  faceInputs.forEach(input=>input.disabled=true);
+  faceStatus.textContent='Comparing faces…';
+  try {
+    const photos=await Promise.all(files.map(file=>new Promise((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onload=()=>resolve(reader.result);
+      reader.onerror=()=>reject(new Error('One of the photos could not be read.'));
+      reader.readAsDataURL(file);
+    })));
+    const result=await api('/api/images/compare-faces',{
+      method:'POST',body:JSON.stringify({photos}),signal:controller.signal
+    });
+    if(faceRequest===controller)showFaceSimilarity(result.similarity);
+  } catch(error) {
+    if(faceRequest===controller&&error.name!=='AbortError')faceStatus.textContent=error.message;
+  } finally {
+    if(faceRequest===controller){
+      faceRequest=null;
+      faceSubmit.disabled=false;
+      faceInputs.forEach(input=>input.disabled=false);
+    }
+  }
+});
 $('image-files').onchange=()=>{addFiles([...$('image-files').files]);$('image-files').value='';};
 $('show-image-link').onclick=()=>{$('image-link-row').classList.toggle('hidden');if(!$('image-link-row').classList.contains('hidden'))$('image-url').focus();};
 async function addImageURL(){imageError('');const url=$('image-url').value.trim();if(!url){imageError('Paste a direct image link first.');return;}if(await attachImage({url},'Online image'))$('image-url').value='';}
@@ -2026,6 +2117,7 @@ function renderStoredAttempt(group,selected,chat,id,host) {
 
 async function connect() {
   const config = await api('/api/config');
+  $('compare-faces').classList.toggle('hidden',config.face_compare_available!==true);
   const voiceSelect=$('setting-speech-voice');
   const voices=Object.entries(config.speech_voices||{});
   state.speechAvailable=!!voiceSelect&&voices.length>0;
@@ -2098,7 +2190,7 @@ async function loadChats(selectId) {
   renderChatList();
   const current=chats.find(chat=>chat.id===state.chat);
   if(current)$('chat-title').textContent=current.title||current.id;
-  if(current)$('chat-meta').textContent=`${current.turns} turns`;
+  if(current&&!current.dialogue)$('chat-meta').textContent=`${current.turns} turns`;
   if(selectId) await openChat(selectId,false);
   else if(!state.chat&&chats.length&&!state.selectingChats){
     const remembered=localStorage.getItem('ollamaLastChat');
@@ -2108,6 +2200,7 @@ async function loadChats(selectId) {
 function clearCurrentChat() {
   clearTaskResults();
   stopAnswerPlayback();
+  setDialogueView(false);
   state.modelSaving=false;modelStatus.textContent='';preloadStatus.textContent='';
   rawMode.checked=false;
   state.chat=null;state.historyMedia=[];state.capabilities=null;$('coding-mode').checked=false;$('enable-router').checked=false;$('disable-tools').checked=false;cancelEditing(false);
@@ -2173,9 +2266,17 @@ async function openChat(id, refreshList=true, retryViewport=null) {
   catch(err){if(epoch===state.viewEpoch){state.busy=false;updateComposer();}throw err;}
   if(epoch!==state.viewEpoch)return;
   clearAttachments();imageError(''); state.chat=id;
-  clearTaskResults();refreshTaskResults();
+  clearTaskResults();
   setHistoryMenu(false);
   localStorage.setItem('ollamaLastChat',id);
+  setDialogueView(Boolean(chat.dialogue));
+  if(chat.dialogue){
+    openDialogue(chat,epoch);
+    if(refreshList)await loadChats();
+    return;
+  }
+  localStorage.setItem('ollamaLastHumanChat',id);
+  refreshTaskResults();
   const groups=attemptGroups(chat.turns),extraAttempts=chat.turns.length-groups.length;
   $('chat-title').textContent=chat.title||id;
   $('chat-meta').textContent=`${groups.length} turns${extraAttempts?` · ${extraAttempts} earlier attempt${extraAttempts===1?'':'s'}`:''}`;
@@ -2209,6 +2310,193 @@ async function openChat(id, refreshList=true, retryViewport=null) {
   }
   if(refreshList) await loadChats();
 }
+
+function setDialogueView(enabled) {
+  state.dialogue=enabled;
+  modelControl.classList.toggle('hidden',enabled);
+  loadModel.classList.toggle('hidden',enabled);
+  $('prompt-form').classList.toggle('hidden',enabled);
+  $('dialogue-controls').classList.toggle('hidden',!enabled);
+}
+
+function openDialogue(chat,epoch) {
+  $('messages').replaceChildren();
+  $('chat-title').textContent=chat.title;
+  $('chat-meta').textContent=chat.dialogue.speakers.map(speaker=>speaker.model).join(' · ');
+  state.busy=Boolean(chat.generation);
+  state.generating=state.busy;
+  $('delete-chat').disabled=state.busy;
+  $('stop-dialogue').disabled=false;
+  $('stop-dialogue').classList.toggle('hidden',!state.busy);
+  $('exit-dialogue').disabled=false;
+  const showTurn=(index,text='')=>{
+    const speaker=chat.dialogue.speakers[index];
+    return message(index===0?'user':'assistant',text,`${speaker.name} · ${speaker.model}`);
+  };
+  const showStatus=(status,error)=>{
+    $('dialogue-status').textContent=error||({
+      complete:'Dialogue complete', stopped:'Dialogue stopped',
+      failed:'Dialogue failed', interrupted:'Dialogue interrupted by server shutdown',
+      running:'Waiting for the first speaker'
+    })[status];
+  };
+  showStatus(chat.dialogue_status,chat.dialogue_error);
+  if(chat.dialogue.situation)message('tool',chat.dialogue.situation,'Shared situation');
+  if(chat.generation){
+    streamDialogue(chat,epoch,showTurn,showStatus);
+  }else{
+    chat.turns.forEach(turn=>showTurn(turn.speaker,turn.answer));
+  }
+  scrollToLatest();
+  renderChatList();
+}
+
+async function streamDialogue(chat,epoch,showTurn,showStatus) {
+  const path=`/api/chats/${encodeURIComponent(chat.id)}/generation/${encodeURIComponent(chat.generation.id)}`;
+  let cursor=0, reply=null, terminal=false, failure;
+  for(let attempt=0;attempt<4&&!terminal&&epoch===state.viewEpoch;attempt++){
+    let reader, timer;
+    try{
+      const response=await fetch(`${path}?after=${cursor}`,{headers:authHeaders()});
+      if(epoch!==state.viewEpoch){await response.body?.cancel();return;}
+      if(response.status===404){await openChat(chat.id);return;}
+      if(!response.ok)throw new Error(`Could not read dialogue (HTTP ${response.status}).`);
+      reader=response.body.getReader();
+      state.streamReader=reader;
+      const decoder=new TextDecoder();
+      let buffer='';
+      while(!terminal){
+        timer=setTimeout(()=>reader.cancel().catch(()=>{}),45000);
+        const {value,done}=await reader.read();
+        clearTimeout(timer);
+        if(epoch!==state.viewEpoch)return;
+        if(done)throw new Error('Connection to the dialogue was lost. Reopen it to reconnect.');
+        buffer+=decoder.decode(value,{stream:true});
+        const lines=buffer.split('\n');
+        buffer=lines.pop();
+        for(const line of lines){
+          if(!line)continue;
+          const event=JSON.parse(line);
+          if(!event.id||event.id<=cursor)continue;
+          if(event.type==='dialogue_turn'){
+            reply=showTurn(event.data.speaker);
+            if(!$('stop-dialogue').disabled)$('dialogue-status').textContent=
+              `${chat.dialogue.speakers[event.data.speaker].name} is responding`;
+          }else if(event.type==='dialogue_content'){
+            updateMessages(()=>{reply.textContent+=event.data;});
+          }else if(event.type==='dialogue_done'){
+            terminal=true;
+            showStatus(event.data.status,event.data.error);
+          }
+          cursor=event.id;
+        }
+      }
+    }catch(err){
+      failure=err;
+    }finally{
+      clearTimeout(timer);
+      await reader?.cancel().catch(()=>{});
+    }
+  }
+  if(epoch!==state.viewEpoch)return;
+  state.streamReader=null;
+  if(!terminal){
+    $('dialogue-status').textContent=failure.message;
+    return;
+  }
+  state.busy=false;
+  state.generating=false;
+  $('delete-chat').disabled=false;
+  $('stop-dialogue').classList.add('hidden');
+  loadChats().catch(err=>{$('history-status').textContent=err.message;});
+}
+
+async function stopDialogue(id) {
+  const response=await fetch(`/api/chats/${encodeURIComponent(id)}/cancel`,{
+    method:'POST',headers:authHeaders(),body:'{}'
+  });
+  if(!response.ok && response.status!==404){
+    throw new Error((await response.json()).error||'Could not stop the dialogue.');
+  }
+}
+
+$('stop-dialogue').onclick=async()=>{
+  const epoch=state.viewEpoch;
+  $('stop-dialogue').disabled=true;
+  $('dialogue-status').textContent='Stopping dialogue…';
+  try{await stopDialogue(state.chat);}
+  catch(err){
+    if(epoch!==state.viewEpoch)return;
+    $('stop-dialogue').disabled=false;
+    $('dialogue-status').textContent=err.message;
+  }
+};
+
+$('exit-dialogue').onclick=async()=>{
+  const epoch=state.viewEpoch;
+  $('exit-dialogue').disabled=true;
+  try{
+    if(state.busy)await stopDialogue(state.chat);
+    if(epoch!==state.viewEpoch)return;
+    const previous=localStorage.getItem('ollamaLastHumanChat');
+    const chats=state.historyChats.filter(chat=>!chat.dialogue);
+    const target=chats.find(chat=>chat.id===previous)||chats[0];
+    if(target){
+      await openChat(target.id);
+    }else{
+      ++state.viewEpoch;
+      state.streamReader?.cancel().catch(()=>{});
+      state.streamReader=null;
+      state.busy=false;
+      state.generating=false;
+      clearCurrentChat();
+      renderChatList();
+    }
+  }catch(err){
+    if(state.dialogue){
+      $('dialogue-status').textContent=err.message;
+      $('exit-dialogue').disabled=false;
+    }
+  }
+};
+
+$('new-dialogue').onclick=()=>{
+  if(state.deletingChats)return;
+  for(const side of ['a','b']){
+    const select=$(`dialogue-model-${side}`);
+    const selected=select.value||$('model').value;
+    select.replaceChildren(...[...$('model').options].map(option=>option.cloneNode(true)));
+    if([...select.options].some(option=>option.value===selected))select.value=selected;
+  }
+  $('dialogue-setup-error').textContent='';
+  $('dialogue-setup').showModal();
+};
+$('dialogue-close').onclick=()=>$('dialogue-setup').close();
+$('dialogue-setup').addEventListener('cancel',event=>{
+  if($('dialogue-start').disabled)event.preventDefault();
+});
+$('dialogue-form').onsubmit=async event=>{
+  event.preventDefault();
+  $('dialogue-start').disabled=$('dialogue-close').disabled=true;
+  $('dialogue-setup-error').textContent='';
+  const speakers=['a','b'].map(side=>({
+    model:$(`dialogue-model-${side}`).value,
+    name:$(`dialogue-name-${side}`).value,
+    instructions:$(`dialogue-instructions-${side}`).value
+  }));
+  try{
+    const {id}=await api('/api/dialogues',{method:'POST',body:JSON.stringify({
+      speakers, situation:$('dialogue-situation').value, first:$('dialogue-first').value,
+      max_turns:Number($('dialogue-max-turns').value)
+    })});
+    $('dialogue-setup').close();
+    await loadChats(id);
+  }catch(err){
+    ($('dialogue-setup').open?$('dialogue-setup-error'):$('history-status')).textContent=err.message;
+  }finally{
+    $('dialogue-start').disabled=$('dialogue-close').disabled=false;
+  }
+};
 
 $('auth-form').onsubmit=async e => { e.preventDefault(); state.token=$('token').value.trim(); localStorage.setItem('ollamaToken',state.token);
   try { $('auth-error').textContent=''; await connect(); } catch(err) { $('auth-error').textContent=err.message; } };
@@ -2654,6 +2942,7 @@ function showTelegramSettings(settings){
   $('telegram-users').value=settings.allowed_users.join(', ');
   $('telegram-idle').value=settings.idle_minutes;
   $('telegram-output').value=settings.max_output_tokens;
+  syncTokenLimit('telegram-output');
   if($('telegram-temperature')){
     $('telegram-default-temperature').checked=settings.temperature==null;
     restoreTemperature('telegram-temperature',settings.temperature??0.8);
@@ -2731,3 +3020,146 @@ $('telegram-remove').onclick=()=>{
     telegramStatus.textContent='Bot token and local conversations removed.';
   });
 };
+
+// Camera and watch management. All credentials stay write-only in the browser.
+const cameraDialog = $('cameras-dialog');
+const watchDialog = $('watches-dialog');
+let cameraRecords = [], watchRecords = [], cameraTargets = {}, editingCamera = '', editingWatch = '', inspectedCamera = '';
+let cameraHistoryTimer = null;
+const deviceRequest = (path, method, body={}) => api(path, {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+function deviceButton(label, action, className='') {
+  const button = document.createElement('button');
+  button.type = 'button'; button.textContent = label; button.className = className;
+  button.onclick = async () => { button.disabled = true; try { await action(); } finally { button.disabled = false; } };
+  return button;
+}
+function deviceRow(name, detail, buttons) {
+  const row=document.createElement('div'); row.className='device-row';
+  const title=document.createElement('strong'); title.textContent=name;
+  const status=document.createElement('small'); status.textContent=detail;
+  const actions=document.createElement('div'); actions.className='device-actions'; actions.append(...buttons);
+  row.append(title,status,actions); return row;
+}
+async function cameraAction(action) {
+  try { await action(); } catch (error) { $('cameras-status').textContent=error.message; }
+}
+async function watchAction(action) {
+  try { await action(); } catch (error) { $('watches-status').textContent=error.message; }
+}
+async function refreshCameras() {
+  const data=await api('/api/cameras'); cameraRecords=data.cameras; cameraTargets=data.targets;
+  $('cameras-status').textContent=data.generating?'Camera analysis is running.':`${cameraRecords.length} camera${cameraRecords.length===1?'':'s'}`;
+  $('camera-list').replaceChildren(...cameraRecords.map(camera=>deviceRow(camera.name,
+    `${camera.host}:${camera.port} · ${camera.type.toUpperCase()} · ${camera.enabled?'Enabled':'Disabled'} · ${camera.status}`,[
+      deviceButton('Open',()=>cameraAction(()=>inspectCamera(camera.id))),
+      deviceButton('Edit / rename',()=>cameraAction(()=>editCamera(camera))),
+      deviceButton('Delete',()=>cameraAction(async()=>{
+        if(!confirm(`Delete ${camera.name} and its camera event history?`))return;
+        await deviceRequest(`/api/cameras/${camera.id}`,'DELETE');
+        if(inspectedCamera===camera.id){inspectedCamera='';$('camera-inspect').hidden=true;}
+        if(editingCamera===camera.id){$('camera-form').hidden=true;editingCamera='';}
+        await refreshCameras();
+      }),'danger')])));
+}
+function addCameraZone(zone={name:'',rect:[0,0,100,100]}) {
+  const row=document.createElement('div'); row.className='camera-zone';
+  const fields=[['Name',zone.name],...['Left','Top','Right','Bottom'].map((name,i)=>[name,zone.rect[i]])];
+  fields.forEach(([name,value],i)=>{
+    const label=document.createElement('label'); label.textContent=name;
+    const input=document.createElement('input'); input.value=value; input.required=true;
+    if(i){input.type='number';input.min=0;input.max=100;input.step='any';}else input.maxLength=80;
+    label.append(input);row.append(label);
+  });
+  row.append(deviceButton('Remove',()=>row.remove()));$('camera-zones').append(row);
+}
+async function editCamera(camera={}) {
+  editingCamera=camera.id||''; $('camera-form').hidden=false; $('camera-inspect').hidden=true; inspectedCamera='';
+  $('camera-form-title').textContent=editingCamera?'Edit camera':'Add camera';
+  for(const [key,value] of Object.entries({name:'',type:'onvif',host:'',port:8000,username:'admin',stream_path:'/live/channel0',prompt:'',trigger:'motion',interval:15,cooldown:120,...camera})){
+    const field=$(`camera-${key==='stream_path'?'path':key}`); if(field && ['INPUT','SELECT','TEXTAREA'].includes(field.tagName) && !['password','model','enabled'].includes(key))field.value=value;
+  }
+  $('camera-password').value=''; $('camera-password').placeholder=camera.password_saved?'Saved password · leave blank to keep it':'';
+  $('camera-enabled').checked=!!camera.enabled;
+  $('camera-path-field').hidden=$('camera-type').value!=='rtsp';
+  $('camera-model').replaceChildren(new Option('Choose a vision model',''));
+  const names=Array.from($('model').options, option=>option.value).filter(Boolean);
+  const vision=await Promise.all(names.map(async name=>{
+    try{const info=await api(`/api/models/capabilities?model=${encodeURIComponent(name)}`);return info.capabilities?.includes('vision')?name:null;}catch{return null;}
+  }));
+  const models=vision.filter(Boolean);if(camera.model&&!models.includes(camera.model))models.push(camera.model);
+  $('camera-model').append(...models.map(name=>new Option(name,name)));$('camera-model').value=camera.model||'';
+  $('camera-zones').replaceChildren();(camera.zones||[]).forEach(addCameraZone);
+  const targets=$('camera-recipients'); targets.replaceChildren();
+  const choices=[...(cameraTargets.telegram||[]).map(id=>({channel:'telegram',recipient:id,label:`Telegram · ${id}`})),
+    ...(cameraTargets.watches||[]).map(watch=>({channel:'watch',recipient:watch.id,label:`Watch · ${watch.name}`}))];
+  for(const target of choices){
+    const label=document.createElement('label'),input=document.createElement('input');input.type='checkbox';input.dataset.channel=target.channel;input.dataset.recipient=target.recipient;
+    input.checked=(camera.destinations||[]).some(item=>item.channel===target.channel&&item.recipient===target.recipient);
+    label.append(input,document.createTextNode(target.label));targets.append(label);
+  }
+  if(!choices.length)targets.textContent='Configure allowed Telegram users or add a watch to select recipients.';
+  $('camera-form').scrollIntoView({block:'nearest'});
+}
+$('camera-type').onchange=()=>{const rtsp=$('camera-type').value==='rtsp';$('camera-path-field').hidden=!rtsp;$('camera-port').value=rtsp?554:8000;};
+$('camera-zone-add').onclick=()=>{if($('camera-zones').children.length<8)addCameraZone();};
+$('camera-add').onclick=()=>cameraAction(()=>editCamera());
+$('camera-cancel').onclick=()=>{$('camera-form').hidden=true;editingCamera='';$('camera-password').value='';};
+$('camera-form').onsubmit=event=>{
+  event.preventDefault();cameraAction(async()=>{
+    const body={};for(const key of ['name','type','host','username','password','model','prompt','trigger'])body[key]=$(`camera-${key}`).value;
+    body.stream_path=$('camera-path').value;
+    for(const key of ['port','interval','cooldown'])body[key]=Number($(`camera-${key}`).value);
+    body.enabled=$('camera-enabled').checked;
+    body.zones=Array.from($('camera-zones').children,row=>{const values=Array.from(row.querySelectorAll('input'),input=>input.value);return {name:values[0],rect:values.slice(1).map(Number)};});
+    body.destinations=Array.from($('camera-recipients').querySelectorAll('input:checked'),input=>({channel:input.dataset.channel,recipient:input.dataset.channel==='telegram'?Number(input.dataset.recipient):input.dataset.recipient}));
+    const saved=await deviceRequest(editingCamera?`/api/cameras/${editingCamera}`:'/api/cameras',editingCamera?'PUT':'POST',body);
+    $('camera-form').hidden=true;$('camera-password').value='';editingCamera='';await refreshCameras();await inspectCamera(saved.id);
+  });
+};
+async function inspectCamera(id){
+  inspectedCamera=id;$('camera-form').hidden=true;$('camera-password').value='';$('camera-inspect').hidden=false;
+  $('camera-inspect-title').textContent=cameraRecords.find(item=>item.id===id)?.name||'Camera';$('camera-preview').hidden=true;$('camera-preview').removeAttribute('src');
+  await refreshCameraEvents();
+}
+async function refreshCameraEvents(){
+  const id=inspectedCamera;if(!id||!cameraDialog.open)return;
+  const data=await api(`/api/cameras/${id}/events`);if(id!==inspectedCamera)return;
+  $('camera-analyze').disabled=data.busy;$('cameras-status').textContent=data.status;
+  const rows=data.events.map(event=>{
+    const title=`${new Date((event.captured_at||event.created)*1000).toLocaleString()} · ${event.test?'Test':event.error?'Error':event.notify?'Event matched':'No match'}`;
+    const actions=[];if(event.has_image)actions.push(deviceButton('Show photo',()=>cameraAction(async()=>{
+      const image=await api(`/api/cameras/${id}/events/${event.id}/image`);if(id===inspectedCamera){$('camera-preview').src=image.image;$('camera-preview').hidden=false;}
+    })));
+    const detail=[event.error||event.message, ...(event.delivery||[]).map(item=>`${item.channel} · ${item.recipient}: ${item.status}`)].filter(Boolean).join('\n');
+    return deviceRow(title,detail,actions);
+  });$('camera-events').replaceChildren(...rows);if(!rows.length)$('camera-events').textContent='No events yet.';
+}
+$('camera-snapshot').onclick=()=>cameraAction(async()=>{
+  const button=$('camera-snapshot');button.disabled=true;try{const id=inspectedCamera;$('cameras-status').textContent='Capturing…';const data=await deviceRequest(`/api/cameras/${id}/snapshot`,'POST');if(id===inspectedCamera){$('camera-preview').src=data.image;$('camera-preview').hidden=false;$('cameras-status').textContent='Snapshot captured.';}}finally{button.disabled=false;}
+});
+$('camera-analyze').onclick=()=>cameraAction(async()=>{await deviceRequest(`/api/cameras/${inspectedCamera}/analyze`,'POST');await refreshCameraEvents();});
+$('camera-events-refresh').onclick=()=>cameraAction(refreshCameraEvents);
+$('camera-refresh').onclick=()=>cameraAction(refreshCameras);
+$('cameras-button').onclick=()=>{setHistoryMenu(false);cameraDialog.showModal();cameraAction(refreshCameras);cameraHistoryTimer=setInterval(()=>{if(inspectedCamera)cameraAction(refreshCameraEvents);},5000);};
+$('cameras-close').onclick=()=>cameraDialog.close();
+cameraDialog.addEventListener('close',()=>{clearInterval(cameraHistoryTimer);cameraHistoryTimer=null;inspectedCamera='';editingCamera='';$('camera-form').hidden=true;$('camera-inspect').hidden=true;$('camera-password').value='';$('camera-preview').removeAttribute('src');});
+
+async function refreshWatches(){
+  const data=await api('/api/watches');watchRecords=data.watches;$('watches-status').textContent=`${watchRecords.length} saved watch${watchRecords.length===1?'':'es'}`;
+  $('watch-list').replaceChildren(...watchRecords.map(watch=>deviceRow(watch.name,`${watch.address} · Amazfit Bip · ${watch.connected==null?'Connection unknown':watch.connected?'Connected':'Disconnected'}${watch.default?' · Default':''}${watch.completion_alerts?' · Completion alerts':''}`,[
+    deviceButton('Test notification',()=>watchAction(async()=>{await deviceRequest(`/api/watches/${watch.id}/test`,'POST');$('watches-status').textContent='Test notification delivered.';})),
+    deviceButton('Edit / rename',()=>editWatch(watch)),deviceButton('Delete',()=>watchAction(async()=>{if(!confirm(`Delete ${watch.name}?`))return;await deviceRequest(`/api/watches/${watch.id}`,'DELETE');if(editingWatch===watch.id)$('watch-form').hidden=true;await refreshWatches();}),'danger')])));
+}
+function editWatch(watch={}){
+  editingWatch=watch.id||'';$('watch-form').hidden=false;$('watch-form-title').textContent=editingWatch?'Edit watch':'Add watch';
+  $('watch-name').value=watch.name||'';$('watch-type').value=watch.type||'bip';$('watch-address').value=watch.address||'';$('watch-key').value='';$('watch-key').placeholder=watch.key_saved?'Saved key file · leave blank to keep it':'Path to your 16-byte key';
+  $('watch-default').checked=watch.default??!watchRecords.length;$('watch-completion').checked=!!watch.completion_alerts;
+}
+$('watch-add').onclick=()=>editWatch();$('watch-cancel').onclick=()=>{$('watch-form').hidden=true;$('watch-key').value='';};
+$('watch-form').onsubmit=event=>{event.preventDefault();watchAction(async()=>{
+  await deviceRequest(editingWatch?`/api/watches/${editingWatch}`:'/api/watches',editingWatch?'PUT':'POST',{
+    name:$('watch-name').value,type:$('watch-type').value,address:$('watch-address').value,key_path:$('watch-key').value,default:$('watch-default').checked,completion_alerts:$('watch-completion').checked});
+  $('watch-form').hidden=true;$('watch-key').value='';await refreshWatches();
+});};
+$('watches-button').onclick=()=>{setHistoryMenu(false);watchDialog.showModal();watchAction(refreshWatches);};
+$('watches-close').onclick=()=>watchDialog.close();watchDialog.addEventListener('close',()=>{$('watch-form').hidden=true;$('watch-key').value='';editingWatch='';});

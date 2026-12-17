@@ -1,16 +1,90 @@
 # Ollama tools demo
 
-A defensive command-line tool-calling loop for a local Ollama model. Tools are discovered from `tools/`, validated, executed with bounded inputs/results, and returned to the model until an answer is produced or progress stops.
+A local Ollama chat application with a tool-calling CLI and a web interface.
+The web app supports persistent chats, streamed replies, model-supported media
+attachments, a confined coding workspace, server monitoring, and model benchmarks.
+The same server can also run a Telegram bot and serve native clients.
 
-## Setup
+- [Install and run the app](#install-and-run-on-linux) or [enable web startup with systemd](#enable-web-startup-with-systemd).
+- [Open the computer dashboard](#live-computer-dashboard) or [compare models](#integrated-gpu-activity-and-cpugpu-benchmarks).
+- [Configure the Telegram bot](TELEGRAM.md), [install the Android client](android/README.md), or [install the PocketBook client](pocketbook/README.md).
+
+## Install and run on Linux
+
+On Debian or Ubuntu, install Git and Python virtual-environment support, then
+clone the project and install its Python dependencies.
 
 ```bash
+sudo apt install git python3-venv
+mkdir -p ~/ai
+cd ~/ai
+git clone https://github.com/AndresArndor/ollama-tools-demo.git
+cd ollama-tools-demo
 python3 -m venv .venv
-. .venv/bin/activate
-python3 -m pip install -r requirements.txt
-ollama serve
-python3 main.py "Какое сегодня число?"
+.venv/bin/python -m pip install -r requirements.txt
 ```
+
+Install Ollama if needed. If the installation provides an `ollama.service`
+unit, start it and enable it at boot with `sudo systemctl enable --now ollama`.
+For a foreground Ollama instance, run `ollama serve` in a separate terminal.
+Use one instance for the default port. [Ollama Linux installation guide](https://docs.ollama.com/linux)
+
+Choose an installed model from `ollama list` or download one. The commands
+below use `qwen3.5:0.8b` as an example.
+
+```bash
+ollama pull qwen3.5:0.8b
+OLLAMA_MODEL=qwen3.5:0.8b .venv/bin/python web_app.py
+```
+
+Open `http://127.0.0.1:8080`. For access from another device, see the
+[LAN binding and authentication instructions](#local-network-web-ui).
+To try the CLI from the same checkout, run
+`.venv/bin/python main.py --model qwen3.5:0.8b "What is today's date?"`.
+
+### Enable web startup with systemd
+
+After confirming the foreground web app works, Ctrl+C that foreground process
+when it is idle. Leave Ollama running. Create the unit directory with
+`mkdir -p ~/.config/systemd/user` and save the following unit as
+`~/.config/systemd/user/ollama-chat.service`. Adjust the checkout path and model
+if you used different values above.
+
+```ini
+[Unit]
+Description=Ollama Chat web app
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ai/ollama-tools-demo
+Environment=OLLAMA_MODEL=qwen3.5:0.8b
+ExecStart=%h/ai/ollama-tools-demo/.venv/bin/python web_app.py --host 127.0.0.1 --port 8080
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now ollama-chat.service
+systemctl --user status ollama-chat.service
+curl -fsS http://127.0.0.1:8080/health
+```
+
+The user service starts when your user session starts. To run it at boot and
+keep it running after logout, enable lingering with
+`sudo loginctl enable-linger "$USER"`. Check service logs with
+`journalctl --user -u ollama-chat.service -e`.
+For LAN access, change `--host` to `0.0.0.0`. To enable authentication for
+the service, add `EnvironmentFile=%h/.config/ollama-chat.env` under `[Service]`.
+Create that file with owner-only permissions (`chmod 600 ~/.config/ollama-chat.env`)
+and set `OLLAMA_WEB_TOKEN` there. After editing the unit, wait until all chats
+and benchmarks are idle, then run `systemctl --user daemon-reload` and
+`systemctl --user restart ollama-chat.service`.
+
+### CLI settings
 
 `OLLAMA_URL`, `OLLAMA_MODEL`, and `OLLAMA_HISTORY_FILE` can override defaults. Ollama's response timeout defaults to 600 seconds (10 minutes) per model call and can be changed with `--timeout SECONDS`. Use `--help` for context, logging, temperature, and tool-loop controls.
 
@@ -18,6 +92,63 @@ Thinking and answer text are streamed to the terminal as Ollama generates them.
 Thinking defaults to Auto (off for weather, on otherwise); pass `--think` or
 `--no-think` to override it. Keeping the default
 `--keep-alive 15m` avoids reloading the model between nearby invocations.
+
+#### Amazfit Bip generation alerts
+
+The web service can send a short Bluetooth alert after saving a successful web
+or Telegram reply, or once an LLM Dialogue finishes. Ubuntu must be paired with
+the original Bip in BlueZ, the watch must already have accepted the Huami key,
+and it must be connected when the alert is sent. The system Python uses the
+Ubuntu packages `python3-dbus`, `python3-gi`, and `python3-cryptography`.
+
+Enable alerts in the user service with these settings, using your watch address
+and the path to its owner-readable 16-byte pairing key:
+
+```ini
+[Service]
+Environment=OLLAMA_BIP_ADDRESS=AA:BB:CC:DD:EE:FF
+Environment=OLLAMA_BIP_KEY_FILE=%h/.config/ollama-bip-test/auth.key
+```
+
+Bluetooth delivery runs in the background. Disconnected watches miss the alert.
+Alerts contain only completion status.
+
+With the same Bip configuration, the regular web chat and CLI expose watch tools.
+Ask to measure your pulse or to set a one-time watch alarm in a given number of
+minutes or at the next occurrence of a local clock time. The alarm uses the laptop's local time and replaces the first watch
+alarm slot. Keep the watch clock in sync with the laptop. The watch must be
+connected. The tools attempt a brief reconnect when needed. A pulse
+measurement can take up to 45 seconds.
+
+Ask to update the Bip weather and show the full report. The tool uses one
+forecast for the watch's Weather screen and the chat reply. Specify a city or
+use the app's usual weather location. The default is three forecast days,
+including today. Chat still gets the report if Bluetooth delivery fails.
+
+## Cameras and smart watches
+
+Open **Cameras** in the chat sidebar to add a local ONVIF or RTSP camera. Enter
+its private IPv4 address, port and camera credentials. ONVIF discovers the media
+stream automatically; RTSP accepts the configured stream path. Use the snapshot
+button to check the connection and camera placement. Choose an installed vision
+model, prompt, and notification recipients for analysis. Test AI analysis saves an
+event without sending notifications. Enable monitoring for periodic or sampled
+motion-based analysis; manual mode runs only on request. Motion zones use image
+percentages, and the cooldown limits repeat analyses. Motion sampling can miss
+short visits, and event identity interpretation depends on the selected model.
+Camera work reserves Ollama only when the existing model jobs are idle. Chat
+requests received during an active camera analysis can retry after completion.
+The last 50 events per camera include a photograph, result and delivery status.
+
+**Smart Watches** manages saved Bluetooth watches, their pairing key file paths,
+the default watch for chat tools, and reply completion alerts. Existing Bip service
+settings are imported on first use. The original Amazfit Bip is the supported watch
+adapter. The notification dispatcher supports Telegram allowed-user destinations
+and saved watches. Telegram sends a photo and caption; the Bip sends short text.
+Camera and watch settings and camera history are stored locally in
+`.telegram/devices.sqlite3` (override with `OLLAMA_DEVICE_DB`). The camera password
+and stream credentials are kept out of settings responses. Device management follows the app’s configured access-token policy, including on
+LAN clients and the Android app. Camera connections keep Tuya pairing intact.
 
 ## Persistent chats
 
@@ -122,7 +253,9 @@ entry point uses Waitress and provides optional token-protected access, streamed
 and answers, tool output, model selection, chat history, new chats, and confirmed
 chat deletion.
 
-Generation settings has separate **Enable router** and **Disable tools** controls.
+**Generation settings** includes a temperature slider from 0 to 2, plus controls
+for maximum output tokens, tool iterations, inference timeout, and model keep-alive.
+It has separate **Enable router** and **Disable tools** controls.
 Disable tools sends the message without model tools and takes precedence over
 routing and Coding workspace. The selection is saved with the chat and each
 attempt. The message API accepts the boolean `tools_disabled`.
@@ -134,20 +267,10 @@ schemas or tool results. Slash-prefixed text goes to the model as a message.
 Ollama still uses the selected model's chat template. The message API accepts
 the boolean `raw_mode`.
 
-On this Debian/Ubuntu machine, install virtual-environment support once, then set
-up the project:
+After [installing the project](#install-and-run-on-linux), make sure Ollama is
+running, then bind the site to all LAN interfaces:
 
 ```bash
-sudo apt install python3-venv
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-```
-
-Make sure Ollama is running, then bind the site to all LAN interfaces:
-
-```bash
-ollama serve
 .venv/bin/python web_app.py --host 0.0.0.0 --port 8080
 ```
 
@@ -188,6 +311,20 @@ not run inference or load the new model; memory and image/tool capability checks
 still apply when sending. Wait for the viewed chat's generation to finish before
 changing its model. The authenticated API is `PATCH /api/chats/<id>/model` with
 `{"model": "qwen3:8b"}`.
+
+## LLM Dialogue
+
+Open **LLM Dialogue** from the chat sidebar. Choose an installed model for each
+speaker, give them a shared situation and optional private instructions, then
+choose who starts or select Random. Both speakers can use the same model.
+Only the shared situation, the current speaker's instructions, and visible
+conversation turns are sent to the speaker. Dialogue runs with tools disabled.
+
+Each reply counts as one turn. The transcript is saved in chat history. **Stop**
+ends the run and keeps any partial reply. **Exit to chats** stops the run and
+returns to the previous regular chat. Refreshing an active dialogue reconnects
+to the same run. Dialogue shares the app's model access with chats, Telegram,
+and benchmarks, so wait for other model activity to finish before starting.
 
 ## Confined coding workspace
 
@@ -407,6 +544,23 @@ Stopping generation also cancels a pending decision. Closing the stream leaves
 the worker running; reopening the chat reconnects to its replayable stream.
 CLI requests retain their existing actionable context-budget errors.
 
+## Compare faces locally
+
+**Compare faces** opens a two-photo dialog when the optional OpenCV environment
+and both model files are installed. Each JPEG, PNG or WebP must be at most
+16 MiB and contain one detectable face. The dialog shows **Unlikely match**
+below 0.212, **Inconclusive** from 0.212 up to 0.363, and **Possible match**
+at 0.363 or higher. These cutoffs are the lowest and highest cosine thresholds
+in the [OpenCV SFace benchmark table](https://legacy-docs.opencv.org/4.x/d0/dd4/tutorial_dnn_face.html),
+and the raw similarity appears below the label. Photos and scores stay out of
+chat history, and the comparison runs without Ollama.
+
+The web service defaults to `~/venvs/face-match/bin/python` with
+`opencv-python-headless` installed and `~/.local/share/opencv-face-match/` with
+`face_detection_yunet_2023mar.onnx` and `face_recognition_sface_2021dec.onnx`.
+Set `OLLAMA_FACE_PYTHON` and `OLLAMA_FACE_MODELS` on the web service to use
+different paths. The authenticated endpoint is `POST /api/images/compare-faces`.
+
 ## Images and vision models
 
 Choose an installed vision model (the existing `qwen3.5:0.8b` supports vision),
@@ -542,6 +696,9 @@ subsequent model context.
 
 ## Composer controls during generation
 
+On touch-first devices, Enter inserts a new line and **Send** submits the message.
+On desktop, Enter sends and Shift+Enter inserts a new line.
+
 Send is replaced by Stop in the same position while a request runs. The Thinking
 selector, context meter, and Send/Stop control share a 44px height, including on
 narrow screens. The attachment thumbnails below Attach images remain clickable
@@ -552,7 +709,10 @@ removing or adding attachments remains disabled until the request ends.
 
 Click the animated car, or the context meter while idle, to open a translucent
 system dashboard over the conversation. The response remains visible behind it,
-and generation and Stop continue working. Close it with × or Escape.
+and generation and Stop continue working. Close it with × or Escape. On desktop,
+you can also click outside the dashboard to dismiss it. Drag the title bar to
+move it or drag any corner to resize it. Both dashboard views share the same
+size and position while the page is open.
 
 The dashboard polls approximately once per second only while open and the browser
 tab is visible. It measures the computer running this server, even when opened
@@ -759,11 +919,13 @@ Optional `vulkaninfo --summary` metadata is cached to identify integrated/shared
 memory. Sampling still runs only while the dashboard is being polled.
 
 Open **Computer load → Benchmarks** to choose installed models and view the
-results in the same dashboard. **Run tests** beside a chart runs that category's
+results in the same dashboard. During a run, the green **Benchmarking** banner
+opens Benchmarks directly. **Run tests** beside a chart runs that category's
 full set for the checked models and carries forward the rest of the comparison.
 **Run only the new cases** applies to the main suite button and includes every
-Logic and Philosophy of science question alongside the previously designated
-newer fixture cases. Each score uses the cases selected for that category as
+Logic, Philosophy of science, and Coding question alongside the designated
+easy and hard cases in the other quality categories. It skips speed tests.
+Each score uses the cases selected for that category as
 its denominator. The graphs label older results by version
 or source run, and show pass counts alongside percentages.
 The full suite runs the speed comparison first, then runs each model's quality
@@ -772,18 +934,20 @@ categories together to reuse loaded weights.
 | Test | What it scores |
 | --- | --- |
 | Speed | Verified CPU and GPU text generation with warmed runs |
-| Reasoning precision | 16 exact-answer tasks, including arithmetic, ordering, probability and constrained codes |
+| Reasoning precision | 23 exact-answer tasks covering arithmetic, probability, combinatorics, algebra and trigonometry. The seven equation cases grade the full solution sets. |
 | Logic | 12 exact-answer questions on entailment, conditionals, quantifiers, consistency and Boolean constraints |
 | Philosophy of science | 12 multiple-choice questions on scientific inference, testability, causation, replication and theory acceptance |
 | Coding | 32 short tasks across Bash, Ruby, C, C++, C#, Python, Go, and Brainfuck, with two code-reading and two code-writing tasks per language |
 | Fact-checking with sources | 8 source packets graded on both the verdict and the supporting record IDs |
 | Self-correction | 13 follow-ups graded on whether the model changes or keeps its prior answer and the final value |
 | Fixture tool tasks | 13 tasks including single lookups, calculation, dependent lookups and stale records |
-| Image recognition | 12 fixed images including single-digit OCR, shape counting, similar characters and table filtering |
+| Image recognition | 18 fixed images covering OCR, shape counting, route following and table filtering. Text fixtures include English, Russian, Traditional Chinese, Simplified Chinese, Japanese, Persian, Arabic and Hindi. |
 | Voice recognition | 6 fixed English and Russian synthetic clips, clean and with background noise, scored by word error rate |
 
 The quality tests use CPU and a 4,096-token context by default. The
-`local-v6` suite caps each call at 1,000 generated tokens. It runs with
+`local-v8` suite caps each Ollama call at 1,000 generated tokens, including any
+thinking the model emits. A case that makes several calls gets that budget on
+each call. This limit is separate from chat generation settings. The suite runs with
 local fixtures and without saved chat contents. The tool tasks use local
 fixture records and a calculator. Capability checks leave unsupported tests
 blank in the graphs. The suite excludes `gemma3:270m` and `all-minilm`. Image and voice fixtures are under
@@ -811,8 +975,14 @@ The selected model is left cached at the benchmark context (normal chat requests
 set their own context). The benchmark status is polled while running even when
 the dashboard is closed, to unlock the composer when it ends; this is separate
 from hardware-metric polling. JSON reports are saved in `benchmark_results/`.
-The Benchmarks window includes recent streamed model output. The live buffer is
-kept in memory, and earlier runs display recorded responses when available.
+The Benchmarks view shows overall progress and a timestamped activity log with
+the current stage and case outcomes. The separate **Model output** pane shows
+recent text, thinking, and tool calls as they arrive. The live buffer holds up
+to 65,536 characters in memory and is omitted from the JSON report. When live
+output is unavailable in an older run, the pane shows recent recorded case
+responses and marks cases that produced no recorded response. The output pane
+follows the bottom, pauses when you scroll up, and catches up when you return
+to the bottom.
 No benchmark prompt/output is added to chat history.
 
 For a coordinated command-line run through the same app API:

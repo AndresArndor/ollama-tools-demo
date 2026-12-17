@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import json
 import time
 import threading
@@ -53,6 +54,15 @@ def _cache_put(cache, key, value):
         cache[key] = (time.monotonic(), deepcopy(value))
 
 
+FORECAST_DETAIL = {
+    "type": "string",
+    "enum": ["daily", "hourly"],
+    "default": "daily",
+    "description": "Use hourly for conditions at specific times or changes during a day. "
+                   "Use daily for current conditions and a per-day outlook.",
+}
+
+
 SCHEMA = {
     "type": "function",
     "function": {
@@ -69,6 +79,7 @@ SCHEMA = {
                 "longitude": {"type": "number", "description": "WGS84 longitude"},
                 "days": {"type": "integer", "description": "Forecast days including today, 1-10. Tomorrow requires at least 2."},
                 "units": {"type": "string", "description": "metric or imperial"},
+                "detail": FORECAST_DETAIL,
             },
             "additionalProperties": False,
         },
@@ -234,6 +245,35 @@ def _configured_location() -> dict | None:
     return place
 
 
+_CYRILLIC_TO_LATIN = str.maketrans(dict(zip(
+    'абвгдежзийклмнопрстуфхцчшщъыьэюяё',
+    ('a', 'b', 'v', 'g', 'd', 'e', 'zh', 'z', 'i', 'y', 'k', 'l', 'm', 'n',
+     'o', 'p', 'r', 's', 't', 'u', 'f', 'kh', 'ts', 'ch', 'sh', 'shch', '',
+     'y', '', 'e', 'yu', 'ya', 'yo'),
+)))
+
+
+def _inflected_location_fallback(location, country_bias):
+    """Resolve a Cyrillic locality after the literal query misses."""
+    if not re.fullmatch(r'[а-яё][а-яё -]*', location, re.I):
+        return None
+    query = location.casefold()
+    candidates = [query]
+    if re.search(r'[аеуяюыи]$', query) and len(query) >= 5:
+        candidates.append(query[:-1])
+    for candidate in candidates:
+        latin = candidate.translate(_CYRILLIC_TO_LATIN)
+        if candidate.startswith('е'):
+            latin = 'y' + latin
+        try:
+            place = _open_meteo_geocode(latin, country_bias)
+        except (requests.RequestException, ValueError, LookupError):
+            continue
+        if str(place.get('name') or '').casefold() == latin:
+            return place
+    return None
+
+
 def _resolve(location: str, latitude: Any, longitude: Any, *, explicit_location=False) -> tuple[dict, list[str]]:
     failures = []
     supplied_lat = latitude is not None
@@ -277,6 +317,11 @@ def _resolve(location: str, latitude: Any, longitude: Any, *, explicit_location=
                 resolver_name = getattr(resolver, "__name__", resolver.__class__.__name__)
                 label = f"{resolver_name}[{bias or 'global'}]"
                 failures.append(f"{label}: {exc}")
+        place = _inflected_location_fallback(location, country_bias)
+        if place is not None:
+            _cache_put(_GEOCODE_CACHE, cache_key, place)
+            place['geocode_cache_hit'] = False
+            return place, failures
         raise LookupError("unable to resolve location")
     if explicit_location:
         raise ValueError('Provide a city or coordinates for the weather lookup.')
@@ -391,8 +436,10 @@ def _met_forecast(place: dict, days: int, units: str) -> dict:
 
 def execute(location: str = "", latitude: float | None = None,
             longitude: float | None = None, days: int = 3, units: str = "metric",
-            *, explicit_location=False) -> dict:
+            *, explicit_location=False, detail="daily") -> dict:
     location = str(location or "").strip()
+    if detail not in FORECAST_DETAIL["enum"]:
+        return {"ok": False, "error_code": "invalid_detail", "message": "Use daily or hourly detail."}
     if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_DAYS:
         return {"ok": False, "error_code": "invalid_days", "message": "days must be 1-10"}
     if units not in {"metric", "imperial"}:
@@ -447,13 +494,13 @@ def execute(location: str = "", latitude: float | None = None,
             "provider_failures": provider_failures}
 
 
-def execute_for_telegram(location="", latitude=None, longitude=None, days=3, units="metric"):
+def execute_for_telegram(location="", latitude=None, longitude=None, days=3, units="metric", detail="daily"):
     if not location.strip() and latitude is None and longitude is None:
         return {"ok": False, "error_code": "location_required",
                 "message": "Which city should I check? You can also provide latitude and longitude."}
     deadline = _PROVIDER_DEADLINE.set(time.monotonic() + TELEGRAM_PROVIDER_BUDGET)
     try:
-        result = execute(location, latitude, longitude, days, units, explicit_location=True)
+        result = execute(location, latitude, longitude, days, units, explicit_location=True, detail=detail)
     finally:
         _PROVIDER_DEADLINE.reset(deadline)
     if not result.get('ok'):
@@ -464,8 +511,8 @@ def execute_for_telegram(location="", latitude=None, longitude=None, days=3, uni
         return {"ok": False, "error_code": "forecast_unavailable",
                 "message": "Live weather is unavailable for that location. Try again later."}
     place = {key: result['location'].get(key) for key in ('name', 'admin1', 'country')}
-    return {"ok": True, "location": place, "forecast": {
-        **{key: forecast.get(key) for key in ('provider', 'timezone', 'units', 'current', 'daily')},
-        "hourly": forecast.get('hourly', [])[:8],
-        "hourly_sampling_note": "Only the first eight available forecast samples are included.",
-    }}
+    report = {key: forecast.get(key) for key in ('provider', 'timezone', 'units', 'current', 'daily')}
+    if detail == 'hourly':
+        report['hourly'] = forecast.get('hourly', [])[:8]
+        report['hourly_sampling_note'] = "Only the first eight available forecast samples are included."
+    return {"ok": True, "location": place, "forecast": report}

@@ -13,7 +13,8 @@ class LoggingOptionsTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs['log_enabled'], expected)
 
     def test_available_tools_exclude_removed_integration(self):
-        schemas, dispatch = load_tools(diagnostics=False)
+        with patch('tool_loader.bip_config', return_value=None):
+            schemas, dispatch = load_tools(diagnostics=False)
         self.assertEqual(set(dispatch), {'calculator', 'get_current_datetime', 'list_directory',
                                         'ham_radio_reference', 'read_file', 'weather_forecast',
                                         'wikipedia_search'})

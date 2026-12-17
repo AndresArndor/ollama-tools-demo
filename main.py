@@ -166,6 +166,18 @@ def build_system_prompt(instruction: str = "", available_tools=None) -> str:
         prompt += (" Use schedule_task for explicit scheduling requests. Show its command and ask the user "
                    "to submit it. Use a relative delay such as in 20m when the user asks for one. "
                    "A draft alone creates no scheduled task.")
+    if {'weather_forecast', 'watch_weather'} & set(names):
+        prompt += (" Set weather detail to hourly when the user needs conditions at specific times "
+                   "or changes during a day. Use daily detail for current conditions and daily outlooks.")
+    if 'watch_weather' in names:
+        prompt += (" Use watch_weather when asked to update the Bip weather. Return the full weather "
+                   "report in chat with the current conditions, daily outlook and source, even if "
+                   "the Bluetooth transfer fails. Report watch_delivery separately. A sent status "
+                   "means the packets were written and the watch display is unconfirmed.")
+    if 'watch_alarm' in names:
+        prompt += (" For an explicit watch alarm use watch_alarm with local_time for a clock time "
+                   "or minutes for a delay. Use watch_heart_rate for a fresh watch pulse reading. "
+                   "If a watch tool fails, report its actual error without inventing troubleshooting steps.")
     if 'calculator' in names:
         prompt += " Use calculator for arithmetic."
     if 'weather_forecast' in names:
@@ -742,6 +754,8 @@ def _ollama_chat_once(
                 body = response.text
             except Exception as body_exc:
                 body = f"<unable to read response body: {body_exc!r}>"
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("generation cancelled") from exc
         if diagnostic:
             diagnostic.event("ollama_http_error", {
                 "exception": repr(exc), "response_body": body,
@@ -753,6 +767,15 @@ def _ollama_chat_once(
             if service_log and re.search(r"oom[- ]kill(?:er)?|out of memory|killed process", service_log, re.I):
                 raise OllamaError("Ollama ran out of memory. Select a smaller model or lower "
                                   f"--context-tokens. Diagnostic trace: {diagnostic.path}") from exc
+        if isinstance(exc, requests.HTTPError) and body:
+            try:
+                error_response = json.loads(body)
+            except (json.JSONDecodeError, TypeError):
+                error_response = None
+            detail = error_response.get('error') if isinstance(error_response, dict) else None
+            if isinstance(detail, str) and detail.startswith('error parsing tool call:'):
+                # The raw payload can contain model reasoning. Keep it in diagnostics only.
+                raise OllamaError('Ошибка Ollama: error parsing tool call: invalid native tool output') from exc
         raise OllamaError(f"Ошибка HTTP при обращении к Ollama: {exc}") from exc
     finally:
         cancel_watcher_done.set()
@@ -1794,7 +1817,7 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
             diagnostic.event("tool_batch_start", round=iteration)
             prefetched = fetch_weather_batch(
                 calls, dispatch.get("weather_forecast"), schema_by_name.get("weather_forecast", {}),
-                _validate_arguments, lambda args: prepare_weather_arguments(args, instruction),
+                _validate_arguments, lambda args: prepare_weather_arguments(args, instruction, prior_messages or ()),
                 result_cache, cancel_event) if "weather_forecast" in dispatch else {}
 
             for call in calls:
@@ -1835,12 +1858,16 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
                                 if key in arguments and isinstance(arguments[key], (str, int, float, bool))}
                     emit('status', {'message': 'tool_start', 'tool': name, 'round': iteration,
                                     'max_rounds': max_tool_iterations, **progress})
-                    if name == "weather_forecast":
-                        corrected = prepare_weather_arguments(arguments, instruction)
+                    if name in {"weather_forecast", "watch_weather"}:
+                        corrected = prepare_weather_arguments(arguments, instruction, prior_messages or ())
                         if corrected != arguments:
-                            trace.append({"round": iteration, "tool": name, "status": "forecast_horizon_corrected",
+                            status = ("forecast_horizon_corrected"
+                                      if {k: v for k, v in corrected.items() if k != "days"}
+                                      == {k: v for k, v in arguments.items() if k != "days"}
+                                      else "weather_arguments_corrected")
+                            trace.append({"round": iteration, "tool": name, "status": status,
                                           "arguments": corrected})
-                            diagnostic.event("forecast_horizon_corrected", original=arguments, corrected=corrected)
+                            diagnostic.event(status, original=arguments, corrected=corrected)
                         arguments = corrected
                         signature = f"{name}:{json.dumps(arguments, sort_keys=True, ensure_ascii=False)}"
                     if (name == "wikipedia_search" and arguments.get("full_text")
@@ -1910,11 +1937,11 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
                                     raw_result = dispatch[name](**arguments)
                             diagnostic.event("tool_raw_result", raw_result, round=iteration,
                                              tool=name, arguments=arguments)
-                            if name == "weather_forecast":
-                                if weather_locations:
+                            if name in {"weather_forecast", "watch_weather"}:
+                                if weather_locations and name == "weather_forecast":
                                     raw_result = current_weather_evidence(raw_result, arguments['location'])
-                                result = compact_weather(raw_result, instruction)
-                                if result.get("error_code") == "missing_forecast_date":
+                                result = compact_weather(raw_result, instruction, detail=arguments.get("detail", "daily"))
+                                if name == "weather_forecast" and result.get("error_code") == "missing_forecast_date":
                                     retry_days = arguments.get("days", 3) + 1
                                     target = result.get("target_date")
                                     local_today = (raw_result.get("forecast", {}).get("current") or {}).get("time", "")[:10]
@@ -1928,7 +1955,7 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
                                     raw_result = dispatch[name](**retry_arguments)
                                     diagnostic.event("tool_raw_result", raw_result, round=iteration,
                                                      tool=name, arguments=retry_arguments, retry=True)
-                                    result = compact_weather(raw_result, instruction)
+                                    result = compact_weather(raw_result, instruction, detail=arguments.get("detail", "daily"))
                             else:
                                 result, _ = _safe_tool_result(raw_result)
                             if name == "wikipedia_search" and result.get("requires_selection") is True:
@@ -2090,6 +2117,9 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
                               "status": trace[-1]["status"], "preview": preview})
                 messages.append(_tool_result_message(call if isinstance(call, dict) else {}, name,
                                                      _model_tool_result(name, result, content)))
+                if coding_mode and name == 'page_check' and result.get('error_code') == 'browser_startup_failed':
+                    stop_reason = 'browser_verification_blocked'
+                    break
                 if (route.get('fast_path') == 'literal_arithmetic'
                         and name == 'calculator' and result.get('ok') is True):
                     literal_calculator_result = result.get('result')
@@ -2105,6 +2135,8 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
                 internal_message_ids.add(id(screenshot_message))
                 page_screenshot_ids.add(id(screenshot_message))
             phase_timings["tool_wall_seconds"] += time.monotonic() - tools_started
+            if stop_reason == 'browser_verification_blocked':
+                break
             if semantic_failure_limit_hit:
                 failed_tool, error_code, failed_target = semantic_failure_limit_hit
                 if (coding_mode and error_code == 'duplicate_read' and not tool_loop_recovery_used
@@ -2209,7 +2241,7 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
             comparison = (weather_comparison(weather_results)
                           if compare_weather and not weather_failed
                           and not (required_tools - called_tools)
-                          and not re.search(r"\bhour(?:ly)?\b|почас|по час", instruction, re.I)
+                          and not any('hourly' in result.get('forecast', {}) for result in weather_results)
                           else None)
             if comparison:
                 final_answer = comparison
@@ -2245,7 +2277,10 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
                     stop_reason = 'coding_incomplete'
                 status = ('Files already changed remain saved: ' + ', '.join(sorted(workspace_changes)) + '.'
                           if workspace_changes else 'No files were created or modified in this attempt.')
-                final_answer = 'The coding task stopped before a final answer. ' + status + ' Retry is available.'
+                if stop_reason == 'browser_verification_blocked':
+                    final_answer = 'Browser verification blocked because Chromium could not start. ' + status
+                else:
+                    final_answer = 'The coding task stopped before a final answer. ' + status + ' Retry is available.'
                 messages.append({'role': 'assistant', 'content': final_answer})
                 printer.content(final_answer)
                 printer.finish()
@@ -2343,7 +2378,9 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
                      workspace_status=('incomplete' if not entry['success'] else
                                        'changed' if workspace_changes else 'inspected'))
         if not entry['success']:
-            if pending_site_checks:
+            if stop_reason == 'browser_verification_blocked':
+                entry['error'] = 'Browser verification blocked because Chromium could not start.'
+            elif pending_site_checks:
                 pending = []
                 for site in sorted(pending_site_checks):
                     widths = missing_viewports(site)
@@ -2502,6 +2539,8 @@ def run_chat(args) -> None:
     pending_images = load_cli_images(args.image)
     chat_id = new_chat_id() if args.chat == _NEW_CHAT else args.chat
     chat = load_chat(chat_id, args.model or MODEL_NAME)
+    if chat.get('dialogue'):
+        raise RuntimeError('Open LLM dialogue transcripts in the web app.')
     chat_model = args.model or chat.get("model") or MODEL_NAME
     summary_model = args.summary_model or chat_model
     if not args.no_auto_compact:

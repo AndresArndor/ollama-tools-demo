@@ -68,8 +68,41 @@ class ContextTests(unittest.TestCase):
         self.assertIn('source_url', summary['forecast'])
 
     def test_hourly_request_retains_hourly_data(self):
-        summary = compact_weather(forecast('A'), 'hourly weather tomorrow')
+        summary = compact_weather(forecast('A'), 'How will temperatures change tomorrow?', detail='hourly')
         self.assertIn('hourly', summary['forecast'])
+
+    def test_weather_detail_comes_from_the_tool_argument(self):
+        raw = forecast('A')
+        raw['watch_delivery'] = {'error': 'Could not connect'}
+        daily = compact_weather(raw, 'hourly weather', detail='daily')
+        self.assertNotIn('hourly', daily['forecast'])
+        self.assertEqual(daily['watch_delivery'], raw['watch_delivery'])
+        self.assertIn('hourly', raw['forecast'])
+
+    def test_bip_forecast_is_compacted_before_answer_generation(self):
+        from tools import watch_weather
+
+        raw = forecast('A')
+        raw['watch_delivery'] = {'status': 'sent', 'display_confirmed': False}
+        for detail in ('daily', 'hourly'):
+            with self.subTest(detail=detail):
+                call = {'message': {'role': 'assistant', 'content': '', 'tool_calls': [{
+                    'function': {'name': 'watch_weather', 'arguments': {'detail': detail}},
+                }]}}
+                final = {'message': {'role': 'assistant', 'content': 'Forecast ready.'}}
+                tool = unittest.mock.Mock(return_value=raw)
+                with patch.object(main, 'DiagnosticLog'), \
+                     patch.object(main, 'load_tools', return_value=([watch_weather.SCHEMA],
+                                  {'watch_weather': tool})), \
+                     patch.object(main, '_ollama_chat', side_effect=[call, final]) as model:
+                    main.run('Update weather on my watch', 'test', router_disabled=True,
+                             log_enabled=False, console_output=False)
+                tool.assert_called_once_with(detail=detail)
+                payload = model.call_args.args[1]
+                evidence = next(json.loads(message['content']) for message in payload['messages']
+                                if message['role'] == 'tool')
+                self.assertEqual('hourly' in evidence['forecast'], detail == 'hourly')
+                self.assertEqual(evidence['watch_delivery'], raw['watch_delivery'])
 
     def test_current_request_preserves_current_observations(self):
         summary = compact_weather(forecast('A'), 'current weather')

@@ -371,6 +371,21 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(result['stop_reason'], 'page_check_failed')
         self.assertEqual(result['pending_site_checks'], ['demo'])
 
+    def test_browser_startup_failure_stops_without_another_model_call(self):
+        def check(site, **kwargs):
+            return {'ok': False, 'site': site, 'path': 'index.html', 'page_exists': True,
+                    'error_code': 'browser_startup_failed', 'message': 'Sandboxing failed'}
+
+        result = self.model_run([
+            self.call('workspace_files', operation='create', path='sites/demo/index.html',
+                      content='<h1>Demo</h1>'),
+            self.call('page_check', site='demo'),
+        ], check)
+        self.assertFalse(result['success'])
+        self.assertEqual(result['stop_reason'], 'browser_verification_blocked')
+        self.assertIn('Browser verification blocked', result['error'])
+        self.assertEqual(result['workspace_files_changed'], ['sites/demo/index.html'])
+
     def test_behavior_change_needs_interaction_and_assertion(self):
         def check(site, path='index.html', actions=None, **kwargs):
             return {'ok': True, 'site': site, 'path': path, 'viewport_width': 1024,

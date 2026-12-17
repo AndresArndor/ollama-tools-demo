@@ -9,6 +9,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from watch_notifications import bip_config
+
 TOOLS_DIR = Path(__file__).parent / "tools"
 
 
@@ -62,6 +64,8 @@ def load_tools(*, diagnostics: bool = True, coding_mode: bool = False):
     schemas, dispatch = _load_tools_cached(diagnostics)
     coding_tools = {'workspace_files', 'page_check'}
     names = coding_tools if coding_mode else set(dispatch) - coding_tools
+    if not bip_config():
+        names -= {'watch_alarm', 'watch_heart_rate', 'watch_weather'}
     return ([deepcopy(s) for s in schemas if s['function']['name'] in names],
             {name: execute for name, execute in dispatch.items() if name in names})
 

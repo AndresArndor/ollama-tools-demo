@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -12,6 +13,10 @@ import web_app
 class WebApiTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
+        device_env = patch.dict(os.environ, {'OLLAMA_DEVICE_DB': str(Path(self.directory.name) / 'devices.sqlite3'),
+                                            'OLLAMA_BIP_ADDRESS': '', 'OLLAMA_BIP_KEY_FILE': ''})
+        device_env.start()
+        self.addCleanup(device_env.stop)
         self.chat_dir_patch = patch.object(chat_store, "CHAT_DIR", Path(self.directory.name))
         self.chat_dir_patch.start()
         self.capabilities_patch = patch.object(web_app.main, 'get_model_capabilities',

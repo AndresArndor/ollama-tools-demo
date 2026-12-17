@@ -2,6 +2,7 @@ import json
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from requests import HTTPError
 import main
 from context_runtime import ACTIVE_CONTEXT, ContextControl
 from tools.workspace_files import SCHEMA as WORKSPACE_SCHEMA
@@ -151,6 +152,40 @@ class RepetitionTests(unittest.TestCase):
             with self.assertRaises(main.OllamaError):
                 main._ollama_chat(Mock(),payload,20)
             self.assertEqual(call.call_count,2)
+
+    def test_http_500_tool_parse_error_uses_existing_protocol_retry(self):
+        payload = {'model': 'test', 'tools': [WORKSPACE_SCHEMA], 'options': {'num_ctx': 8192},
+                   'messages': [{'role': 'user', 'content': 'Fix app.py'},
+                                {'role': 'tool', 'content': '{"path":"app.py"}'}]}
+        reply = '{"name":"workspace_files","arguments":{"operation":"read","path":"app.py"}}'
+        for detail, should_retry in (('error parsing tool call: raw=private reasoning', True),
+                                     ('model runner exited', False)):
+            with self.subTest(detail=detail):
+                error = Mock(status_code=500, headers={}, reason='Internal Server Error',
+                             text=json.dumps({'error': detail}))
+                error.raise_for_status.side_effect = HTTPError('HTTP 500')
+                success = Mock(status_code=200, headers={}, reason='OK')
+                success.iter_lines.return_value = [json.dumps(
+                    {'message': {'content': reply}, 'done': True, 'done_reason': 'stop'})]
+                session = Mock()
+                session.post.side_effect = [error, success]
+                diagnostic = Mock()
+                diagnostic.capture_ollama_service_log.return_value = ''
+                if should_retry:
+                    result = main._ollama_chat(session, payload, 20, diagnostic=diagnostic)
+                    self.assertEqual(result['message']['content'], reply)
+                    retry = session.post.call_args.kwargs['json']
+                    self.assertNotIn('tools', retry)
+                    self.assertEqual(retry['messages'][:-1], payload['messages'])
+                    self.assertEqual(session.post.call_count, 2)
+                else:
+                    with self.assertRaisesRegex(main.OllamaError, 'HTTP 500'):
+                        main._ollama_chat(session, payload, 20, diagnostic=diagnostic)
+                    self.assertEqual(session.post.call_count, 1)
+                http_error = next(call.args[1] for call in diagnostic.event.call_args_list
+                                  if call.args[0] == 'ollama_http_error')
+                self.assertEqual(http_error['response_body'], error.text)
+                error.close.assert_called_once()
 
     def test_image_recovery_once_preserves_image_and_clears_partial_output(self):
         payload={'model':'test','think':True,'messages':[{'role':'user','images':['photo'],'content':'Read it'}],

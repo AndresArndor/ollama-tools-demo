@@ -206,6 +206,18 @@ class BenchmarkSuiteTests(unittest.TestCase):
                 for call in client.chat.call_args_list:
                     self.assertEqual(attachment_capability(call.args[0][0]['images'][0]), kind)
 
+    def test_math_solution_lists_allow_spaces_but_require_all_distinct_roots(self):
+        cases = tuple(case for case in suites.REASONING if case[0].startswith('hard-math-'))
+        client = Mock(cancel=threading.Event())
+        answers = [expected.replace(',', ', ') for _, _, expected in cases]
+        answers[-1] = answers[-1].rsplit(',', 1)[0] + ', 75'
+        client.chat.side_effect = [{'content': json.dumps({'answer': answer})} for answer in answers]
+        with patch.dict(suites.QUALITY_CASES, reasoning=cases):
+            result = suites.run_quality('reasoning', client, Mock())
+        self.assertEqual(result['total'], 7)
+        self.assertEqual(result['passed'], 6)
+        self.assertFalse(result['cases'][-1]['correct'])
+
     def test_suite_runs_speed_first_and_skips_unavailable_capabilities(self):
         calls = []
         config = {'models': ['text', 'multimedia'], 'context_tokens': 4096, 'tokens': 64, 'repeats': 3}
@@ -253,7 +265,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
         speed.assert_not_called()
         self.assertEqual(report['comparisons']['fixture']['speed']['status'], 'skipped')
         self.assertEqual([v['count'] for v in report['comparisons']['fixture'].values() if 'count' in v],
-                         [4, 12, 12, 32, 3, 8, 7, 4, 2])
+                         [11, 12, 12, 32, 3, 8, 7, 10, 2])
 
     def test_new_only_snapshot_retains_past_speed_and_voice_without_rewriting_reports(self):
         with tempfile.TemporaryDirectory() as directory:

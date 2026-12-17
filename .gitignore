@@ -18,10 +18,18 @@ htmlcov/
 *.p12
 *.keystore
 weather_location.json
+.aws/
 
 # Private chat/runtime data
 chats/
 .telegram/
+.codex-attachments/
+*.sqlite3
+*.sqlite3-*
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
 debug.log
 debug_traces/
 history.log
@@ -46,3 +54,6 @@ web/static/downloads/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local Codex work notes
+/work_notes_for_codex/

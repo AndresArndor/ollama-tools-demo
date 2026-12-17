@@ -36,6 +36,13 @@ THINKING_REPLIES = (
     'Let me work through that…',
     'I’m thinking it through…',
 )
+COMMANDS = (
+    ('start', 'Show the command list'),
+    ('help', 'Show help and examples'),
+    ('reset', 'Clear conversation memory'),
+)
+TASK_COMMAND = ('task', 'Schedule, list, or cancel tasks')
+
 LOGGER = logging.getLogger('ollama.telegram')
 
 
@@ -103,7 +110,7 @@ def validate_settings(body, previous):
     for key, maximum in (('model', 200), ('instructions', 4000)):
         if not isinstance(settings[key], str) or len(settings[key]) > maximum:
             raise ValueError(f'{key} must contain at most {maximum} characters.')
-    for key, low, high in (('idle_minutes', 1, 1440), ('max_output_tokens', 32, 2048)):
+    for key, low, high in (('idle_minutes', 1, 1440), ('max_output_tokens', 32, 12288)):
         if type(settings[key]) is not int or not low <= settings[key] <= high:
             raise ValueError(f'{key} must be between {low} and {high}.')
     temperature = settings['temperature']
@@ -146,17 +153,20 @@ def split_reply(text):
 
 
 class TelegramBot:
-    def __init__(self, path: Path, generate, reserve, release, *, tasks=None, task_interpreter=None):
+    def __init__(self, path: Path, generate, reserve, release, *, tasks=None, task_interpreter=None, on_generated=None):
         self.path = path
         self._schema_lock = threading.Lock()
         self._schema_ready = False
         self._claims_lock = threading.Lock()
         self._claimed_chats = set()
+        self._command_token = None
+        self._command_retry_at = 0
         self.generate = generate
         self.reserve = reserve
         self.release = release
         self.tasks = tasks
         self.task_interpreter = task_interpreter
+        self.on_generated = on_generated
         self.wake = threading.Event()
         self.poll_wake = threading.Event()
         self.thread = None
@@ -183,7 +193,8 @@ class TelegramBot:
                                 CREATE TABLE IF NOT EXISTS sessions (chat INTEGER PRIMARY KEY, seen REAL, history TEXT);
                                 CREATE TABLE IF NOT EXISTS inbox (
                                     id INTEGER PRIMARY KEY, chat INTEGER, sender INTEGER, text TEXT, arrived REAL,
-                                    state TEXT DEFAULT 'pending', reply TEXT, part INTEGER DEFAULT 0, media TEXT
+                                    state TEXT DEFAULT 'pending', reply TEXT, part INTEGER DEFAULT 0,
+                                    media TEXT, reply_context TEXT
                                 );
                                 CREATE TABLE IF NOT EXISTS usage_activity (
                                     sender INTEGER PRIMARY KEY, last_seen REAL NOT NULL
@@ -193,11 +204,13 @@ class TelegramBot:
                                 );
                                 CREATE INDEX IF NOT EXISTS usage_connections_time ON usage_connections(connected_at);
                             """)
-                            if not any(column['name'] == 'media' for column in db.execute('PRAGMA table_info(inbox)')):
-                                db.execute('BEGIN IMMEDIATE')
-                                if not any(column['name'] == 'media' for column in db.execute('PRAGMA table_info(inbox)')):
-                                    db.execute('ALTER TABLE inbox ADD COLUMN media TEXT')
-                                db.commit()
+                            db.execute('BEGIN IMMEDIATE')
+                            columns = {column['name'] for column in db.execute('PRAGMA table_info(inbox)')}
+                            if 'media' not in columns:
+                                db.execute('ALTER TABLE inbox ADD COLUMN media TEXT')
+                            if 'reply_context' not in columns:
+                                db.execute('ALTER TABLE inbox ADD COLUMN reply_context TEXT')
+                            db.commit()
                             self._schema_ready = True
                 db.execute('PRAGMA secure_delete=ON')
                 yield db
@@ -315,18 +328,23 @@ class TelegramBot:
                 chat, sender = message.get('chat', {}), message.get('from', {})
                 text = message.get('text', '').strip()
                 media = message_media(message)
+                reply_context = None
                 if media:
                     text = (message.get('caption') or '').strip()
-                elif current['model_mode'] == 'dynamic' and text and not text.startswith('/'):
+                elif text and not text.startswith('/'):
                     original = message.get('reply_to_message') or {}
                     if original.get('chat', {}).get('id') == chat.get('id'):
-                        media = message_media(original)
+                        if current['model_mode'] == 'dynamic':
+                            media = message_media(original)
+                        if original.get('text'):
+                            quote = (message.get('quote') or {}).get('text')
+                            reply_context = (quote or original['text']).strip()[:4096] or None
                 if (chat.get('type') == 'private' and isinstance(chat.get('id'), int)
                         and isinstance(sender.get('id'), int) and not sender.get('is_bot')
                         and (text or media) and self.allowed(current, sender['id'])):
-                    inserted = db.execute('INSERT OR IGNORE INTO inbox (id, chat, sender, text, arrived, media) VALUES (?, ?, ?, ?, ?, ?)',
+                    inserted = db.execute('INSERT OR IGNORE INTO inbox (id, chat, sender, text, arrived, media, reply_context) VALUES (?, ?, ?, ?, ?, ?, ?)',
                                (identifier, chat['id'], sender['id'], text[:4096], message.get('date', time.time()),
-                                json.dumps(media) if media else None))
+                                json.dumps(media) if media else None, reply_context))
                     if inserted.rowcount:
                         self.record_activity(db, sender['id'], seen, current['idle_minutes'])
                         if self.tasks is not None and (media or (not text.startswith('/') and not standalone_trigger(text))):
@@ -422,6 +440,7 @@ class TelegramBot:
         text = item['text']
         media = json.loads(item['media']) if item['media'] else None
         reset = not media and text == '/reset'
+        success = False
         if task_input is None and not media and self.tasks is not None and is_command(text):
             task_input = text
         if task_input is not None:
@@ -447,7 +466,11 @@ class TelegramBot:
         elif reset:
             reply = 'Conversation cleared.'
         elif not media and text in ('/start', '/help'):
-            reply = 'Send text, a photo, an audio clip, or a short video to chat. Use /reset to clear this conversation or /task to schedule an action.'
+            commands = COMMANDS + (TASK_COMMAND,) if self.tasks is not None else COMMANDS
+            command_list = '\n'.join(f'/{name} — {description}' for name, description in commands)
+            reply = 'Send text, a photo, an audio clip, or a short video to chat.\n\n' + command_list
+            if self.tasks is not None:
+                reply += '\n\nUse /task list to see pending tasks or /task cancel ID to cancel one.'
         elif item['state'] == 'running':
             reply = FAILURE_REPLY
             log_telegram('generation_interrupted', update_id=item['id'])
@@ -478,16 +501,48 @@ class TelegramBot:
                     log_event('thinking_notice_failed', error_type=type(exc).__name__,
                               http_status=getattr(exc, 'http_status', None))
 
-            success = False
+            progress_message_id = None
+
+            def on_audio_progress(completed, total):
+                nonlocal progress_message_id
+                def timestamp(seconds):
+                    minutes, seconds = divmod(round(seconds), 60)
+                    return f'{minutes}:{seconds:02d}'
+
+                try:
+                    latest = self.settings()
+                    if (latest['token'] != token or not latest['enabled']
+                            or not self.allowed(latest, item['sender'])):
+                        return
+                    progress = f'{timestamp(completed)} of {timestamp(total)} have been transcribed'
+                    if progress_message_id is None:
+                        message = telegram_call(token, 'sendMessage', chat_id=item['chat'], text=progress,
+                                                request_timeout=(2, 3))
+                        progress_message_id = message['message_id']
+                    else:
+                        telegram_call(token, 'editMessageText', chat_id=item['chat'], text=progress,
+                                      message_id=progress_message_id, request_timeout=(2, 3))
+                except (TelegramError, sqlite3.Error, OSError, KeyError, TypeError) as exc:
+                    log_event('audio_progress_failed', error_type=type(exc).__name__,
+                              http_status=getattr(exc, 'http_status', None))
+
             try:
                 media_kwargs = {'media': media} if media else {}
-                reply = self.generate(current, history, text, on_thinking=on_thinking, log_event=log_event,
+                if media and media['kind'] == 'audio':
+                    media_kwargs['on_audio_progress'] = on_audio_progress
+                request = text
+                if item['reply_context']:
+                    quoted_text = json.dumps(item['reply_context'], ensure_ascii=False)
+                    request = f'Telegram message being replied to (quoted context): {quoted_text}\n\nNew message:\n{text}'
+                reply = self.generate(current, history, request, on_thinking=on_thinking, log_event=log_event,
                                       **media_kwargs).strip()
                 if not reply:
                     raise TelegramError('Empty model reply.', code='empty_reply')
             except TelegramMediaError as exc:
                 reply = str(exc)
-                log_event('media_rejected', media_kind=media['kind'], code=exc.code)
+                log_event('media_rejected', media_kind=media['kind'], code=exc.code,
+                          stage=exc.stage, error_type=exc.error_type, http_status=exc.http_status,
+                          elapsed_ms=round((time.monotonic() - started) * 1000))
             except Exception as exc:
                 code = getattr(exc, 'code', None)
                 context_error = isinstance(exc, TelegramError) and code in (
@@ -501,7 +556,7 @@ class TelegramBot:
                           elapsed_ms=round((time.monotonic() - started) * 1000))
             if success:
                 description = {'audio': '[Audio attachment]', 'vision': '[Photo attachment]', 'video': '[Video attachment]'}
-                user_text = f"{description[media['kind']]} {text}".strip() if media else text
+                user_text = f"{description[media['kind']]} {request}".strip() if media else request
                 history = (history + [{'role': 'user', 'content': user_text},
                                       {'role': 'assistant', 'content': reply}])[-12:]
         with self.database() as db:
@@ -513,8 +568,10 @@ class TelegramBot:
             elif history:
                 db.execute('INSERT OR REPLACE INTO sessions VALUES (?, ?, ?)',
                            (item['chat'], time.time(), json.dumps(history)))
-            db.execute("UPDATE inbox SET state='reply', reply=?, text='', arrived=?, media=NULL WHERE id=?",
+            db.execute("UPDATE inbox SET state='reply', reply=?, text='', arrived=?, media=NULL, reply_context=NULL WHERE id=?",
                        (reply, time.time(), item['id']))
+        if success and self.on_generated:
+            self.on_generated()
         if reset:
             log_telegram('conversation_reset', update_id=item['id'])
 
@@ -584,6 +641,19 @@ class TelegramBot:
         if not settings['enabled']:
             self.poll_error = False
             return 30
+        token = settings['token']
+        if self._command_token != token and time.monotonic() >= self._command_retry_at:
+            commands = COMMANDS + (TASK_COMMAND,) if self.tasks is not None else COMMANDS
+            try:
+                telegram_call(token, 'setMyCommands', scope={'type': 'all_private_chats'},
+                              commands=[{'command': name, 'description': description}
+                                        for name, description in commands], request_timeout=(2, 3))
+            except TelegramError as exc:
+                self._command_retry_at = time.monotonic() + 60
+                log_telegram('command_registration_failed', code=exc.code, http_status=exc.http_status)
+            else:
+                self._command_token = token
+                log_telegram('commands_registered')
         slots = INBOX_CAPACITY - size
         if slots <= 0:
             return 2

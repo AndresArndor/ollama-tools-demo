@@ -48,8 +48,9 @@ need a browser refresh, not a backend restart. Document-only changes need neithe
 - `tool_routing.py`: structured tool routing before answer generation; uses the
   actual available schemas. Raw JSON completion avoids problematic chat thinking
   templates. Ambiguous routed results get structured selection or clarification.
-- `tool_loader.py`, `tools/`: tool discovery and six current tools: calculator,
-  datetime, project directory/file reading, weather and Wikipedia.
+- `tool_loader.py`, `tools/`: tool discovery for calculator, date/time, ham-radio
+  reference, project directory/file reading, weather, Wikipedia, and the
+  coding workspace and page checks.
 - `summary_memory.py`: bounded raw schema-constrained `/api/generate` summaries,
   avoiding chat thinking templates; original turns are never rewritten.
 - `chat_store.py`: atomic JSON persistence, stable chat IDs, prompt context,
@@ -75,6 +76,9 @@ need a browser refresh, not a backend restart. Document-only changes need neithe
 - `ollama_benchmark.py`, `benchmark_ollama.py`: coordinated CPU/GPU comparisons
   and CLI client; JSON reports in `benchmark_results/`. Benchmarks reserve model
   access, verify placement, and restore automatic GPU selection.
+- `benchmark_suites.py`, `benchmark_coding.py`: versioned quality fixtures,
+  per-case checkpoints, live benchmark output, and text-only grading of coding
+  responses. Benchmark code never executes model-generated snippets.
 - `debug_log.py`: independent per-request diagnostic logs.
 - `tests/`: Python unittest regression suite.
 - `android/`: native Android WebView client, editable server/token settings,
@@ -93,7 +97,7 @@ OLLAMA_DEBUG_LOG=/tmp/ollama-agent-tests/debug.log .venv/bin/python -m unittest 
 node --check web/static/app.js
 ```
 
-The latest full verification passed 169 Python tests (2026-11-10); Android
+Verification for commit `c9664f3` ran 426 Python tests with 6 skipped. Android
 URL/bootstrap host checks are separate. Treat that as
 historical evidence, not a substitute for verifying new changes. Isolate tests
 from real chats and diagnostic files. Mock inference/title/routing calls in unit

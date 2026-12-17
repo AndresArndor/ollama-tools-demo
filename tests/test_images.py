@@ -4,6 +4,7 @@ import json
 import socket
 import unittest
 import wave
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
@@ -270,6 +271,32 @@ class VisionEngineTests(unittest.TestCase):
 class ImageApiTests(unittest.TestCase):
     setUp = test_web.WebApiTests.setUp
     tearDown = test_web.WebApiTests.tearDown
+
+    def test_face_comparison_auth_and_result_without_saving_a_chat(self):
+        endpoint = '/api/images/compare-faces'
+        body = {'photos': [raw_image()['data']] * 2}
+        with patch('face_compare.FaceComparison.available', return_value=True), \
+             patch('face_compare.subprocess.run', return_value=Mock(stdout='{"similarity": 0.75}')) as worker:
+            self.assertEqual(self.client.post(endpoint, json=body).status_code, 401)
+            worker.assert_not_called()
+            response = self.client.post(endpoint, headers=self.headers, json=body)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json(), {'similarity': 0.75})
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            worker.assert_called_once()
+            self.assertEqual(list(Path(self.directory.name).glob('*.json')), [])
+
+    def test_face_comparison_reports_invalid_images_and_face_counts(self):
+        endpoint = '/api/images/compare-faces'
+        with patch('face_compare.FaceComparison.available', return_value=True), \
+             patch('face_compare.subprocess.run', return_value=Mock(stdout='{"photo": 2, "faces": "multiple"}')) as worker:
+            for photos in ([], [raw_image()['data'], 'bad']):
+                self.assertEqual(self.client.post(endpoint, headers=self.headers, json={'photos': photos}).status_code, 400)
+            worker.assert_not_called()
+            photos = [raw_image()['data']] * 2
+            response = self.client.post(endpoint, headers=self.headers, json={'photos': photos})
+            self.assertEqual(response.status_code, 422)
+            self.assertIn('Photo 2: More than one face', response.get_json()['error'])
 
     def test_upload_auth_validation_and_oversized_requests(self):
         self.assertEqual(self.client.post('/api/images', json=raw_image()).status_code, 401)

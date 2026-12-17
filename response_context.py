@@ -114,7 +114,81 @@ def render_current_weather(results: list[dict]) -> tuple[str, bool]:
     return '\n'.join(lines), complete
 
 
-def prepare_weather_arguments(arguments: dict, instruction: str) -> dict:
+_WEATHER_PLACE_REFERENCE = re.compile(
+    r"\b(?:there|that (?:city|town|place|location)|same (?:city|town|place|location)|"
+    r"там|туда|(?:тот|того|том|этот|этого|этом|тому)\s+(?:город\w*|мест\w*))\b", re.I)
+_WEATHER_PLACE_CLAUSE = re.compile(
+    r"\b(?:in|for|at|near|в|во|для|по)\s+([^?!;]+)", re.I)
+_WEATHER_TOKEN = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+
+def _weather_place_tokens(text):
+    return _WEATHER_TOKEN.findall(text.casefold().replace('ё', 'е'))
+
+
+def _weather_place_matches(location, text):
+    expected = _weather_place_tokens(location)
+    observed = _weather_place_tokens(text)
+    if not expected:
+        return False
+
+    def same_place_word(left, right):
+        if left == right:
+            return True
+        # Russian place names often differ only in their case ending.
+        if not all(re.fullmatch(r'[а-я]+', word) for word in (left, right)):
+            return False
+        endings = r'(?:ами|ями|ому|ему|ого|его|ой|ый|ий|ая|яя|ом|ем|у|ю|а|я|е|ы|и|о)$'
+        stem = re.sub(endings, '', left)
+        return len(stem) >= 4 and stem == re.sub(endings, '', right)
+
+    return any(all(same_place_word(left, right) for left, right in zip(expected, observed[i:]))
+               for i in range(len(observed) - len(expected) + 1))
+
+
+def _ground_weather_location(arguments, instruction, prior):
+    location = str(arguments.get('location') or '').strip()
+    if location and _weather_place_matches(location, instruction):
+        return
+    if _WEATHER_PLACE_REFERENCE.search(instruction):
+        for message in reversed(prior):
+            if message.get('role') != 'user':
+                continue
+            places = current_weather_locations(str(message.get('content') or ''))
+            if places:
+                if len(places) == 1:
+                    arguments['location'] = places[0]
+                    return
+                break
+        raise ValueError('Which city should I use for the weather forecast?')
+    places = current_weather_locations(instruction)
+    if len(places) == 1 and places[0].casefold() not in {'my area', 'my city', 'моем городе', 'нашем городе'}:
+        arguments['location'] = places[0]
+        return
+    clauses = []
+    for match in _WEATHER_PLACE_CLAUSE.finditer(instruction):
+        phrase = re.split(
+            r'\s+(?:on today|today|tomorrow|tonight|right now|now|на сегодня|на завтра|'
+            r'сегодня|завтра|сейчас|and (?:send|show|give)|и (?:пришли|отправь|покажи))\b',
+            match[1], maxsplit=1, flags=re.I,
+        )[0].strip(' ,.')
+        words = _weather_place_tokens(phrase)
+        if words and words[0] not in {
+            'the', 'my', 'our', 'a', 'an', 'today', 'tomorrow', 'tonight', 'now', 'this', 'next',
+            'часах', 'часов', 'часам', 'моем', 'моих', 'моего', 'меня', 'нас',
+            'сегодня', 'завтра', 'ближайшие', 'неделю', 'этом', 'следующие',
+        }:
+            clauses.append(phrase)
+    if len(clauses) == 1 and re.fullmatch(r"[^\W\d_]+(?:[ ,.’'()-]+[^\W\d_]+)*\)?", clauses[0]):
+        if not re.search(r'\b(?:and|or|и|или)\b', clauses[0], re.I):
+            arguments['location'] = clauses[0]
+            return
+    if clauses:
+        raise ValueError('Which city should I use for the weather forecast?')
+    arguments.pop('location', None)
+
+
+def prepare_weather_arguments(arguments: dict, instruction: str, prior=()) -> dict:
     arguments = dict(arguments)
     if 'latitude' in arguments or 'longitude' in arguments:
         number = r'[+-]?\d+(?:\.\d+)?'
@@ -128,6 +202,8 @@ def prepare_weather_arguments(arguments: dict, instruction: str) -> dict:
             arguments.pop('longitude', None)
             if not str(arguments.get('location') or '').strip():
                 raise ValueError('Weather coordinates must appear in the user request, or provide a place name.')
+    if 'latitude' not in arguments:
+        _ground_weather_location(arguments, instruction, prior)
     if re.search(r'\btomorrow\b|завтра', instruction, re.I):
         arguments['days'] = max(2, arguments.get('days', 3))
     return arguments
@@ -154,12 +230,15 @@ def weather_partial(results: list[dict]) -> str:
     return '\n\n'.join(lines)
 
 
-def compact_weather(result: dict, instruction: str) -> dict:
+def compact_weather(result: dict, instruction: str, *, detail="daily") -> dict:
     """Keep daily evidence; detailed hourly data remains in the diagnostic log."""
     if not result.get('ok') or not isinstance(result.get('forecast'), dict):
         return result
     result = deepcopy(result)
     forecast = result['forecast']
+    if detail != 'hourly':
+        for key in ('hourly', 'hourly_sampling_note', 'output_compaction_note'):
+            forecast.pop(key, None)
     target = weather_target(result, instruction)
     tomorrow = bool(re.search(r'\btomorrow\b|завтра', instruction, re.I))
     if target:
@@ -182,12 +261,8 @@ def compact_weather(result: dict, instruction: str) -> dict:
         result.update(ok=False, error_code='missing_forecast_date',
                       message='Cannot resolve tomorrow in the forecast local timezone.')
         return result
-    if not re.search(r'\bhour(?:ly)?\b|почас|по час', instruction, re.I):
-        forecast.pop('hourly', None)
     if tomorrow:
         forecast.pop('current', None)
-    forecast.pop('hourly_sampling_note', None)
-    forecast.pop('output_compaction_note', None)
     location = result.get('location', {})
     location.pop('alternatives', None)
     result['location_is_approximate'] = bool(location.get('approximate', False))
@@ -196,7 +271,7 @@ def compact_weather(result: dict, instruction: str) -> dict:
         result['limitations'] += ' Location is approximate.'
     result.pop('resolution_failures', None)
     result.pop('provider_failures', None)
-    result['detail_note'] = 'Daily summary for synthesis; full tool output retained in diagnostics.'
+    result['detail_note'] = 'Full tool output retained in diagnostics.'
     return result
 
 

@@ -32,10 +32,15 @@ Unsent drafts are not guaranteed to survive page reload or process termination.
 
 ## Features and handling
 
-- Existing chat UI, history, live output, retry/copy, context meter and dashboard.
+- Shared chat UI with history, live output, retry/copy, the context meter, and both
+  Computer load and Benchmarks views. Refresh or reconnect to pick up server-side
+  interface updates.
+- On the touch keyboard, Enter adds a line and **Send** submits the message.
 - Android document picker follows the web attachment control for images, audio,
   or video. Image selection supports multiple files. The picker uses no broad
   storage permission, and cancelling it sends no attachment.
+- To send a voice recording from the APK, record it in another app and attach the
+  file in a chat with an audio-capable model.
 - Image previews and pasted image URLs use the existing web UI.
 - Native support for JavaScript confirmations/prompts used by chat creation and
   deletion. External HTTP/HTTPS links open in another app.
