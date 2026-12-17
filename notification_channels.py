@@ -1,6 +1,7 @@
 """Notification destinations shared by monitoring modules."""
+import json
 import requests
-from telegram_bot import telegram_call, TelegramError, telegram_http
+from telegram_bot import telegram_call, TelegramError, telegram_http, split_reply
 from watch_notifications import deliver_watch_notification
 
 
@@ -11,8 +12,9 @@ class NotificationChannels:
         self.handlers = {'telegram': self.telegram, 'watch': self.watch}
 
     def targets(self):
-        settings = self.bot.settings()
-        return {'telegram': settings['allowed_users'], 'watches': [
+        settings, contacts = self.bot.notification_targets()
+        return {'telegram': [contact['id'] for contact in contacts], 'telegram_contacts': contacts,
+                'telegram_enabled': settings['enabled'], 'watches': [
             {'id': watch['id'], 'name': watch['name']} for watch in self.registry.list('watch')]}
 
     def validate(self, destinations):
@@ -35,21 +37,55 @@ class NotificationChannels:
                 result.append(item)
         return result
 
-    def send(self, destinations, text, image=None):
+    def send(self, destinations, text, image=None, *, video=None):
         results = []
         for target in destinations:
             try:
-                self.handlers[target['channel']](target['recipient'], text, image)
-                status = 'sent'
+                handler = self.handlers[target['channel']]
+                status = (handler(target['recipient'], text, image, video=video) if video
+                          else handler(target['recipient'], text, image)) or 'sent'
             except (ValueError, RuntimeError, OSError, KeyError, TelegramError):
                 status = 'failed or unavailable'
             results.append({**target, 'status': status})
         return results
 
-    def telegram(self, recipient, text, image):
-        settings = self.bot.settings()
-        if not settings['enabled'] or recipient not in settings['allowed_users']:
+    def telegram(self, recipient, text, image, video=None):
+        settings, contacts = self.bot.notification_targets()
+        if not settings['enabled'] or type(recipient) is not int or not any(
+                contact['id'] == recipient for contact in contacts):
             raise ValueError('Telegram recipient is unavailable.')
+        if image and video:
+            caption = text.encode('utf-16-le', errors='replace')[:2048].decode('utf-16-le', errors='ignore')
+            media = [
+                {'type': 'photo', 'media': 'attach://photo', 'caption': caption},
+                {'type': 'video', 'media': 'attach://video', 'supports_streaming': True},
+            ]
+            try:
+                response = telegram_http().post(
+                    f"https://api.telegram.org/bot{settings['token']}/sendMediaGroup",
+                    data={'chat_id': recipient, 'media': json.dumps(media, ensure_ascii=False)},
+                    files={'photo': ('camera.jpg', image, 'image/jpeg'),
+                           'video': ('camera.mp4', video, 'video/mp4')},
+                    timeout=(4, 120), allow_redirects=False)
+                if response.ok and response.json().get('ok'):
+                    try:
+                        for part in split_reply(text[len(caption):]):
+                            current, eligible = self.bot.notification_targets()
+                            if (not current['enabled'] or current['token'] != settings['token']
+                                    or not any(contact['id'] == recipient for contact in eligible)):
+                                return 'media sent; description incomplete'
+                            telegram_call(settings['token'], 'sendMessage', chat_id=recipient, text=part)
+                    except TelegramError:
+                        return 'media sent; description incomplete'
+                    return
+                # A definite invalid-media response means the album was rejected.
+                # Preserve the image alert if Telegram cannot accept the video.
+                if response.status_code == 400:
+                    self.telegram(recipient, text, image)
+                    return 'photo sent; video failed'
+            except (requests.RequestException, ValueError):
+                pass
+            raise RuntimeError('Telegram could not deliver the photo and video.')
         if image:
             try:
                 response = telegram_http().post(
@@ -64,7 +100,7 @@ class NotificationChannels:
             raise RuntimeError('Telegram could not deliver photo.')
         telegram_call(settings['token'], 'sendMessage', chat_id=recipient, text=text[:4096])
 
-    def watch(self, recipient, text, image):
+    def watch(self, recipient, text, image, video=None):
         watch = self.registry.get('watch', recipient)
         if not watch:
             raise ValueError('Watch was removed.')

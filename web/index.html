@@ -242,7 +242,7 @@
   <dialog id="cameras-dialog" class="telegram-dialog device-dialog" aria-labelledby="cameras-heading">
     <h2 id="cameras-heading">Cameras</h2>
     <p id="cameras-status" role="status"></p>
-    <div class="device-actions"><button id="camera-add" type="button" class="primary">+ Add camera</button><button id="camera-refresh" type="button">Refresh</button><button id="cameras-close" type="button">Close</button></div>
+    <div class="device-actions"><button id="camera-add" type="button" class="primary">+ Add camera</button><button id="camera-prompts-open" type="button">Saved prompts</button><button id="camera-refresh" type="button">Refresh</button><button id="cameras-close" type="button">Close</button></div>
     <div id="camera-list" class="device-list"></div>
     <form id="camera-form" hidden>
       <h3 id="camera-form-title">Add camera</h3>
@@ -257,24 +257,113 @@
         <label>Password <input id="camera-password" type="password" autocomplete="new-password"></label>
         <label id="camera-path-field" hidden>RTSP stream path <input id="camera-path" placeholder="/live/channel0"></label>
         <label>Vision model <select id="camera-model"></select></label>
-        <label>Analysis prompt <textarea id="camera-prompt" rows="4" maxlength="8000" placeholder="Describe the event that should trigger a notification."></textarea></label>
+        <div class="camera-rule-editor">
+          <h3>Analysis rules</h3>
+          <label>Rule <select id="camera-rule-select"></select></label>
+          <div class="device-actions"><button id="camera-rule-add" type="button">+ Add rule</button><button id="camera-rule-remove" type="button" class="danger">Remove rule</button></div>
+          <label>Rule name <input id="camera-rule-name" maxlength="100" required></label>
+          <label class="telegram-enabled"><input id="camera-rule-enabled" type="checkbox"> Enable this rule</label>
+        <label>Load saved prompt <select id="camera-prompt-template"><option value="">Custom prompt</option></select></label>
+        <label>Analysis prompt <textarea id="camera-prompt" rows="4" maxlength="8000" placeholder="Describe what the image analysis should report."></textarea></label>
+        <div class="device-actions"><button id="camera-prompt-save-as" type="button">Save as new prompt</button><button id="camera-prompt-manage" type="button">Manage saved prompts</button></div>
+        <fieldset class="camera-notification-builder">
+          <legend>Notification condition</legend>
+          <label>Send notifications <select id="camera-notification-mode">
+            <option value="conditions">When conditions match</option>
+            <option value="always">Always</option>
+            <option value="prompt">From analysis prompt (legacy)</option>
+          </select></label>
+          <div id="camera-condition-builder">
+            <label>Combine conditions <select id="camera-condition-join"><option value="all">All (AND)</option><option value="any">Any (OR)</option></select></label>
+            <div id="camera-conditions"></div>
+            <button id="camera-condition-add" type="button">+ Add condition</button>
+            <small>For changes, the first observation establishes the baseline. Unclear evidence does not match a condition.</small>
+          </div>
+        </fieldset>
+        <label for="camera-output-tokens">Output token limit <output id="camera-output-tokens-value" for="camera-output-tokens">256</output>
+          <input id="camera-output-tokens" type="range" min="128" max="2048" step="64" value="256">
+          <small>Maximum generated tokens per analysis. Higher limits allow more detail and may take longer.</small>
+        </label>
         <div class="device-grid">
           <label>Trigger <select id="camera-trigger"><option value="motion">Motion detection</option><option value="periodic">Periodic analysis</option><option value="manual">Manual only</option></select></label>
           <label>Capture interval (seconds) <input id="camera-interval" type="number" min="5" max="3600" required></label>
           <label>Notification cooldown (seconds) <input id="camera-cooldown" type="number" min="5" max="86400" required></label>
         </div>
-        <fieldset><legend>Motion zones (optional)</legend><div id="camera-zones"></div><button id="camera-zone-add" type="button">+ Add zone</button><small>Coordinates are percentages of the image, from top left to bottom right.</small></fieldset>
-        <fieldset><legend>Notification recipients</legend><div id="camera-recipients" class="device-recipients"></div></fieldset>
-        <label class="telegram-enabled"><input id="camera-enabled" type="checkbox"> Enable monitoring</label>
+        <label id="camera-record-video-field" class="telegram-enabled" hidden><input id="camera-record-video" type="checkbox"> Record video on motion</label>
+        <label id="camera-video-duration-field" hidden>Video duration <select id="camera-video-duration">
+          <option value="5">5 seconds</option><option value="15">15 seconds</option><option value="60">1 minute</option>
+        </select></label>
+        <label id="camera-record-audio-field" class="telegram-enabled" hidden><input id="camera-record-audio" type="checkbox"> Record audio</label>
+        </div>
+        <fieldset><legend>Motion zones (shared by motion rules)</legend><div id="camera-zones"></div><button id="camera-zone-add" type="button">+ Add zone</button><small>Coordinates are percentages of the image, from top left to bottom right.</small></fieldset>
+        <fieldset><legend>Notification recipients</legend><div id="camera-recipients" class="device-recipients"></div><button id="camera-recipients-refresh" type="button">Refresh recipients</button></fieldset>
       </fieldset>
       <div class="device-actions"><button type="submit" class="primary">Save camera</button><button id="camera-cancel" type="button">Cancel</button></div>
     </form>
     <section id="camera-inspect" hidden>
       <h3 id="camera-inspect-title"></h3>
+      <label>Test analysis rule <select id="camera-test-rule"></select></label>
+      <p id="camera-queue-status" role="status"></p>
       <div class="device-actions"><button id="camera-snapshot" type="button">Capture snapshot / test connection</button><button id="camera-analyze" type="button">Test AI analysis</button><button id="camera-events-refresh" type="button">Refresh history</button></div>
       <img id="camera-preview" class="camera-preview" alt="Camera snapshot" hidden>
-      <h3>Event history</h3><div id="camera-events" class="device-list"></div>
+      <p id="camera-test-result" role="status"></p>
+      <div class="camera-events-heading"><h3>Event history</h3><button id="camera-events-select" type="button" aria-pressed="false">Select</button></div>
+      <div id="camera-events-selection" class="history-selection" hidden>
+        <label><input id="camera-events-select-all" type="checkbox"> Select all</label>
+        <span id="camera-events-selected-count" aria-live="polite">0 selected</span>
+        <button id="camera-events-delete-selected" type="button" class="danger" disabled>Delete selected</button>
+        <button id="camera-events-delete-all" type="button" class="danger">Delete all</button>
+      </div>
+      <p id="camera-events-status" role="status"></p>
+      <div id="camera-events" class="device-list"></div>
     </section>
+  </dialog>
+  <dialog id="camera-photo-dialog" class="telegram-dialog camera-photo-dialog" aria-labelledby="camera-photo-heading">
+    <div class="camera-photo-header"><h2 id="camera-photo-heading">Camera photo</h2><button id="camera-photo-close" type="button">Close</button></div>
+    <div class="camera-photo-toolbar">
+      <div class="camera-photo-controls" role="group" aria-label="Event navigation">
+        <button id="camera-photo-previous" type="button" title="Previous photo (newer event)">‹ Newer</button>
+        <output id="camera-photo-position" aria-live="polite"></output>
+        <button id="camera-photo-next" type="button" title="Next photo (older event)">Older ›</button>
+      </div>
+      <div id="camera-media-controls" class="camera-photo-controls" role="group" aria-label="Event media" hidden>
+        <button id="camera-media-photo" type="button" aria-pressed="true">Photo</button>
+        <button id="camera-media-video" type="button" aria-pressed="false">Video</button>
+      </div>
+      <div id="camera-photo-zoom-controls" class="camera-photo-controls" role="group" aria-label="Photo zoom controls">
+        <button id="camera-photo-zoom-out" type="button" aria-label="Zoom out">−</button>
+        <output id="camera-photo-zoom-value" aria-live="polite">Fit</output>
+        <button id="camera-photo-zoom-in" type="button" aria-label="Zoom in">+</button>
+        <button id="camera-photo-fit" type="button">Fit</button>
+        <button id="camera-photo-actual" type="button" title="Actual image pixels">100%</button>
+      </div>
+    </div>
+    <p id="camera-photo-status" role="status"></p>
+    <div class="camera-photo-content">
+      <div id="camera-photo-viewport" class="camera-photo-viewport" tabindex="0" aria-label="Camera photo">
+        <div class="camera-photo-stage"><img id="camera-photo-image" alt="Saved camera photograph" hidden></div>
+      </div>
+      <div id="camera-video-viewport" class="camera-video-viewport" hidden>
+        <video id="camera-event-video" controls playsinline preload="metadata" aria-label="Saved motion video"></video>
+      </div>
+      <section id="camera-photo-details" class="camera-photo-details" aria-label="Event details" tabindex="0">
+        <h3>Description</h3>
+        <p id="camera-photo-description"></p>
+        <dl id="camera-photo-metadata"></dl>
+      </section>
+    </div>
+  </dialog>
+  <dialog id="camera-prompts-dialog" class="telegram-dialog device-dialog" aria-labelledby="camera-prompts-heading">
+    <h2 id="camera-prompts-heading">Saved camera prompts</h2>
+    <p id="camera-prompts-status" role="status"></p>
+    <div class="device-actions"><button id="camera-prompt-add" class="primary" type="button">+ Add prompt</button><button id="camera-prompts-close" type="button">Close</button></div>
+    <div id="camera-prompts-list" class="device-list"></div>
+    <form id="camera-prompt-form" hidden>
+      <h3 id="camera-prompt-form-title">Add prompt</h3>
+      <label>Name <input id="camera-prompt-name" maxlength="100" required placeholder="e.g. Cat litter boxes"></label>
+      <label>Prompt <textarea id="camera-prompt-text" rows="6" maxlength="8000" required></textarea></label>
+      <div class="device-actions"><button class="primary" type="submit">Save prompt</button><button id="camera-prompt-cancel" type="button">Cancel</button></div>
+    </form>
   </dialog>
   <dialog id="watches-dialog" class="telegram-dialog device-dialog" aria-labelledby="watches-heading">
     <h2 id="watches-heading">Smart Watches</h2>

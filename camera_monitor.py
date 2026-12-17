@@ -3,10 +3,14 @@ import base64
 import io
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import threading
 import time
+import uuid
+from collections import deque
+from concurrent.futures import Future
 from urllib.parse import quote, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
@@ -24,6 +28,108 @@ class CameraBusy(RuntimeError):
 DEFAULT_CAMERA = dict(name='', type='onvif', host='', port=8000, username='admin', password='',
                       stream_path='/live/channel0', model='', prompt='', enabled=False,
                       trigger='motion', interval=15, cooldown=120, destinations=[], zones=[])
+
+
+DEFAULT_OUTPUT_TOKENS = 256
+RULE_DEFAULTS = dict(name='Analysis', prompt='', trigger='motion', interval=15, cooldown=120,
+                     enabled=True, output_tokens=DEFAULT_OUTPUT_TOKENS, notification_mode='prompt',
+                     condition_join='all', conditions=[], record_video=False, video_duration=15, record_audio=False)
+MAX_CAMERA_RULES = 16
+MAX_NOTIFICATION_CONDITIONS = 8
+MAX_PENDING_ANALYSES = 64
+MOTION_VIDEO_DURATIONS = (5, 15, 60)
+MAX_VIDEO_BYTES = 8 * 1024 * 1024
+MAX_ACTIVE_RECORDINGS = 4
+
+
+def camera_rules(camera):
+    """Expose existing single-prompt configurations as a stable first rule."""
+    if 'rules' in camera:
+        return [{**RULE_DEFAULTS, **rule} for rule in camera['rules']]
+    return [{'id': 'default', **RULE_DEFAULTS,
+             **{key: camera[key] for key in ('prompt', 'trigger', 'interval', 'cooldown') if key in camera}}]
+
+
+def validate_rules(body, previous, settings):
+    if 'rules' in body:
+        rules = body['rules']
+    elif 'rules' in previous:
+        rules = [dict(rule) for rule in previous['rules']]
+        if rules:
+            rules[0].update({key: settings[key] for key in ('prompt', 'trigger', 'interval', 'cooldown') if key in body})
+    else:
+        rules = camera_rules(settings)
+    if not isinstance(rules, list) or not 1 <= len(rules) <= MAX_CAMERA_RULES:
+        raise ValueError(f'Add between 1 and {MAX_CAMERA_RULES} camera analysis rules.')
+    result, identifiers = [], set()
+    existing = {rule['id']: rule for rule in camera_rules(previous)} if previous else {}
+    for source in rules:
+        if not isinstance(source, dict):
+            raise ValueError('Invalid camera analysis rule.')
+        identifier = source.get('id') or uuid.uuid4().hex
+        if not isinstance(identifier, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', identifier) or identifier in identifiers:
+            raise ValueError('Invalid or duplicate analysis rule ID.')
+        identifiers.add(identifier)
+        rule = {key: source.get(key, default) for key, default in RULE_DEFAULTS.items()}
+        for key in ('notification_mode', 'condition_join', 'conditions', 'record_video', 'video_duration', 'record_audio'):
+            if key not in source and identifier in existing:
+                rule[key] = existing[identifier][key]
+        if not isinstance(rule['name'], str) or not 1 <= len(rule['name'].strip()) <= 100:
+            raise ValueError('Enter an analysis rule name of up to 100 characters.')
+        rule['name'] = rule['name'].strip()
+        if not isinstance(rule['prompt'], str) or len(rule['prompt']) > 8000:
+            raise ValueError('Invalid analysis prompt.')
+        if rule['trigger'] not in ('manual', 'motion', 'periodic') or type(rule['enabled']) is not bool:
+            raise ValueError('Choose a valid analysis trigger and enabled state.')
+        if type(rule['record_video']) is not bool:
+            raise ValueError('Choose a valid motion video recording setting.')
+        if type(rule['record_audio']) is not bool:
+            raise ValueError('Choose a valid audio recording setting.')
+        if type(rule['video_duration']) is not int or rule['video_duration'] not in MOTION_VIDEO_DURATIONS:
+            raise ValueError('Choose a video duration of 5, 15 or 60 seconds.')
+        if rule['trigger'] != 'motion':
+            rule['record_video'] = False
+        if not rule['record_video']:
+            rule['record_audio'] = False
+        for key, lo, hi in (('interval', 5, 3600), ('cooldown', 5, 86400)):
+            if type(rule[key]) is not int or not lo <= rule[key] <= hi:
+                raise ValueError(f'{key} must be between {lo} and {hi}.')
+        if type(rule['output_tokens']) is not int or not 128 <= rule['output_tokens'] <= 2048 or rule['output_tokens'] % 64:
+            raise ValueError('Output tokens must be between 128 and 2048 in steps of 64.')
+        if rule['notification_mode'] not in ('prompt', 'conditions', 'always'):
+            raise ValueError('Choose a notification mode.')
+        if rule['condition_join'] not in ('all', 'any'):
+            raise ValueError('Choose how to combine notification conditions.')
+        conditions = rule['conditions']
+        if not isinstance(conditions, list) or len(conditions) > MAX_NOTIFICATION_CONDITIONS:
+            raise ValueError('Use up to eight notification conditions.')
+        normalized = []
+        for condition in conditions:
+            if (not isinstance(condition, dict) or condition.get('operator') not in ('present', 'absent', 'changed')
+                    or not isinstance(condition.get('prompt'), str) or len(condition['prompt']) > 500):
+                raise ValueError('Invalid notification condition.')
+            if condition['prompt'].strip():
+                normalized.append({'operator': condition['operator'], 'prompt': condition['prompt'].strip()})
+            elif rule['notification_mode'] == 'conditions':
+                raise ValueError('Enter text for every notification condition.')
+        if rule['notification_mode'] == 'conditions' and not normalized:
+            raise ValueError('Add at least one notification condition.')
+        rule['conditions'] = normalized
+        if settings['enabled'] and rule['enabled'] and (not settings['model'] or not rule['prompt'].strip()):
+            raise ValueError('Choose a vision model and enter a prompt for every enabled analysis rule.')
+        result.append({'id': identifier, **rule})
+    return result
+
+
+def analysis_settings(camera, rule):
+    # Camera identity, connection, model, recipients and zones are shared. A
+    # change to a different rule must not invalidate an analysis already queued.
+    settings = {key: value for key, value in camera.items() if key != 'rules'}
+    settings.update({key: rule[key] for key in ('prompt', 'trigger', 'interval', 'cooldown')})
+    settings.update({key: rule.get(key, RULE_DEFAULTS[key]) for key in
+                     ('output_tokens', 'notification_mode', 'condition_join', 'conditions', 'record_video', 'video_duration', 'record_audio')})
+    settings.update(rule_id=rule['id'], rule_name=rule['name'], rule_enabled=rule['enabled'])
+    return settings
 
 
 def validate_camera(body, previous, channels):
@@ -55,8 +161,9 @@ def validate_camera(body, previous, channels):
             raise ValueError(f'{key} must be between {lo} and {hi}.')
     if not result['stream_path'].startswith('/') or any(c.isspace() for c in result['stream_path']):
         raise ValueError('Enter an RTSP path beginning with /.')
-    if result['enabled'] and (not result['model'] or not result['prompt'].strip()):
-        raise ValueError('Choose a vision model and prompt before enabling monitoring.')
+    result['rules'] = validate_rules(body, previous, result)
+    # Preserve the original single-rule fields for older clients.
+    result.update({key: result['rules'][0][key] for key in ('prompt', 'trigger', 'interval', 'cooldown')})
     result['destinations'] = channels.validate(result['destinations'])
     zones = result['zones']
     if not isinstance(zones, list) or len(zones) > 8:
@@ -74,7 +181,7 @@ def validate_camera(body, previous, channels):
 
 def public_camera(camera):
     return {**{key: value for key, value in camera.items() if key != 'password'},
-            'password_saved': bool(camera.get('password'))}
+            'password_saved': bool(camera.get('password')), 'rules': camera_rules(camera)}
 
 
 def onvif_stream(camera):
@@ -133,9 +240,13 @@ def checked_stream(camera, url):
     return urlunsplit(('rtsp', host, parts.path, parts.query, ''))
 
 
+def camera_stream(camera):
+    return (onvif_stream(camera) if camera['type'] == 'onvif' else checked_stream(camera,
+            f"rtsp://{camera['host']}:{camera['port']}{camera['stream_path']}"))
+
+
 def capture(camera):
-    url = (onvif_stream(camera) if camera['type'] == 'onvif' else checked_stream(camera,
-           f"rtsp://{camera['host']}:{camera['port']}{camera['stream_path']}"))
+    url = camera_stream(camera)
     try:
         result = subprocess.run(['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error',
                                  '-rtsp_transport', 'tcp', '-i', url, '-an', '-frames:v', '1',
@@ -146,6 +257,39 @@ def capture(camera):
         return base64.b64decode(attachment['data'])
     except (OSError, subprocess.SubprocessError, ValueError):
         raise RuntimeError('Could not capture a frame from the camera stream.') from None
+
+
+def record_motion_video(camera):
+    """Record a browser-compatible clip in memory, without a named file on disk."""
+    url = camera_stream(camera)
+    duration = camera.get('video_duration', RULE_DEFAULTS['video_duration'])
+    # Allow a full minute at the configured two-megabit peak bitrate, including
+    # encoding/container overhead. Keep the existing limit for shorter clips.
+    max_bytes = max(MAX_VIDEO_BYTES, duration * 300_000 + 2 * 1024 * 1024)
+    audio_options = (['-map', '0:a:0?', '-c:a', 'aac', '-b:a', '96k', '-af', 'asetpts=PTS-STARTPTS']
+                     if camera.get('record_audio', False) else ['-an'])
+    try:
+        # A seekable anonymous RAM file lets FFmpeg finalize a regular MP4 with
+        # its index at the beginning, which supports browser and Telegram playback.
+        with os.fdopen(os.memfd_create('camera-motion', os.MFD_CLOEXEC), 'w+b') as output:
+            fd = output.fileno()
+            subprocess.run(['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error',
+                            '-rtsp_transport', 'tcp', '-timeout', '8000000', '-i', url,
+                            '-map', '0:v:0', *audio_options, '-t', str(duration),
+                            '-vf', "setpts=PTS-STARTPTS,scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15",
+                            '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '2',
+                            '-pix_fmt', 'yuv420p', '-crf', '25', '-maxrate', '2000k',
+                            '-bufsize', '2000k', '-movflags', '+faststart',
+                            '-fs', str(max_bytes), '-f', 'mp4', '-y', f'/proc/self/fd/{fd}'],
+                           pass_fds=(fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=duration + 25, check=True)
+            output.seek(0)
+            video = output.read(max_bytes + 1)
+            if len(video) < 1024 or len(video) > max_bytes:
+                raise ValueError('Invalid recorded clip size')
+            return video
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        raise RuntimeError('Could not record the camera video.') from None
 
 
 def motion_image(jpeg):
@@ -171,103 +315,282 @@ class CameraMonitor:
         self.registry, self.channels, self.analyze, self.logger = registry, channels, analyze, logger
         self.lock = threading.Lock()
         self.states = {}
-        self.pending = set()
+        self.manual = deque()
+        self.jobs = deque()
+        self.inflight = set()
+        self.active = None
+        self.active_status = ''
         self.wake = threading.Event()
+        self.job_ready = threading.Event()
         self.thread = None
+        self.previous = {}
+        self.due = {}
+        self.cooldown = {}
+        self.rule_settings = {}
+        self.recordings = {}
 
     def status(self, identifier):
         with self.lock:
+            pending = [key for key in self.inflight if key[0] == identifier and key != self.active]
+            current = self.active and self.active[0] == identifier
             state = self.states.get(identifier, {})
-            return {'status': state.get('status', 'Idle'), 'busy': state.get('busy', False)}
+            status = self.active_status if current else ('Analysis queued' if pending else state.get('status', 'Idle'))
+            return {'status': status, 'busy': bool(current or pending or state.get('capturing') or self.recordings.get(identifier)),
+                    'recording': bool(self.recordings.get(identifier)),
+                    'queued': len(pending), 'testing': bool((current and self.active[2]) or any(key[2] for key in pending)),
+                    'active_rule': self.active[1] if current else None, 'active_test': bool(current and self.active[2]),
+                    'test_rules': [key[1] for key in self.inflight if key[0] == identifier and key[2]]}
 
     def update(self, identifier, **values):
         with self.lock:
             self.states.setdefault(identifier, {}).update(values)
 
-    def queue(self, identifier):
+    def queue(self, identifier, rule_id='default'):
+        key = (identifier, rule_id, True)
         with self.lock:
-            if self.states.get(identifier, {}).get('busy') or identifier in self.pending:
-                raise CameraBusy('An analysis is already pending.')
-            self.pending.add(identifier)
-            self.states.setdefault(identifier, {}).update(status='Waiting for analysis', busy=True)
+            if key in self.inflight:
+                raise CameraBusy('A test for this analysis rule is already queued.')
+            if len(self.inflight) >= MAX_PENDING_ANALYSES:
+                raise CameraBusy('The camera analysis queue is full.')
+            self.inflight.add(key)
+            self.manual.append(key)
         self.wake.set()
 
     def start(self):
         if self.thread is None:
-            self.thread = threading.Thread(target=self.run, daemon=True, name='camera-monitor')
+            self.thread = threading.Thread(target=self.run, daemon=True, name='camera-capture')
             self.thread.start()
+            threading.Thread(target=self.process, daemon=True, name='camera-analysis').start()
+
+    def record_error(self, key, settings, error, jpeg=None, captured_at=None):
+        message = str(error) if type(error) is RuntimeError else 'Camera operation failed.'
+        self.registry.add_event(key[0], {'error': message, 'delivery': [], 'test': key[2],
+            'rule_id': key[1], 'rule_name': settings['rule_name'], 'captured_at': captured_at or time.time()}, jpeg)
+        self.update(key[0], status=message)
+
+    def release(self, key):
+        with self.lock:
+            self.inflight.discard(key)
+            if self.active == key:
+                self.active = None
+            self.active_status = '' if self.active is None else self.active_status
+
+    def record_clip(self, camera, future):
+        try:
+            future.set_result(record_motion_video(camera))
+        except Exception:
+            future.set_exception(RuntimeError('Could not record the camera video.'))
+        finally:
+            with self.lock:
+                identifier = camera['id']
+                count = self.recordings[identifier] - 1
+                if count:
+                    self.recordings[identifier] = count
+                else:
+                    del self.recordings[identifier]
+
+    def enqueue_frame(self, key, settings, jpeg, zones, captured_at, recording=None):
+        with self.lock:
+            if not key[2]:
+                if key in self.inflight:
+                    return True  # One outstanding automatic job per rule.
+                if len(self.inflight) >= MAX_PENDING_ANALYSES:
+                    return False
+                self.inflight.add(key)
+            clip = None
+            if not key[2] and settings['trigger'] == 'motion' and settings.get('record_video'):
+                clip = recording if recording is not None else Future()
+                if not clip.running() and not clip.done():
+                    if sum(self.recordings.values()) >= MAX_ACTIVE_RECORDINGS:
+                        clip.set_exception(RuntimeError('Video recording capacity is busy.'))
+                    else:
+                        clip.set_running_or_notify_cancel()
+                        identifier = key[0]
+                        self.recordings[identifier] = self.recordings.get(identifier, 0) + 1
+                        try:
+                            threading.Thread(target=self.record_clip, args=(settings, clip),
+                                             daemon=True, name='camera-video').start()
+                        except RuntimeError:
+                            self.recordings[identifier] -= 1
+                            if not self.recordings[identifier]:
+                                del self.recordings[identifier]
+                            clip.set_exception(RuntimeError('Could not start camera video recording.'))
+            self.jobs.append((key, settings, jpeg, zones, captured_at, clip))
+        self.job_ready.set()
+        return True
+
+    def sample_once(self):
+        cameras = self.registry.list('camera')
+        with self.lock:
+            manual = list(self.manual)
+            self.manual.clear()
+        rules = {(camera['id'], rule['id']): analysis_settings(camera, rule)
+                 for camera in cameras for rule in camera_rules(camera)}
+        for key in list(self.rule_settings):
+            if rules.get(key) != self.rule_settings[key]:
+                self.previous.pop(key, None)
+                self.due.pop(key, None)
+                with self.lock:
+                    self.cooldown.pop(key, None)
+        self.rule_settings = rules
+        for key in manual[:]:
+            if key[:2] not in rules:
+                self.release(key)
+                manual.remove(key)
+        for camera in cameras:
+            identifier = camera['id']
+            now = time.monotonic()
+            candidates = []
+            for rule in camera_rules(camera):
+                settings = rules[(identifier, rule['id'])]
+                key = (identifier, rule['id'])
+                if (*key, True) in manual:
+                    candidates.append(((*key, True), settings))
+                if not camera['enabled'] or not rule['enabled'] or rule['trigger'] == 'manual':
+                    continue
+                if now < self.due.get(key, 0):
+                    continue
+                with self.lock:
+                    pending = (*key, False) in self.inflight
+                    cooling = now < self.cooldown.get(key, 0)
+                self.due[key] = now + rule['interval']
+                # Motion sampling continues while an earlier event is analyzed,
+                # so its baseline stays current. Periodic rules coalesce missed ticks.
+                if rule['trigger'] == 'motion' or not (pending or cooling):
+                    candidates.append(((*key, False), settings))
+            if not candidates:
+                automatic = camera['enabled'] and any(rule['enabled'] and rule['trigger'] != 'manual' for rule in camera_rules(camera))
+                with self.lock:
+                    if not automatic:
+                        self.states.setdefault(identifier, {}).update(status='Ready' if camera['enabled'] else 'Disabled')
+                    else:
+                        self.states.setdefault(identifier, {'status': 'Watching'})
+                continue
+            self.update(identifier, status='Capturing photo', capturing=True)
+            try:
+                jpeg = capture(camera)
+                captured_at = time.time()
+                frame = motion_image(jpeg)
+                recordings = {}
+                for key, settings in candidates:
+                    moved = []
+                    if not key[2] and settings['trigger'] == 'motion':
+                        before = self.previous.get(key[:2])
+                        self.previous[key[:2]] = frame
+                        if before is not None:
+                            moved = motion_zones(before, frame, settings['zones'])
+                        if not moved:
+                            continue
+                    with self.lock:
+                        cooling = time.monotonic() < self.cooldown.get(key[:2], 0)
+                    if key[2] or not cooling:
+                        recording = None
+                        if not key[2] and settings['trigger'] == 'motion' and settings['record_video']:
+                            recording_options = (settings['video_duration'], settings['record_audio'])
+                            if recording_options not in recordings:
+                                recordings[recording_options] = Future()
+                            recording = recordings[recording_options]
+                        if not self.enqueue_frame(key, settings, jpeg, moved, captured_at, recording):
+                            self.record_error(key, settings, RuntimeError('Camera analysis queue is full.'), jpeg, captured_at)
+                self.update(identifier, status='Watching' if camera['enabled'] else 'Ready')
+            except Exception as exc:
+                for key, settings in candidates:
+                    if key[2]:
+                        self.release(key)
+                    self.record_error(key, settings, exc)
+            finally:
+                self.update(identifier, capturing=False)
 
     def run(self):
-        previous = {}
-        due = {}
-        cooldown = {}
-        pending_frames = {}
         while True:
             try:
-                cameras = self.registry.list('camera')
-                ids = {camera['id'] for camera in cameras}
-                for mapping in (previous, due, cooldown, pending_frames):
-                    for identifier in set(mapping) - ids:
-                        mapping.pop(identifier, None)
-                for camera in cameras:
-                    identifier = camera['id']
-                    with self.lock:
-                        manual = identifier in self.pending
-                        self.pending.discard(identifier)
-                    automatic = camera['enabled'] and camera['trigger'] != 'manual'
-                    waiting_test = identifier in pending_frames and pending_frames[identifier][2]
-                    if not automatic and not manual and not waiting_test:
-                        pending_frames.pop(identifier, None)
-                        previous.pop(identifier, None)
-                        self.update(identifier, status='Disabled' if not camera['enabled'] else 'Ready', busy=False)
-                        continue
-                    now = time.monotonic()
-                    if not manual and identifier not in pending_frames and now < due.get(identifier, 0):
-                        continue
-                    self.update(identifier, status='Capturing / analyzing', busy=True)
-                    jpeg = None
-                    try:
-                        if manual or identifier not in pending_frames:
-                            jpeg = capture(camera)
-                            due[identifier] = now + camera['interval']
-                            frame = motion_image(jpeg)
-                            before = previous.get(identifier)
-                            previous[identifier] = frame
-                            moved = motion_zones(before, frame, camera['zones']) if before is not None else []
-                            if not manual and (now < cooldown.get(identifier, 0) or
-                                    (camera['trigger'] == 'motion' and not moved)):
-                                self.update(identifier, status='Watching', busy=False)
-                                continue
-                            pending_frames[identifier] = (jpeg, moved, manual, camera, time.time())
-                        jpeg, moved, test, saved, captured_at = pending_frames[identifier]
-                        if saved != camera:
-                            pending_frames.pop(identifier, None)
-                            self.update(identifier, status='Settings changed', busy=False)
-                            continue
-                        result = self.analyze(camera, jpeg, moved)
-                        pending_frames.pop(identifier, None)
-                        cooldown[identifier] = time.monotonic() + camera['cooldown']
-                        current = self.registry.get('camera', identifier)
-                        if current != camera:
-                            self.update(identifier, status='Settings changed', busy=False)
-                            continue
-                        deliveries = []
-                        if not test and result['notify'] and camera['enabled']:
-                            deliveries = self.channels.send(camera['destinations'],
-                                f"{camera['name']}: {result['message']}", jpeg)
-                        self.registry.add_event(identifier, {**result, 'delivery': deliveries, 'test': test,
-                                                             'zones': moved, 'captured_at': captured_at}, jpeg)
-                        self.update(identifier, status='Watching' if automatic else 'Analysis complete', busy=False)
-                    except CameraBusy:
-                        self.update(identifier, status='Waiting for Ollama', busy=True)
-                    except Exception as exc:
-                        pending_frames.pop(identifier, None)
-                        due[identifier] = time.monotonic() + camera['interval']
-                        # Exceptions from external tools can contain credentials. Only display known safe errors.
-                        message = str(exc) if type(exc) is RuntimeError else 'Camera operation failed.'
-                        self.registry.add_event(identifier, {'error': message, 'delivery': [], 'test': manual}, jpeg)
-                        self.update(identifier, status=message, busy=False)
+                self.sample_once()
             except Exception:
-                self.logger.warning('Camera monitor could not read settings.')
+                self.logger.warning('Camera capture worker could not read settings.')
             self.wake.wait(2)
             self.wake.clear()
+
+    def current_settings(self, key):
+        camera = self.registry.get('camera', key[0])
+        if camera:
+            rule = next((rule for rule in camera_rules(camera) if rule['id'] == key[1]), None)
+            if rule:
+                return analysis_settings(camera, rule)
+        return None
+
+    def process_next(self):
+        with self.lock:
+            if not self.jobs:
+                return False
+            key, settings, jpeg, zones, captured_at, clip = self.jobs[0]
+            self.active = key
+            self.active_status = f"Analyzing {'test photo' if key[2] else 'photo'} · {settings['rule_name']}"
+        waiting = False
+        try:
+            if self.current_settings(key) != settings:
+                self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg, captured_at)
+            else:
+                analysis = settings
+                if settings['notification_mode'] == 'conditions' and any(
+                        condition['operator'] == 'changed' for condition in settings['conditions']):
+                    previous = next((event for event in self.registry.events(key[0])
+                                     if not event.get('test') and not event.get('error')
+                                     and event.get('rule_id', 'default') == key[1]), None)
+                    observations = []
+                    if previous and previous.get('notification_conditions') == settings['conditions']:
+                        observations = previous.get('condition_results', [])
+                    analysis = {**settings, 'previous_condition_results': observations}
+                result = self.analyze(analysis, jpeg, zones)
+                if self.current_settings(key) == settings:
+                    deliveries = []
+                    video = None
+                    if not key[2] and result['notify'] and settings['enabled'] and settings['rule_enabled']:
+                        if clip is not None:
+                            try:
+                                with self.lock:
+                                    self.active_status = f"Finishing motion recording · {settings['rule_name']}"
+                                video = clip.result()
+                                result['video_duration'] = settings['video_duration']
+                                result['video_audio_requested'] = settings['record_audio']
+                            except RuntimeError as exc:
+                                result['video_error'] = str(exc)
+                        if self.current_settings(key) == settings:
+                            text = f"{settings['name']} · {settings['rule_name']}: {result['message']}"
+                            deliveries = (self.channels.send(settings['destinations'], text, jpeg, video=video)
+                                          if video else self.channels.send(settings['destinations'], text, jpeg))
+                        else:
+                            video = None
+                            self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg, captured_at)
+                            return True
+                    self.registry.add_event(key[0], {**result, 'delivery': deliveries, 'test': key[2],
+                        'rule_id': key[1], 'rule_name': settings['rule_name'], 'zones': zones, 'captured_at': captured_at},
+                        jpeg, video=video)
+                    if not key[2]:
+                        with self.lock:
+                            self.cooldown[key[:2]] = time.monotonic() + settings['cooldown']
+                    self.update(key[0], status='Watching' if settings['enabled'] else 'Analysis complete')
+                else:
+                    self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg, captured_at)
+        except CameraBusy:
+            waiting = True
+            with self.lock:
+                self.active_status = f"{'Test waiting' if key[2] else 'Waiting'} for Ollama · {settings['rule_name']}"
+            return False
+        except Exception as exc:
+            self.record_error(key, settings, exc, jpeg, captured_at)
+        finally:
+            if not waiting:
+                with self.lock:
+                    self.jobs.popleft()
+                self.release(key)
+        return True
+
+    def process(self):
+        while True:
+            try:
+                if self.process_next():
+                    continue
+            except Exception:
+                self.logger.warning('Camera analysis worker could not complete its job.')
+            self.job_ready.wait(2)
+            self.job_ready.clear()

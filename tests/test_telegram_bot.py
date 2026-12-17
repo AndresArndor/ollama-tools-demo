@@ -368,6 +368,26 @@ class TelegramBotTests(unittest.TestCase):
         self.assertEqual(self.drain(1), [(1, '0 After idle')])
         self.assertEqual(self.generate.call_count, 4)
 
+    def test_notification_contacts_follow_current_bot_and_access(self):
+        self.bot.save({'allow_all': True, 'allowed_users': []}, ['model'],
+                      validate_thinking=web_app.validate_thinking)
+        update = self.update(10, 3, 'Hello')
+        update['message']['from'].update(first_name='Alice', username='alice')
+        self.receive(update, self.update(11, 4, 'Hi'), self.update(12, -5, 'Group', kind='group'))
+        settings, contacts = self.bot.notification_targets()
+        self.assertTrue(settings['allow_all'])
+        self.assertEqual({contact['id'] for contact in contacts}, {3, 4})
+        alice = next(contact for contact in contacts if contact['id'] == 3)
+        self.assertEqual((alice['name'], alice['username'], alice['known']), ('Alice', 'alice', True))
+        self.bot.save({'allow_all': False, 'allowed_users': [4, 9]}, ['model'],
+                      validate_thinking=web_app.validate_thinking)
+        _, contacts = self.bot.notification_targets()
+        self.assertEqual([contact['id'] for contact in contacts], [4, 9])
+        self.assertFalse(contacts[1]['known'])
+        self.bot.save({'allow_all': True, 'allowed_users': [], 'token': '98765:abcdefghijklmnopqrstuvwxyz'}, ['model'],
+                      validate_thinking=web_app.validate_thinking)
+        self.assertEqual(self.bot.notification_targets()[1], [])
+
     def test_usage_counts_sessions_and_unique_users_by_local_period(self):
         def receive(at, *updates):
             with patch.object(telegram_bot.time, 'time', return_value=at.timestamp()):

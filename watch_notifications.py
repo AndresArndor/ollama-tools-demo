@@ -51,13 +51,12 @@ def watch_tool(operation, argument=''):
 
 
 def deliver_bip_notification(address, key_path, message):
-    # The original Bip supports short ASCII alerts.
-    message = message.encode('ascii', errors='replace').decode('ascii')[:120]
+    message = message.replace('\0', ' ')[:120]
     with _BIP_LOCK:
         try:
             subprocess.run(
                 ['/usr/bin/python3', str(Path(__file__).resolve()), address, key_path, message],
-                check=True, timeout=12, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=True, timeout=35, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         except (OSError, subprocess.SubprocessError):
             raise RuntimeError('Bip delivery failed. Check the Bluetooth connection.') from None
@@ -128,20 +127,17 @@ def send_bip_alert(address, key_path, message, *, operation="alert"):
         raise RuntimeError('Ubuntu cannot see the paired Bip.')
     device, properties = next((item for item in devices if item[1].get('Connected')), devices[0])
     if not properties.get('Connected'):
-        if operation == 'alert':
-            raise RuntimeError('Bip is disconnected')
         try:
-            dbus.Interface(bus.get_object('org.bluez', device), device_iface).Connect(timeout=8)
+            dbus.Interface(bus.get_object('org.bluez', device), device_iface).Connect(timeout=12)
         except dbus.DBusException:
             pass
 
-    if operation != 'alert':
-        proxy = dbus.Interface(bus.get_object('org.bluez', device), 'org.freedesktop.DBus.Properties')
-        deadline = time.monotonic() + 3
-        while not proxy.Get(device_iface, 'ServicesResolved', timeout=2):
-            if time.monotonic() >= deadline:
-                raise RuntimeError('Ubuntu could not connect to the Bip. Wake the watch and try again.')
-            time.sleep(0.25)
+    proxy = dbus.Interface(bus.get_object('org.bluez', device), 'org.freedesktop.DBus.Properties')
+    deadline = time.monotonic() + 5
+    while not proxy.Get(device_iface, 'ServicesResolved', timeout=2):
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Ubuntu could not connect to the Bip. Wake the watch and try again.')
+        time.sleep(0.25)
 
     def characteristic(uuid):
         path, properties = next((path, obj[char_iface]) for path, obj in manager.GetManagedObjects().items()
@@ -198,7 +194,7 @@ def send_bip_alert(address, key_path, message, *, operation="alert"):
         if operation == 'weather':
             _, weather, _ = characteristic('00000020-0000-3512-2118-0009af100700')
             for record in json.loads(message):
-                for chunk in weather_chunks(bytes.fromhex(record)):
+                for chunk in bip_chunks(bytes.fromhex(record), kind=1):
                     weather.WriteValue(dbus.ByteArray(chunk), {'type': 'command'}, timeout=2)
                     time.sleep(0.15)
             return {'status': 'sent', 'display_confirmed': False}
@@ -217,22 +213,31 @@ def send_bip_alert(address, key_path, message, *, operation="alert"):
             commands = [b'\x15\x01\x00', b'\x15\x02\x00', b'\x15\x02\x01']
             return bip_reply(bus, GLib, dbus, path, measurement, control, commands,
                              'request', decode_pulse, 45)
-        _, alert, alert_properties = characteristic('00002a46-0000-1000-8000-00805f9b34fb')
-        write_type = 'request' if 'write' in alert_properties['Flags'] else 'command'
-        alert.WriteValue(dbus.ByteArray(b'\x05\x01' + message.encode('ascii')),
-                         {'type': write_type}, timeout=2)
+        # Full Huami app notifications carry a sender, body and app name.
+        # The older New Alert characteristic can produce a generic message only.
+        _, notification, _ = characteristic('00000020-0000-3512-2118-0009af100700')
+        for chunk in bip_chunks(bip_notification_payload(message), kind=0):
+            notification.WriteValue(dbus.ByteArray(chunk), {'type': 'command'}, timeout=2)
+            time.sleep(0.05)
     finally:
         auth.StopNotify(timeout=2)
 
 
-def weather_chunks(record):
+def bip_notification_payload(message):
+    # Limit the UTF-8 body without splitting a multibyte character.
+    body = message.replace('\0', ' ')[:120].encode('utf-8', errors='replace')[:210]
+    body = body.decode('utf-8', errors='ignore').encode('utf-8') or b' '
+    return b'\xfa\x01\x0bOllama\x00' + body + b'\x00Ollama\x00'
+
+
+def bip_chunks(record, kind):
     pieces = [record[offset:offset + 17] for offset in range(0, len(record), 17)]
     for index, piece in enumerate(pieces):
         if index == len(pieces) - 1:
             flags = 0x80 if index else 0xc0
         else:
             flags = 0x40 if index else 0
-        yield bytes([0, flags | 1, index]) + piece
+        yield bytes([0, flags | kind, index]) + piece
 
 
 def alarm_target(now, argument):

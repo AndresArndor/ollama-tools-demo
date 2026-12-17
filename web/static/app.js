@@ -1909,7 +1909,7 @@ function thinkingMessage(text='',expanded=true,target=$('messages')) {
   const details=document.createElement('details');details.className='message thinking thinking-disclosure';details.open=expanded;details.dataset.live=expanded?'true':'false';
   const summary=document.createElement('summary');summary.textContent=expanded?'Hide thinking':'Show thinking';
   const content=document.createElement('div');content.className='thinking-content';content.textContent=text;
-  details.append(summary,content);details.addEventListener('toggle',()=>{summary.textContent=details.open?'Hide thinking':'Show thinking';});
+  details.append(summary,content);messageCopyActions(content,'thinking');details.addEventListener('toggle',()=>{summary.textContent=details.open?'Hide thinking':'Show thinking';});
   updateMessages(()=>target.append(details));
   return {details,content};
 }
@@ -1918,7 +1918,31 @@ function fallbackCopy(text) {
   field.style.position='fixed';field.style.left='-9999px';field.setAttribute('aria-hidden','true');
   const focus=document.activeElement;document.body.append(field);field.focus({preventScroll:true});field.select();
   let copied=false;try{copied=document.execCommand('copy');}finally{field.remove();focus?.focus({preventScroll:true});}
-  if(!copied)throw new Error('Automatic copy failed. Select the answer and copy it manually.');
+  if(!copied)throw new Error('Automatic copy failed. Select the text and copy it manually.');
+}
+function copyButton(content,feedback,kind){
+  const copy=document.createElement('button');copy.type='button';copy.className=`${kind}-copy`;copy.textContent='Copy';
+  const label=kind==='user'?'message':kind==='thinking'?'thinking':'answer';
+  copy.setAttribute('aria-label',`Copy ${label}`);
+  copy.onclick=async()=>{
+    const text=content.textContent;if(!text){feedback.textContent=`No ${label} to copy yet.`;return;}
+    try{
+      if(navigator.clipboard?.writeText&&window.isSecureContext){
+        try{await navigator.clipboard.writeText(text);}catch(_){fallbackCopy(text);}
+      }else fallbackCopy(text);
+      feedback.textContent='Copied';
+      setTimeout(()=>{if(feedback.textContent==='Copied')feedback.textContent='';},2000);
+    }catch(err){feedback.textContent=err.message;}
+  };
+  return copy;
+}
+function messageCopyActions(content,kind){
+  const actions=document.createElement('div');actions.className=`${kind}-actions`;
+  const feedback=document.createElement('span');feedback.className='answer-action-feedback';feedback.setAttribute('role','status');
+  const copy=copyButton(content,feedback,kind);
+  if(kind==='user')copy.disabled=!content.textContent;
+  actions.append(copy,feedback);content.parentElement.append(actions);
+  return actions;
 }
 let answerPlayback=null;
 
@@ -1987,22 +2011,12 @@ async function readAnswerAloud(content,button,feedback) {
 
 function answerActions(content,retry,streaming=false) {
   const actions=document.createElement('div');actions.className='answer-actions';
-  const copy=document.createElement('button');copy.type='button';copy.className='answer-copy';copy.textContent='Copy';
   const speak=document.createElement('button');speak.type='button';speak.className='answer-speak';speak.textContent='Read aloud';
   speak.disabled=streaming||!content.textContent.trim();
   speak.hidden=!state.speechAvailable;
   const again=document.createElement('button');again.type='button';again.className='answer-retry';again.textContent='Retry';
   const feedback=document.createElement('span');feedback.className='answer-action-feedback';feedback.setAttribute('role','status');
-  copy.onclick=async()=>{
-    const text=content.textContent;if(!text){feedback.textContent='No answer to copy yet.';return;}
-    try{
-      if(navigator.clipboard?.writeText&&window.isSecureContext){
-        try{await navigator.clipboard.writeText(text);}catch(_){fallbackCopy(text);}
-      }else fallbackCopy(text);
-      feedback.textContent='Copied';
-      setTimeout(()=>{if(feedback.textContent==='Copied')feedback.textContent='';},2000);
-    }catch(err){feedback.textContent=err.message;}
-  };
+  const copy=copyButton(content,feedback,'answer');
   speak.onclick=()=>readAnswerAloud(content,speak,feedback);
   again.onclick=()=>retry();actions.append(copy,speak,again,feedback);content.parentElement.append(actions);
   updateComposer();return {copy,speak,again};
@@ -2067,7 +2081,8 @@ function renderStoredAttempt(group,selected,chat,id,host) {
     if(!response.ok)throw new Error('Saved image is unavailable.');return response.blob();
   });
   const edit=document.createElement('button');edit.type='button';edit.className='user-edit';edit.textContent='Edit';
-  edit.onclick=()=>beginEditing(turn,turnIndex,id);user.parentElement.append(edit);
+  edit.onclick=()=>beginEditing(turn,turnIndex,id);
+  const userActions=messageCopyActions(user,'user');userActions.insertBefore(edit,userActions.lastChild);
   if(turn.thinking)thinkingMessage(turn.thinking,false,host);
   const answer=message('assistant',turn.answer,'Assistant',host);
   answerActions(answer,persistedRetry(turn,turnIndex,id));
@@ -2553,6 +2568,7 @@ async function generateTurn(options) {
   if(consumeDraft)$('prompt').value='';
   const user=message('user',text,options.isEdit?'Edited prompt':retry||options.isRetry?'Retry':'You');
   savedImages(user.parentElement,previews,imageLoader);
+  const userActions=messageCopyActions(user,'user');
   updateComposer();$('model').disabled=true;
   const streamStatus=message('tool',previews.length?'Processing attachments… Waiting for model output.':'Waiting for model output…','Generation status');
   const statusStarted=performance.now();
@@ -2785,7 +2801,7 @@ async function generateTurn(options) {
       if(savedReference&&!user.parentElement.querySelector('.user-edit')){
         const edit=document.createElement('button');edit.type='button';edit.className='user-edit';edit.textContent='Edit';
         edit.onclick=()=>beginEditing({instruction:text,retry_key:savedReference.retry_key,attachments:previews},savedReference.turn_index,chatId);
-        user.parentElement.append(edit);
+        userActions.insertBefore(edit,userActions.lastChild);
       }
     }else if(consumeDraft&&!$('prompt').value)$('prompt').value=draft;
     updateComposer();$('delete-chat').disabled=!state.chat;$('stop').classList.add('hidden');$('stop').disabled=false;
@@ -3025,7 +3041,10 @@ $('telegram-remove').onclick=()=>{
 const cameraDialog = $('cameras-dialog');
 const watchDialog = $('watches-dialog');
 let cameraRecords = [], watchRecords = [], cameraTargets = {}, editingCamera = '', editingWatch = '', inspectedCamera = '';
-let cameraHistoryTimer = null;
+let cameraHistoryTimer = null, cameraHistoryRequest=0;
+let cameraEvents=[], selectingCameraEvents=false, selectedCameraEvents=new Set(), deletingCameraEvents=false;
+const cameraThumbnailCache=new Map();
+let cameraRuleDrafts=[], editingRuleIndex=0, newRuleCounter=0;
 const deviceRequest = (path, method, body={}) => api(path, {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
 function deviceButton(label, action, className='') {
   const button = document.createElement('button');
@@ -3037,8 +3056,11 @@ function deviceRow(name, detail, buttons) {
   const row=document.createElement('div'); row.className='device-row';
   const title=document.createElement('strong'); title.textContent=name;
   const status=document.createElement('small'); status.textContent=detail;
-  const actions=document.createElement('div'); actions.className='device-actions'; actions.append(...buttons);
-  row.append(title,status,actions); return row;
+  row.append(title,status);
+  if(buttons.length){
+    const actions=document.createElement('div'); actions.className='device-actions'; actions.append(...buttons);row.append(actions);
+  }
+  return row;
 }
 async function cameraAction(action) {
   try { await action(); } catch (error) { $('cameras-status').textContent=error.message; }
@@ -3046,20 +3068,103 @@ async function cameraAction(action) {
 async function watchAction(action) {
   try { await action(); } catch (error) { $('watches-status').textContent=error.message; }
 }
+const cameraPromptsDialog=$('camera-prompts-dialog');
+let cameraPrompts=[], editingPrompt='', promptSaveFromCamera=false;
+function refreshPromptSelector(){
+  const select=$('camera-prompt-template'),text=$('camera-prompt').value.trim();
+  const selected=cameraPrompts.find(item=>item.id===select.value && item.prompt===text) || cameraPrompts.find(item=>item.prompt===text);
+  select.replaceChildren(new Option('Custom prompt',''),...cameraPrompts.map(item=>new Option(item.name,item.id)));
+  select.value=selected?.id||'';
+  $('camera-prompt-save-as').disabled=!text;
+}
+async function loadCameraPrompts(){
+  const data=await api('/api/camera-prompts');cameraPrompts=data.prompts;
+  refreshPromptSelector();
+}
+function useCameraPrompt(prompt){
+  $('camera-prompt').value=prompt.prompt;refreshPromptSelector();$('camera-prompt-template').value=prompt.id;
+}
+$('camera-prompt-template').onchange=()=>{
+  const prompt=cameraPrompts.find(item=>item.id===$('camera-prompt-template').value);
+  if(prompt)useCameraPrompt(prompt);
+};
+$('camera-prompt').addEventListener('input',refreshPromptSelector);
+async function promptAction(action){
+  try{await action();}catch(error){$('camera-prompts-status').textContent=error.message;}
+}
+function editSavedPrompt(prompt={},fromCamera=false){
+  editingPrompt=prompt.id||'';promptSaveFromCamera=fromCamera;
+  $('camera-prompt-form-title').textContent=editingPrompt?'Edit prompt':'Add prompt';
+  $('camera-prompt-name').value=prompt.name||'';$('camera-prompt-text').value=prompt.prompt||'';
+  $('camera-prompt-form').hidden=false;$('camera-prompt-name').focus();
+}
+async function refreshSavedPrompts(){
+  await loadCameraPrompts();
+  $('camera-prompts-status').textContent=cameraPrompts.length?`${cameraPrompts.length} saved prompt${cameraPrompts.length===1?'':'s'}`:'No saved prompts yet.';
+  $('camera-prompts-list').replaceChildren(...cameraPrompts.map(prompt=>{
+    const buttons=[];
+    if(!$('camera-form').hidden)buttons.push(deviceButton('Use prompt',()=>{useCameraPrompt(prompt);cameraPromptsDialog.close();}));
+    buttons.push(deviceButton('Edit / rename',()=>editSavedPrompt(prompt)),deviceButton('Delete',()=>promptAction(async()=>{
+      if(!confirm(`Delete saved prompt ${prompt.name}?`))return;
+      await deviceRequest(`/api/camera-prompts/${prompt.id}`,'DELETE');
+      if(editingPrompt===prompt.id){$('camera-prompt-form').hidden=true;editingPrompt='';}
+      await refreshSavedPrompts();
+    }),'danger'));
+    return deviceRow(prompt.name,prompt.prompt,buttons);
+  }));
+}
+async function openSavedPrompts(fromCamera=false){
+  $('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;
+  $('camera-prompts-status').textContent='Loading…';cameraPromptsDialog.showModal();
+  await refreshSavedPrompts();
+  if(fromCamera)editSavedPrompt({prompt:$('camera-prompt').value},true);
+}
+$('camera-prompts-open').onclick=()=>promptAction(openSavedPrompts);
+$('camera-prompt-manage').onclick=()=>promptAction(openSavedPrompts);
+$('camera-prompt-save-as').onclick=()=>promptAction(()=>openSavedPrompts(true));
+$('camera-prompt-add').onclick=()=>editSavedPrompt();
+$('camera-prompt-cancel').onclick=()=>{$('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;};
+$('camera-prompts-close').onclick=()=>cameraPromptsDialog.close();
+cameraPromptsDialog.addEventListener('close',()=>{$('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;});
+$('camera-prompt-form').onsubmit=event=>{
+  event.preventDefault();promptAction(async()=>{
+    const saved=await deviceRequest(editingPrompt?`/api/camera-prompts/${editingPrompt}`:'/api/camera-prompts',editingPrompt?'PUT':'POST',{
+      name:$('camera-prompt-name').value,prompt:$('camera-prompt-text').value});
+    const apply=promptSaveFromCamera;$('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;
+    await refreshSavedPrompts();
+    if(apply){useCameraPrompt(saved);cameraPromptsDialog.close();}
+  });
+};
 async function refreshCameras() {
   const data=await api('/api/cameras'); cameraRecords=data.cameras; cameraTargets=data.targets;
   $('cameras-status').textContent=data.generating?'Camera analysis is running.':`${cameraRecords.length} camera${cameraRecords.length===1?'':'s'}`;
-  $('camera-list').replaceChildren(...cameraRecords.map(camera=>deviceRow(camera.name,
-    `${camera.host}:${camera.port} · ${camera.type.toUpperCase()} · ${camera.enabled?'Enabled':'Disabled'} · ${camera.status}`,[
-      deviceButton('Open',()=>cameraAction(()=>inspectCamera(camera.id))),
-      deviceButton('Edit / rename',()=>cameraAction(()=>editCamera(camera))),
-      deviceButton('Delete',()=>cameraAction(async()=>{
-        if(!confirm(`Delete ${camera.name} and its camera event history?`))return;
-        await deviceRequest(`/api/cameras/${camera.id}`,'DELETE');
-        if(inspectedCamera===camera.id){inspectedCamera='';$('camera-inspect').hidden=true;}
-        if(editingCamera===camera.id){$('camera-form').hidden=true;editingCamera='';}
-        await refreshCameras();
-      }),'danger')])));
+  $('camera-list').replaceChildren(...cameraRecords.map(camera=>{
+    const row=deviceRow(camera.name,
+      `${camera.host}:${camera.port} · ${camera.type.toUpperCase()} · ${camera.rules?.length||1} analysis rule(s) · ${camera.status}${camera.queued?` · ${camera.queued} queued`:''}`,[
+        deviceButton('Open',()=>cameraAction(()=>inspectCamera(camera.id))),
+        deviceButton('Edit / rename',()=>cameraAction(()=>editCamera(camera))),
+        deviceButton('Delete',()=>cameraAction(async()=>{
+          if(!confirm(`Delete ${camera.name} and its camera event history?`))return;
+          await deviceRequest(`/api/cameras/${camera.id}`,'DELETE');
+          if(inspectedCamera===camera.id){inspectedCamera='';resetCameraEvents();$('camera-inspect').hidden=true;}
+          if(editingCamera===camera.id){$('camera-form').hidden=true;editingCamera='';}
+          await refreshCameras();
+        }),'danger')]);
+    const heading=document.createElement('div');heading.className='camera-card-heading';
+    const toggle=deviceButton(`Monitoring ${camera.enabled?'on':'off'}`,()=>cameraAction(async()=>{
+      try{await deviceRequest(`/api/cameras/${camera.id}`,'PUT',{enabled:!camera.enabled});}
+      catch(error){await refreshCameras();throw error;}
+      await refreshCameras();
+      if(inspectedCamera===camera.id)await refreshCameraEvents();
+    }),'camera-monitor-toggle');
+    toggle.setAttribute('role','switch');
+    toggle.setAttribute('aria-label',`Monitoring for ${camera.name}`);
+    toggle.setAttribute('aria-checked',String(camera.enabled));
+    const track=document.createElement('span');track.className='camera-switch-track';track.setAttribute('aria-hidden','true');
+    toggle.append(track);
+    heading.append(row.firstChild,toggle);row.prepend(heading);
+    return row;
+  }));
 }
 function addCameraZone(zone={name:'',rect:[0,0,100,100]}) {
   const row=document.createElement('div'); row.className='camera-zone';
@@ -3072,16 +3177,141 @@ function addCameraZone(zone={name:'',rect:[0,0,100,100]}) {
   });
   row.append(deviceButton('Remove',()=>row.remove()));$('camera-zones').append(row);
 }
+function cameraRules(camera={}){
+  return camera.rules?.length?camera.rules:[{id:'default',name:'Analysis',prompt:camera.prompt||'',trigger:camera.trigger||'motion',interval:camera.interval??15,cooldown:camera.cooldown??120,enabled:true,output_tokens:256,notification_mode:camera.id?'prompt':'conditions',condition_join:'all',conditions:[]}];
+}
+function updateConditionControls(){
+  const conditional=$('camera-notification-mode').value==='conditions';
+  const rows=$('camera-conditions').children;
+  $('camera-condition-builder').hidden=!conditional;
+  $('camera-condition-add').disabled=rows.length>=8;
+  for(const row of rows){
+    row.querySelector('input').required=conditional;
+    row.querySelector('button').disabled=rows.length<=1;
+  }
+}
+function addCameraCondition(condition={operator:'present',prompt:''}){
+  const row=document.createElement('div');row.className='camera-condition-row';
+  const operatorLabel=document.createElement('label');operatorLabel.textContent='Operator';
+  const operator=document.createElement('select');
+  operator.append(new Option('Is present','present'),new Option('Is absent','absent'),new Option('Has changed','changed'));
+  operator.value=condition.operator;operatorLabel.append(operator);
+  const targetLabel=document.createElement('label');targetLabel.textContent='Condition';
+  const target=document.createElement('input');target.type='text';target.maxLength=500;
+  target.placeholder='e.g. a person or the position of a door';target.value=condition.prompt;targetLabel.append(target);
+  const remove=deviceButton('Remove',()=>{row.remove();updateConditionControls();});
+  row.append(operatorLabel,targetLabel,remove);$('camera-conditions').append(row);
+  updateConditionControls();
+}
+function showCameraConditions(rule){
+  $('camera-notification-mode').value=rule.notification_mode||'prompt';
+  $('camera-condition-join').value=rule.condition_join||'all';
+  $('camera-conditions').replaceChildren();
+  for(const condition of rule.conditions||[])addCameraCondition(condition);
+  if($('camera-notification-mode').value==='conditions'&&!$('camera-conditions').children.length)addCameraCondition();
+  updateConditionControls();
+}
+$('camera-condition-add').onclick=()=>{if($('camera-conditions').children.length<8)addCameraCondition();};
+$('camera-notification-mode').onchange=()=>{
+  if($('camera-notification-mode').value==='conditions'&&!$('camera-conditions').children.length)addCameraCondition();
+  updateConditionControls();
+};
+function saveRuleDraft(){
+  const rule=cameraRuleDrafts[editingRuleIndex];if(!rule)return;
+  Object.assign(rule,{name:$('camera-rule-name').value,prompt:$('camera-prompt').value,trigger:$('camera-trigger').value,
+    notification_mode:$('camera-notification-mode').value,condition_join:$('camera-condition-join').value,
+    conditions:Array.from($('camera-conditions').children,row=>({operator:row.querySelector('select').value,prompt:row.querySelector('input').value})),
+    record_video:$('camera-trigger').value==='motion'&&$('camera-record-video').checked,video_duration:Number($('camera-video-duration').value),
+    record_audio:$('camera-trigger').value==='motion'&&$('camera-record-video').checked&&$('camera-record-audio').checked,
+    output_tokens:Number($('camera-output-tokens').value),interval:Number($('camera-interval').value),cooldown:Number($('camera-cooldown').value),enabled:$('camera-rule-enabled').checked});
+}
+function refreshRuleSelector(){
+  const select=$('camera-rule-select');select.replaceChildren(...cameraRuleDrafts.map((rule,index)=>new Option(`${rule.name||`Rule ${index+1}`} · ${rule.trigger}`,String(index))));
+  select.value=String(editingRuleIndex);$('camera-rule-remove').disabled=cameraRuleDrafts.length<=1;$('camera-rule-add').disabled=cameraRuleDrafts.length>=16;
+}
+function syncCameraVideoOption(){
+  const motion=$('camera-trigger').value==='motion';
+  $('camera-record-video-field').hidden=!motion;
+  $('camera-record-video').disabled=!motion;
+  if(!motion)$('camera-record-video').checked=false;
+  const recording=motion&&$('camera-record-video').checked;
+  $('camera-video-duration-field').hidden=!recording;
+  $('camera-video-duration').disabled=!recording;
+  $('camera-record-audio-field').hidden=!recording;
+  $('camera-record-audio').disabled=!recording;
+  if(!recording)$('camera-record-audio').checked=false;
+}
+$('camera-record-video').onchange=syncCameraVideoOption;
+function showRuleDraft(index){
+  editingRuleIndex=index;const rule=cameraRuleDrafts[index];
+  $('camera-rule-name').value=rule.name;$('camera-rule-enabled').checked=rule.enabled;
+  for(const key of ['prompt','trigger','interval','cooldown'])$('camera-'+key).value=rule[key];
+  $('camera-record-video').checked=!!rule.record_video;
+  $('camera-record-audio').checked=!!rule.record_audio;
+  $('camera-video-duration').value=String(rule.video_duration??15);syncCameraVideoOption();
+  $('camera-output-tokens').value=rule.output_tokens??256;
+  $('camera-output-tokens-value').value=$('camera-output-tokens').value;
+  showCameraConditions(rule);refreshRuleSelector();refreshPromptSelector();
+}
+$('camera-output-tokens').oninput=()=>{$('camera-output-tokens-value').value=$('camera-output-tokens').value;};
+$('camera-rule-select').onchange=()=>{const next=Number($('camera-rule-select').value);saveRuleDraft();showRuleDraft(next);};
+$('camera-rule-name').oninput=()=>{saveRuleDraft();refreshRuleSelector();};
+$('camera-trigger').onchange=()=>{syncCameraVideoOption();saveRuleDraft();refreshRuleSelector();};
+$('camera-rule-add').onclick=()=>{
+  if(cameraRuleDrafts.length>=16)return;saveRuleDraft();
+  cameraRuleDrafts.push({id:`rule-${Date.now()}-${++newRuleCounter}`,name:`Analysis ${cameraRuleDrafts.length+1}`,prompt:'',trigger:'periodic',interval:60,cooldown:120,enabled:true,output_tokens:256,notification_mode:'conditions',condition_join:'all',conditions:[]});showRuleDraft(cameraRuleDrafts.length-1);
+};
+$('camera-rule-remove').onclick=()=>{
+  if(cameraRuleDrafts.length<=1)return;cameraRuleDrafts.splice(editingRuleIndex,1);showRuleDraft(Math.min(editingRuleIndex,cameraRuleDrafts.length-1));
+};
+function renderCameraRecipients(destinations){
+  const targets=$('camera-recipients');targets.replaceChildren();
+  const appendGroup=(heading,choices,emptyMessage)=>{
+    const group=document.createElement('div');group.className='camera-recipient-group';
+    const title=document.createElement('strong');title.textContent=heading;group.append(title);
+    if(emptyMessage){
+      const note=document.createElement('small');note.textContent=emptyMessage;group.append(note);
+    }
+    for(const target of choices){
+      const label=document.createElement('label'),input=document.createElement('input');
+      input.type='checkbox';input.dataset.channel=target.channel;input.dataset.recipient=target.recipient;
+      input.checked=destinations.some(item=>item.channel===target.channel&&item.recipient===target.recipient);
+      label.append(input,document.createTextNode(target.label));group.append(label);
+    }
+    targets.append(group);
+  };
+  const telegram=(cameraTargets.telegram||[]).map(id=>{
+    const contact=(cameraTargets.telegram_contacts||[]).find(item=>item.id===id);
+    const name=[contact?.name,contact?.username?`@${contact.username}`:''].filter(Boolean).join(' · ');
+    return {channel:'telegram',recipient:id,label:`${name?name+' · ':''}${id}`};
+  });
+  appendGroup('Telegram bot',telegram,!cameraTargets.telegram_enabled?
+    'Enable the bot in Telegram settings to deliver alerts.':
+    telegram.length?'Select the specific users who should receive camera alerts.':
+      'Users must first message the bot in a private chat. Refresh recipients afterwards.');
+  appendGroup('Smart watches',(cameraTargets.watches||[]).map(watch=>({
+    channel:'watch',recipient:watch.id,label:watch.name})),
+    cameraTargets.watches?.length?'':'Add a watch in Smart Watches to receive alerts.');
+}
+function selectedCameraRecipients(){
+  return Array.from($('camera-recipients').querySelectorAll('input:checked'),input=>({
+    channel:input.dataset.channel,recipient:input.dataset.channel==='telegram'?Number(input.dataset.recipient):input.dataset.recipient}));
+}
+$('camera-recipients-refresh').onclick=()=>cameraAction(async()=>{
+  const selected=selectedCameraRecipients(),data=await api('/api/cameras');
+  cameraTargets=data.targets;renderCameraRecipients(selected);
+});
 async function editCamera(camera={}) {
-  editingCamera=camera.id||''; $('camera-form').hidden=false; $('camera-inspect').hidden=true; inspectedCamera='';
+  editingCamera=camera.id||''; $('camera-form').hidden=false; $('camera-inspect').hidden=true; inspectedCamera='';resetCameraEvents();
   $('camera-form-title').textContent=editingCamera?'Edit camera':'Add camera';
   for(const [key,value] of Object.entries({name:'',type:'onvif',host:'',port:8000,username:'admin',stream_path:'/live/channel0',prompt:'',trigger:'motion',interval:15,cooldown:120,...camera})){
     const field=$(`camera-${key==='stream_path'?'path':key}`); if(field && ['INPUT','SELECT','TEXTAREA'].includes(field.tagName) && !['password','model','enabled'].includes(key))field.value=value;
   }
   $('camera-password').value=''; $('camera-password').placeholder=camera.password_saved?'Saved password · leave blank to keep it':'';
-  $('camera-enabled').checked=!!camera.enabled;
   $('camera-path-field').hidden=$('camera-type').value!=='rtsp';
   $('camera-model').replaceChildren(new Option('Choose a vision model',''));
+  cameraRuleDrafts=cameraRules(camera).map(rule=>({...rule,conditions:(rule.conditions||[]).map(condition=>({...condition}))}));showRuleDraft(0);
+  await loadCameraPrompts();
   const names=Array.from($('model').options, option=>option.value).filter(Boolean);
   const vision=await Promise.all(names.map(async name=>{
     try{const info=await api(`/api/models/capabilities?model=${encodeURIComponent(name)}`);return info.capabilities?.includes('vision')?name:null;}catch{return null;}
@@ -3089,15 +3319,7 @@ async function editCamera(camera={}) {
   const models=vision.filter(Boolean);if(camera.model&&!models.includes(camera.model))models.push(camera.model);
   $('camera-model').append(...models.map(name=>new Option(name,name)));$('camera-model').value=camera.model||'';
   $('camera-zones').replaceChildren();(camera.zones||[]).forEach(addCameraZone);
-  const targets=$('camera-recipients'); targets.replaceChildren();
-  const choices=[...(cameraTargets.telegram||[]).map(id=>({channel:'telegram',recipient:id,label:`Telegram · ${id}`})),
-    ...(cameraTargets.watches||[]).map(watch=>({channel:'watch',recipient:watch.id,label:`Watch · ${watch.name}`}))];
-  for(const target of choices){
-    const label=document.createElement('label'),input=document.createElement('input');input.type='checkbox';input.dataset.channel=target.channel;input.dataset.recipient=target.recipient;
-    input.checked=(camera.destinations||[]).some(item=>item.channel===target.channel&&item.recipient===target.recipient);
-    label.append(input,document.createTextNode(target.label));targets.append(label);
-  }
-  if(!choices.length)targets.textContent='Configure allowed Telegram users or add a watch to select recipients.';
+  renderCameraRecipients(camera.destinations||[]);
   $('camera-form').scrollIntoView({block:'nearest'});
 }
 $('camera-type').onchange=()=>{const rtsp=$('camera-type').value==='rtsp';$('camera-path-field').hidden=!rtsp;$('camera-port').value=rtsp?554:8000;};
@@ -3106,43 +3328,370 @@ $('camera-add').onclick=()=>cameraAction(()=>editCamera());
 $('camera-cancel').onclick=()=>{$('camera-form').hidden=true;editingCamera='';$('camera-password').value='';};
 $('camera-form').onsubmit=event=>{
   event.preventDefault();cameraAction(async()=>{
-    const body={};for(const key of ['name','type','host','username','password','model','prompt','trigger'])body[key]=$(`camera-${key}`).value;
+    saveRuleDraft();
+    const body={rules:cameraRuleDrafts};for(const key of ['name','type','host','username','password','model'])body[key]=$(`camera-${key}`).value;
     body.stream_path=$('camera-path').value;
-    for(const key of ['port','interval','cooldown'])body[key]=Number($(`camera-${key}`).value);
-    body.enabled=$('camera-enabled').checked;
+    body.port=Number($('camera-port').value);
     body.zones=Array.from($('camera-zones').children,row=>{const values=Array.from(row.querySelectorAll('input'),input=>input.value);return {name:values[0],rect:values.slice(1).map(Number)};});
-    body.destinations=Array.from($('camera-recipients').querySelectorAll('input:checked'),input=>({channel:input.dataset.channel,recipient:input.dataset.channel==='telegram'?Number(input.dataset.recipient):input.dataset.recipient}));
+    body.destinations=selectedCameraRecipients();
     const saved=await deviceRequest(editingCamera?`/api/cameras/${editingCamera}`:'/api/cameras',editingCamera?'PUT':'POST',body);
     $('camera-form').hidden=true;$('camera-password').value='';editingCamera='';await refreshCameras();await inspectCamera(saved.id);
   });
 };
 async function inspectCamera(id){
-  inspectedCamera=id;$('camera-form').hidden=true;$('camera-password').value='';$('camera-inspect').hidden=false;
-  $('camera-inspect-title').textContent=cameraRecords.find(item=>item.id===id)?.name||'Camera';$('camera-preview').hidden=true;$('camera-preview').removeAttribute('src');
+  resetCameraEvents();inspectedCamera=id;$('camera-form').hidden=true;$('camera-password').value='';$('camera-inspect').hidden=false;
+  const camera=cameraRecords.find(item=>item.id===id);
+  $('camera-test-rule').replaceChildren(...cameraRules(camera).map(rule=>new Option(rule.name,rule.id)));
+  $('camera-test-result').textContent='';$('camera-queue-status').textContent='';$('camera-inspect-title').textContent=camera?.name||'Camera';$('camera-preview').hidden=true;$('camera-preview').removeAttribute('src');
   await refreshCameraEvents();
 }
-async function refreshCameraEvents(){
-  const id=inspectedCamera;if(!id||!cameraDialog.open)return;
-  const data=await api(`/api/cameras/${id}/events`);if(id!==inspectedCamera)return;
-  $('camera-analyze').disabled=data.busy;$('cameras-status').textContent=data.status;
-  const rows=data.events.map(event=>{
-    const title=`${new Date((event.captured_at||event.created)*1000).toLocaleString()} · ${event.test?'Test':event.error?'Error':event.notify?'Event matched':'No match'}`;
-    const actions=[];if(event.has_image)actions.push(deviceButton('Show photo',()=>cameraAction(async()=>{
-      const image=await api(`/api/cameras/${id}/events/${event.id}/image`);if(id===inspectedCamera){$('camera-preview').src=image.image;$('camera-preview').hidden=false;}
-    })));
-    const detail=[event.error||event.message, ...(event.delivery||[]).map(item=>`${item.channel} · ${item.recipient}: ${item.status}`)].filter(Boolean).join('\n');
-    return deviceRow(title,detail,actions);
-  });$('camera-events').replaceChildren(...rows);if(!rows.length)$('camera-events').textContent='No events yet.';
+const cameraPhotoDialog=$('camera-photo-dialog');
+const cameraPhotoViewport=$('camera-photo-viewport');
+const cameraPhotoImage=$('camera-photo-image');
+const cameraPhotoDesktop=matchMedia('(min-width: 721px) and (pointer: fine)');
+let cameraPhotoRequest=0, cameraPhotoScale=null, cameraPhotoDrag=null, cameraPhotoPan=null;
+let cameraPhotoCameraId='', cameraPhotoEvents=[], cameraPhotoIndex=-1, cameraPhotoMedia='photo';
+const cameraVideo=$('camera-event-video');
+let cameraVideoURL='',cameraVideoAbort=null;
+const cameraEventOutcome=event=>event.error?'Error':!event.message?.trim()?'Empty model response':event.notify?'Event matched':'No match';
+const cameraEventDescription=event=>[event.error||event.message?.trim()||'The model returned no description.',event.notification_check_error,event.video_error].filter(Boolean).join('\n');
+const cameraConditionLabels={present:'Is present',absent:'Is absent',changed:'Has changed'};
+const cameraConditionResults=(event,includeEvidence=false)=>(event.condition_results||[]).map(item=>
+  `${item.prompt} · ${cameraConditionLabels[item.operator]||item.operator} · ${item.state.toLowerCase()} · ${item.matched?'Matched':'No match'}${includeEvidence?`\n${item.observation}`:''}`);
+const cameraEventDeliveries=event=>(event.delivery||[]).map(item=>`${item.channel} · ${item.recipient}: ${item.status}`);
+function photoFitScale(){
+  if(!cameraPhotoImage.naturalWidth||!cameraPhotoImage.naturalHeight)return 1;
+  return Math.min(cameraPhotoViewport.clientWidth/cameraPhotoImage.naturalWidth,
+    cameraPhotoViewport.clientHeight/cameraPhotoImage.naturalHeight)||1;
 }
+function renderCameraPhotoZoom(keepCenter=false){
+  const usable=!cameraPhotoImage.hidden&&!!cameraPhotoImage.naturalWidth;
+  for(const id of ['camera-photo-zoom-out','camera-photo-zoom-in','camera-photo-fit','camera-photo-actual'])$(id).disabled=!usable;
+  if(!usable){$('camera-photo-zoom-value').value='Fit';updateCameraPhotoPan();return;}
+  const view=cameraPhotoViewport;
+  const centerX=(view.scrollLeft+view.clientWidth/2)/Math.max(1,view.scrollWidth);
+  const centerY=(view.scrollTop+view.clientHeight/2)/Math.max(1,view.scrollHeight);
+  const scale=cameraPhotoScale??photoFitScale();
+  cameraPhotoImage.style.width=`${Math.max(1,Math.floor(cameraPhotoImage.naturalWidth*scale))}px`;
+  $('camera-photo-zoom-value').value=`${Math.round(scale*100)}%${cameraPhotoScale===null?' · Fit':''}`;
+  if(keepCenter){view.scrollLeft=centerX*view.scrollWidth-view.clientWidth/2;view.scrollTop=centerY*view.scrollHeight-view.clientHeight/2;}
+  else if(cameraPhotoScale===null){view.scrollLeft=0;view.scrollTop=0;}
+  updateCameraPhotoPan();
+}
+function stopCameraPhotoPan(){
+  if(!cameraPhotoPan)return;
+  const {id}=cameraPhotoPan;
+  cameraPhotoPan=null;
+  cameraPhotoViewport.classList.remove('is-panning');
+  if(cameraPhotoImage.hasPointerCapture(id))cameraPhotoImage.releasePointerCapture(id);
+}
+function updateCameraPhotoPan(){
+  const view=cameraPhotoViewport;
+  const canPan=!cameraPhotoImage.hidden&&!!cameraPhotoImage.naturalWidth&&
+    (view.scrollWidth>view.clientWidth||view.scrollHeight>view.clientHeight);
+  cameraPhotoImage.classList.toggle('is-pannable',canPan);
+  if(!canPan)stopCameraPhotoPan();
+}
+cameraPhotoImage.addEventListener('dragstart',event=>event.preventDefault());
+cameraPhotoImage.addEventListener('pointerdown',event=>{
+  if(event.pointerType==='touch'||event.button!==0||cameraPhotoPan||
+      !cameraPhotoImage.classList.contains('is-pannable'))return;
+  cameraPhotoPan={id:event.pointerId,x:event.clientX,y:event.clientY};
+  cameraPhotoViewport.focus({preventScroll:true});
+  cameraPhotoImage.setPointerCapture(event.pointerId);
+  cameraPhotoViewport.classList.add('is-panning');
+  event.preventDefault();
+});
+cameraPhotoImage.addEventListener('pointermove',event=>{
+  if(cameraPhotoPan?.id!==event.pointerId)return;
+  cameraPhotoViewport.scrollLeft+=cameraPhotoPan.x-event.clientX;
+  cameraPhotoViewport.scrollTop+=cameraPhotoPan.y-event.clientY;
+  cameraPhotoPan.x=event.clientX;cameraPhotoPan.y=event.clientY;
+});
+for(const type of ['pointerup','pointercancel','lostpointercapture'])cameraPhotoImage.addEventListener(type,event=>{
+  if(cameraPhotoPan?.id===event.pointerId)stopCameraPhotoPan();
+});
+function zoomCameraPhoto(factor,anchor=null){
+  const fit=photoFitScale();
+  cameraPhotoScale=Math.max(Math.min(.05,fit/8),Math.min(Math.max(8,fit*4),(cameraPhotoScale??fit)*factor));
+  if(!anchor){renderCameraPhotoZoom(true);return;}
+  const before=cameraPhotoImage.getBoundingClientRect();
+  const x=(anchor.clientX-before.left)/before.width;
+  const y=(anchor.clientY-before.top)/before.height;
+  renderCameraPhotoZoom();
+  const after=cameraPhotoImage.getBoundingClientRect();
+  cameraPhotoViewport.scrollLeft+=after.left+x*after.width-anchor.clientX;
+  cameraPhotoViewport.scrollTop+=after.top+y*after.height-anchor.clientY;
+}
+cameraPhotoImage.addEventListener('wheel',event=>{
+  if(!event.deltaY||cameraPhotoImage.hidden||!cameraPhotoImage.naturalWidth)return;
+  event.preventDefault();
+  const units=event.deltaMode===1?40:event.deltaMode===2?cameraPhotoViewport.clientHeight:1;
+  const delta=Math.max(-160,Math.min(160,event.deltaY*units));
+  zoomCameraPhoto(Math.exp(-delta/480),event);
+},{passive:false});
+$('camera-photo-zoom-out').onclick=()=>zoomCameraPhoto(.8);
+$('camera-photo-zoom-in').onclick=()=>zoomCameraPhoto(1.25);
+$('camera-photo-fit').onclick=()=>{cameraPhotoScale=null;renderCameraPhotoZoom();};
+$('camera-photo-actual').onclick=()=>{cameraPhotoScale=1;renderCameraPhotoZoom(true);};
+cameraPhotoImage.addEventListener('load',()=>{if(cameraPhotoDialog.open)renderCameraPhotoZoom();});
+cameraPhotoImage.addEventListener('error',()=>{if(cameraPhotoDialog.open&&!cameraPhotoImage.hidden){cameraPhotoImage.hidden=true;$('camera-photo-status').textContent='Could not display the photograph.';renderCameraPhotoZoom();}});
+function keepPhotoWindowVisible(){
+  if(!cameraPhotoDialog.open||!cameraPhotoDesktop.matches)return;
+  const rect=cameraPhotoDialog.getBoundingClientRect();
+  const left=Math.max(0,Math.min(rect.left,window.innerWidth-rect.width));
+  const top=Math.max(0,Math.min(rect.top,window.innerHeight-rect.height));
+  if(Math.abs(rect.left-left)>1)cameraPhotoDialog.style.left=`${left}px`;
+  if(Math.abs(rect.top-top)>1)cameraPhotoDialog.style.top=`${top}px`;
+}
+new ResizeObserver(()=>{if(cameraPhotoDialog.open){keepPhotoWindowVisible();renderCameraPhotoZoom();}}).observe(cameraPhotoViewport);
+function resetPhotoWindow(){
+  for(const property of ['left','top','width','height'])cameraPhotoDialog.style.removeProperty(property);
+}
+cameraPhotoDesktop.addEventListener('change',()=>{if(cameraPhotoDialog.open){resetPhotoWindow();renderCameraPhotoZoom();}});
+window.addEventListener('resize',()=>{if(cameraPhotoDialog.open){keepPhotoWindowVisible();renderCameraPhotoZoom();}});
+const cameraPhotoHeader=cameraPhotoDialog.querySelector('.camera-photo-header');
+cameraPhotoHeader.addEventListener('pointerdown',event=>{
+  if(!cameraPhotoDesktop.matches||event.button!==0||event.target.closest('button'))return;
+  const rect=cameraPhotoDialog.getBoundingClientRect();
+  cameraPhotoDrag={id:event.pointerId,x:event.clientX-rect.left,y:event.clientY-rect.top};
+  cameraPhotoHeader.setPointerCapture(event.pointerId);event.preventDefault();
+});
+cameraPhotoHeader.addEventListener('pointermove',event=>{
+  if(!cameraPhotoDrag||event.pointerId!==cameraPhotoDrag.id)return;
+  const rect=cameraPhotoDialog.getBoundingClientRect();
+  cameraPhotoDialog.style.left=`${Math.max(0,Math.min(event.clientX-cameraPhotoDrag.x,window.innerWidth-rect.width))}px`;
+  cameraPhotoDialog.style.top=`${Math.max(0,Math.min(event.clientY-cameraPhotoDrag.y,window.innerHeight-rect.height))}px`;
+});
+for(const type of ['pointerup','pointercancel','lostpointercapture'])cameraPhotoHeader.addEventListener(type,event=>{if(cameraPhotoDrag?.id===event.pointerId)cameraPhotoDrag=null;});
+function renderCameraPhotoDetails(event){
+  $('camera-photo-heading').textContent=new Date((event.captured_at||event.created)*1000).toLocaleString();
+  $('camera-photo-description').textContent=cameraEventDescription(event);
+  const camera=cameraRecords.find(item=>item.id===cameraPhotoCameraId);
+  const fields=[
+    ['Camera',camera?.name||'Camera'],
+    ['Analysis rule',event.rule_name||'Analysis'],
+    ['Result',cameraEventOutcome(event)],
+    ['Analysis type',event.test?'Manual test':'Monitoring'],
+    ['Motion zones',event.zones?.length?event.zones.join(', '):'—'],
+    ...(event.notification_mode==='conditions'?[[`Notification conditions (${event.condition_join==='all'?'AND':'OR'})`,cameraConditionResults(event,true).join('\n\n')]]:event.notification_mode==='always'?[['Notification mode','Always']]:[]),
+    ...(event.has_video?[['Motion video',`Saved · ${event.video_duration??15} seconds`],['Audio',event.video_audio_requested?'Requested':'Off']]:[]),
+    ['Notifications',cameraEventDeliveries(event).join('\n')||'None'],
+  ];
+  if(event.captured_at&&event.created)fields.splice(2,0,['Analysis recorded',new Date(event.created*1000).toLocaleString()]);
+  const metadata=$('camera-photo-metadata');
+  metadata.replaceChildren(...fields.flatMap(([label,value])=>{
+    const term=document.createElement('dt'),detail=document.createElement('dd');
+    term.textContent=label;detail.textContent=value;return [term,detail];
+  }));
+  $('camera-photo-details').scrollTop=0;
+}
+function stopCameraVideo(){
+  if(cameraVideoAbort){cameraVideoAbort.abort();cameraVideoAbort=null;}
+  if(cameraVideoURL){
+    cameraVideo.pause();cameraVideo.removeAttribute('src');cameraVideo.load();
+    URL.revokeObjectURL(cameraVideoURL);cameraVideoURL='';
+  }
+}
+async function loadCameraEventPhoto(index,media=cameraPhotoMedia){
+  if(index<0||index>=cameraPhotoEvents.length)return;
+  cameraPhotoIndex=index;
+  const event=cameraPhotoEvents[index],current=++cameraPhotoRequest,status=$('camera-photo-status');
+  cameraPhotoMedia=media==='video'&&event.has_video?'video':event.has_image?'photo':'video';
+  const videoMode=cameraPhotoMedia==='video';
+  stopCameraVideo();
+  $('camera-photo-previous').disabled=index===0;
+  $('camera-photo-next').disabled=index===cameraPhotoEvents.length-1;
+  $('camera-photo-position').value=`${index+1} / ${cameraPhotoEvents.length}`;
+  $('camera-media-controls').hidden=!event.has_video;
+  $('camera-media-photo').disabled=!event.has_image;
+  $('camera-media-photo').setAttribute('aria-pressed',String(!videoMode));
+  $('camera-media-video').setAttribute('aria-pressed',String(videoMode));
+  $('camera-photo-zoom-controls').hidden=videoMode;
+  $('camera-video-viewport').hidden=!videoMode;
+  cameraPhotoViewport.hidden=videoMode;
+  renderCameraPhotoDetails(event);
+  cameraPhotoImage.hidden=true;cameraPhotoImage.removeAttribute('src');cameraPhotoImage.style.removeProperty('width');
+  cameraPhotoViewport.scrollLeft=0;cameraPhotoViewport.scrollTop=0;renderCameraPhotoZoom();
+  status.textContent=videoMode?'Loading video…':'Loading photograph…';
+  try{
+    if(videoMode){
+      const controller=new AbortController();cameraVideoAbort=controller;
+      const response=await fetch(`/api/cameras/${cameraPhotoCameraId}/events/${event.id}/video`,{
+        headers:authHeaders(),signal:controller.signal,cache:'no-store'});
+      if(!response.ok)throw new Error('Could not load the recorded video.');
+      const blob=await response.blob();
+      if(current!==cameraPhotoRequest||!cameraPhotoDialog.open)return;
+      cameraVideoAbort=null;
+      cameraVideoURL=URL.createObjectURL(blob);cameraVideo.src=cameraVideoURL;
+      status.textContent='';cameraVideo.play().catch(()=>{});
+    }else{
+      const data=await api(`/api/cameras/${cameraPhotoCameraId}/events/${event.id}/image`);
+      if(current!==cameraPhotoRequest||!cameraPhotoDialog.open)return;
+      cameraPhotoImage.hidden=false;cameraPhotoImage.src=data.image;status.textContent='';
+    }
+  }catch(error){if(current===cameraPhotoRequest&&cameraPhotoDialog.open)status.textContent=error.message;}
+}
+cameraVideo.addEventListener('error',()=>{
+  if(cameraPhotoDialog.open&&cameraPhotoMedia==='video'&&cameraVideoURL)
+    $('camera-photo-status').textContent='Could not play the recorded video.';
+});
+function showCameraEventPhoto(cameraId,event,events,media='photo'){
+  cameraPhotoCameraId=cameraId;
+  cameraPhotoEvents=events.filter(item=>item.has_image||item.has_video);
+  cameraPhotoScale=null;resetPhotoWindow();
+  cameraPhotoDialog.showModal();
+  loadCameraEventPhoto(cameraPhotoEvents.findIndex(item=>item.id===event.id),media);
+}
+$('camera-media-photo').onclick=()=>loadCameraEventPhoto(cameraPhotoIndex,'photo');
+$('camera-media-video').onclick=()=>loadCameraEventPhoto(cameraPhotoIndex,'video');
+$('camera-photo-previous').onclick=()=>loadCameraEventPhoto(cameraPhotoIndex-1);
+$('camera-photo-next').onclick=()=>loadCameraEventPhoto(cameraPhotoIndex+1);
+cameraPhotoDialog.addEventListener('keydown',event=>{
+  if(event.target.closest('#camera-video-viewport'))return;
+  if(event.target===cameraPhotoViewport&&cameraPhotoViewport.scrollWidth>cameraPhotoViewport.clientWidth)return;
+  if(event.key==='ArrowLeft'||event.key==='ArrowRight'){
+    event.preventDefault();
+    loadCameraEventPhoto(cameraPhotoIndex+(event.key==='ArrowLeft'?-1:1));
+  }
+});
+$('camera-photo-close').onclick=()=>cameraPhotoDialog.close();
+cameraPhotoDialog.addEventListener('close',()=>{
+  stopCameraVideo();stopCameraPhotoPan();cameraPhotoRequest++;cameraPhotoDrag=null;cameraPhotoCameraId='';cameraPhotoEvents=[];cameraPhotoIndex=-1;
+  cameraPhotoImage.hidden=true;cameraPhotoImage.removeAttribute('src');
+});
+const cameraThumbnailObserver=new IntersectionObserver(entries=>{
+  for(const entry of entries){
+    if(!entry.isIntersecting)continue;
+    const image=entry.target;
+    cameraThumbnailObserver.unobserve(image);
+    const cameraId=image.dataset.camera,eventId=image.dataset.event;
+    if(!image.isConnected||cameraId!==inspectedCamera)continue;
+    const key=`${cameraId}/${eventId}`;
+    if(!cameraThumbnailCache.has(key)){
+      const pending=api(`/api/cameras/${cameraId}/events/${eventId}/image?thumbnail=1`).then(data=>data.image);
+      cameraThumbnailCache.set(key,pending);
+      pending.catch(()=>{if(cameraThumbnailCache.get(key)===pending)cameraThumbnailCache.delete(key);});
+    }
+    cameraThumbnailCache.get(key).then(src=>{if(image.isConnected)image.src=src;})
+      .catch(()=>{if(image.isConnected)image.alt='Preview unavailable';});
+  }
+},{root:cameraDialog,rootMargin:'160px'});
+function updateCameraEventSelection(){
+  const total=cameraEvents.length,selected=selectedCameraEvents.size;
+  $('camera-events-select').textContent=selectingCameraEvents?'Done':'Select';
+  $('camera-events-select').setAttribute('aria-pressed',String(selectingCameraEvents));
+  $('camera-events-select').disabled=deletingCameraEvents;
+  $('camera-events-selection').hidden=!selectingCameraEvents;
+  $('camera-events-selected-count').textContent=`${selected} selected`;
+  $('camera-events-select-all').checked=total>0&&selected===total;
+  $('camera-events-select-all').indeterminate=selected>0&&selected<total;
+  $('camera-events-select-all').disabled=deletingCameraEvents||!total;
+  $('camera-events-delete-selected').disabled=deletingCameraEvents||!selected;
+  $('camera-events-delete-all').disabled=deletingCameraEvents||!total;
+  document.querySelectorAll('.camera-event-checkbox').forEach(box=>box.disabled=deletingCameraEvents);
+}
+function resetCameraEvents(){
+  cameraHistoryRequest++;
+  cameraEvents=[];selectingCameraEvents=false;selectedCameraEvents.clear();
+  cameraThumbnailObserver.disconnect();cameraThumbnailCache.clear();
+  $('camera-events').replaceChildren();$('camera-events-status').textContent='';
+  updateCameraEventSelection();
+}
+function renderCameraEvents(){
+  cameraThumbnailObserver.disconnect();
+  const id=inspectedCamera,events=cameraEvents;
+  const rows=events.map(event=>{
+    const title=`${new Date((event.captured_at||event.created)*1000).toLocaleString()} · ${event.rule_name?`${event.rule_name} · `:''}${event.test?'Test · ':''}${cameraEventOutcome(event)}`;
+    const open=()=>showCameraEventPhoto(id,event,events);
+    const detail=[cameraEventDescription(event), ...cameraConditionResults(event), ...cameraEventDeliveries(event)].filter(Boolean).join('\n');
+    const row=deviceRow(title,detail,event.has_video?[deviceButton('Play video',()=>showCameraEventPhoto(id,event,events,'video'))]:[]);
+    row.classList.add('camera-event-row');
+    if(event.has_image){
+      const thumb=document.createElement('button');thumb.type='button';thumb.className='camera-event-thumbnail';
+      thumb.setAttribute('aria-label',`Show photo from ${title}`);thumb.onclick=open;
+      const image=document.createElement('img');image.alt='Photo preview';image.dataset.camera=id;image.dataset.event=event.id;
+      thumb.append(image);row.prepend(thumb);row.classList.add('has-thumbnail');
+    }
+    if(selectingCameraEvents){
+      const box=document.createElement('input');box.type='checkbox';box.className='camera-event-checkbox';
+      box.checked=selectedCameraEvents.has(event.id);box.setAttribute('aria-label',`Select event from ${title}`);
+      box.onchange=()=>{
+        if(box.checked)selectedCameraEvents.add(event.id);else selectedCameraEvents.delete(event.id);
+        row.classList.toggle('checked',box.checked);updateCameraEventSelection();
+      };
+      row.prepend(box);row.classList.add('selecting');row.classList.toggle('checked',box.checked);
+    }
+    return row;
+  });
+  $('camera-events').replaceChildren(...rows);
+  if(!rows.length)$('camera-events').textContent='No events yet.';
+  $('camera-events').querySelectorAll('.camera-event-thumbnail img').forEach(image=>cameraThumbnailObserver.observe(image));
+  updateCameraEventSelection();
+}
+async function refreshCameraEvents(){
+  const id=inspectedCamera;if(!id||!cameraDialog.open||deletingCameraEvents)return;
+  const request=++cameraHistoryRequest;
+  const data=await api(`/api/cameras/${id}/events`);if(id!==inspectedCamera||request!==cameraHistoryRequest)return;
+  const ruleId=$('camera-test-rule').value;
+  $('camera-analyze').disabled=(data.test_rules||[]).includes(ruleId);$('cameras-status').textContent=data.status;
+  $('camera-queue-status').textContent=[data.queued?`${data.queued} analysis job${data.queued===1?'':'s'} queued`:'',data.recording?'Recording motion video…':''].filter(Boolean).join(' · ');
+  const latestTest=data.events.find(event=>event.test&&(event.rule_id||'default')===ruleId);
+  $('camera-test-result').textContent=(data.test_rules||[]).includes(ruleId)?(data.active_rule===ruleId&&data.active_test?data.status:'Test analysis queued'):
+    latestTest?`Latest test · ${new Date((latestTest.captured_at||latestTest.created)*1000).toLocaleString()} · ${cameraEventOutcome(latestTest)}\n${[cameraEventDescription(latestTest),...cameraConditionResults(latestTest)].join('\n')}`:'';
+  const changed=JSON.stringify(data.events)!==JSON.stringify(cameraEvents);
+  const present=new Set(data.events.map(event=>event.id));
+  selectedCameraEvents=new Set([...selectedCameraEvents].filter(eventId=>present.has(eventId)));
+  for(const key of cameraThumbnailCache.keys())if(!present.has(Number(key.split('/').pop())))cameraThumbnailCache.delete(key);
+  cameraEvents=data.events;
+  if(changed||!$('camera-events').childNodes.length)renderCameraEvents();
+}
+$('camera-events-select').onclick=()=>{
+  selectingCameraEvents=!selectingCameraEvents;selectedCameraEvents.clear();$('camera-events-status').textContent='';renderCameraEvents();
+};
+$('camera-events-select-all').onchange=event=>{
+  selectedCameraEvents=event.target.checked?new Set(cameraEvents.map(item=>item.id)):new Set();renderCameraEvents();
+};
+async function deleteCameraHistory(all=false){
+  const id=inspectedCamera;
+  if(!id||deletingCameraEvents)return;
+  const count=all?cameraEvents.length:selectedCameraEvents.size;
+  if(!count||!confirm(`Delete ${all?'all':'the selected'} ${count} camera event${count===1?'':'s'} and their saved photos and videos? This cannot be undone.`))return;
+  const body=all?{all:true}:{ids:[...selectedCameraEvents]};
+  deletingCameraEvents=true;cameraHistoryRequest++;updateCameraEventSelection();
+  $('camera-events-status').textContent='Deleting events…';
+  try{
+    const result=await deviceRequest(`/api/cameras/${id}/events`,'DELETE',body);
+    if(id===inspectedCamera){
+      const removed=new Set(result.deleted);
+      cameraEvents=cameraEvents.filter(event=>!removed.has(event.id));
+      selectedCameraEvents.clear();
+      for(const eventId of removed)cameraThumbnailCache.delete(`${id}/${eventId}`);
+      renderCameraEvents();
+      $('camera-events-status').textContent=`Deleted ${result.deleted.length} event${result.deleted.length===1?'':'s'}.`;
+    }
+  }catch(error){if(id===inspectedCamera)$('camera-events-status').textContent=error.message;}
+  finally{
+    deletingCameraEvents=false;updateCameraEventSelection();
+    if(inspectedCamera)await cameraAction(refreshCameraEvents);
+  }
+}
+$('camera-events-delete-selected').onclick=()=>deleteCameraHistory();
+$('camera-events-delete-all').onclick=()=>deleteCameraHistory(true);
 $('camera-snapshot').onclick=()=>cameraAction(async()=>{
   const button=$('camera-snapshot');button.disabled=true;try{const id=inspectedCamera;$('cameras-status').textContent='Capturing…';const data=await deviceRequest(`/api/cameras/${id}/snapshot`,'POST');if(id===inspectedCamera){$('camera-preview').src=data.image;$('camera-preview').hidden=false;$('cameras-status').textContent='Snapshot captured.';}}finally{button.disabled=false;}
 });
-$('camera-analyze').onclick=()=>cameraAction(async()=>{await deviceRequest(`/api/cameras/${inspectedCamera}/analyze`,'POST');await refreshCameraEvents();});
+$('camera-analyze').onclick=()=>cameraAction(async()=>{
+  $('camera-analyze').disabled=true;$('camera-test-result').textContent='Requesting test analysis…';
+  try{await deviceRequest(`/api/cameras/${inspectedCamera}/analyze`,'POST',{rule_id:$('camera-test-rule').value});await refreshCameraEvents();}
+  catch(error){$('camera-analyze').disabled=false;$('camera-test-result').textContent=error.message;throw error;}
+});
+$('camera-test-rule').onchange=()=>cameraAction(refreshCameraEvents);
 $('camera-events-refresh').onclick=()=>cameraAction(refreshCameraEvents);
 $('camera-refresh').onclick=()=>cameraAction(refreshCameras);
 $('cameras-button').onclick=()=>{setHistoryMenu(false);cameraDialog.showModal();cameraAction(refreshCameras);cameraHistoryTimer=setInterval(()=>{if(inspectedCamera)cameraAction(refreshCameraEvents);},5000);};
 $('cameras-close').onclick=()=>cameraDialog.close();
-cameraDialog.addEventListener('close',()=>{clearInterval(cameraHistoryTimer);cameraHistoryTimer=null;inspectedCamera='';editingCamera='';$('camera-form').hidden=true;$('camera-inspect').hidden=true;$('camera-password').value='';$('camera-preview').removeAttribute('src');});
+cameraDialog.addEventListener('close',()=>{clearInterval(cameraHistoryTimer);cameraHistoryTimer=null;inspectedCamera='';resetCameraEvents();editingCamera='';$('camera-form').hidden=true;$('camera-inspect').hidden=true;$('camera-password').value='';$('camera-preview').removeAttribute('src');});
 
 async function refreshWatches(){
   const data=await api('/api/watches');watchRecords=data.watches;$('watches-status').textContent=`${watchRecords.length} saved watch${watchRecords.length===1?'':'es'}`;

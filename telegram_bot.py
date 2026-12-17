@@ -202,6 +202,9 @@ class TelegramBot:
                                 CREATE TABLE IF NOT EXISTS usage_connections (
                                     sender INTEGER NOT NULL, connected_at REAL NOT NULL
                                 );
+                                CREATE TABLE IF NOT EXISTS notification_contacts (
+                                    sender INTEGER PRIMARY KEY, name TEXT NOT NULL, username TEXT NOT NULL
+                                );
                                 CREATE INDEX IF NOT EXISTS usage_connections_time ON usage_connections(connected_at);
                             """)
                             db.execute('BEGIN IMMEDIATE')
@@ -225,6 +228,32 @@ class TelegramBot:
     def settings(self):
         with self.database() as db:
             return self.config(db)[0]
+
+    def notification_targets(self):
+        """Return eligible, individually selectable recipients for the current bot."""
+        with self.database() as db:
+            db.execute('BEGIN')
+            settings, _ = self.config(db)
+            rows = db.execute('SELECT a.sender, a.last_seen, c.name, c.username '
+                              'FROM usage_activity a LEFT JOIN notification_contacts c ON c.sender=a.sender '
+                              'ORDER BY a.last_seen DESC').fetchall()
+            known = {row['sender']: row for row in rows if 0 < row['sender'] < 2**52}
+            eligible = list(dict.fromkeys([*settings['allowed_users'],
+                                           *(known if settings['allow_all'] else [])]))
+            contacts = []
+            for identifier in eligible:
+                row = known.get(identifier)
+                contacts.append({'id': identifier, 'name': (row['name'] or '') if row else '',
+                                 'username': (row['username'] or '') if row else '',
+                                 'known': row is not None})
+            return settings, contacts
+
+    @staticmethod
+    def record_notification_contact(db, sender):
+        name = ' '.join(str(sender.get(key) or '').strip() for key in ('first_name', 'last_name')).strip()[:160]
+        username = str(sender.get('username') or '').strip()[:64]
+        db.execute('INSERT OR REPLACE INTO notification_contacts VALUES (?, ?, ?)',
+                   (sender['id'], name, username))
 
     def save(self, body, installed_models, *, validate_thinking, capabilities=None):
         with self.database() as db:
@@ -254,6 +283,7 @@ class TelegramBot:
                 db.execute('DELETE FROM sessions')
                 db.execute('DELETE FROM inbox')
                 db.execute('DELETE FROM usage_activity')
+                db.execute('DELETE FROM notification_contacts')
             db.execute('INSERT OR REPLACE INTO config VALUES (1, ?, ?)', (json.dumps(settings), cursor))
         self.wake.set()
         self.poll_wake.set()
@@ -347,6 +377,7 @@ class TelegramBot:
                                 json.dumps(media) if media else None, reply_context))
                     if inserted.rowcount:
                         self.record_activity(db, sender['id'], seen, current['idle_minutes'])
+                        self.record_notification_contact(db, sender)
                         if self.tasks is not None and (media or (not text.startswith('/') and not standalone_trigger(text))):
                             self.tasks.on_message('telegram', bot_scope(current['token'], sender['id']),
                                                   chat['id'], seen)

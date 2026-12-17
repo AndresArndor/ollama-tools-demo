@@ -98,7 +98,7 @@ Thinking defaults to Auto (off for weather, on otherwise); pass `--think` or
 The web service can send a short Bluetooth alert after saving a successful web
 or Telegram reply, or once an LLM Dialogue finishes. Ubuntu must be paired with
 the original Bip in BlueZ, the watch must already have accepted the Huami key,
-and it must be connected when the alert is sent. The system Python uses the
+and it must be within Bluetooth reach. The system Python uses the
 Ubuntu packages `python3-dbus`, `python3-gi`, and `python3-cryptography`.
 
 Enable alerts in the user service with these settings, using your watch address
@@ -110,8 +110,9 @@ Environment=OLLAMA_BIP_ADDRESS=AA:BB:CC:DD:EE:FF
 Environment=OLLAMA_BIP_KEY_FILE=%h/.config/ollama-bip-test/auth.key
 ```
 
-Bluetooth delivery runs in the background. Disconnected watches miss the alert.
-Alerts contain only completion status.
+Bluetooth delivery runs in the background and attempts a brief reconnect if the
+watch is disconnected. Alerts may fail if the watch cannot be reached. Generation
+alerts contain only completion status.
 
 With the same Bip configuration, the regular web chat and CLI expose watch tools.
 Ask to measure your pulse or to set a one-time watch alarm in a given number of
@@ -130,21 +131,55 @@ including today. Chat still gets the report if Bluetooth delivery fails.
 Open **Cameras** in the chat sidebar to add a local ONVIF or RTSP camera. Enter
 its private IPv4 address, port and camera credentials. ONVIF discovers the media
 stream automatically; RTSP accepts the configured stream path. Use the snapshot
-button to check the connection and camera placement. Choose an installed vision
-model, prompt, and notification recipients for analysis. Test AI analysis saves an
-event without sending notifications. Enable monitoring for periodic or sampled
-motion-based analysis; manual mode runs only on request. Motion zones use image
-percentages, and the cooldown limits repeat analyses. Motion sampling can miss
-short visits, and event identity interpretation depends on the selected model.
-Camera work reserves Ollama only when the existing model jobs are idle. Chat
-requests received during an active camera analysis can retry after completion.
-The last 50 events per camera include a photograph, result and delivery status.
+button to check the connection and camera placement. The monitoring toggle on
+each camera card starts or pauses automatic monitoring. Choose an installed vision
+model, prompt, and notification recipients for analysis. **Saved prompts** manages
+named reusable prompts. Load a saved prompt into a camera, edit its copy, or save
+the camera text as a new prompt. Editing a saved prompt affects future selections;
+existing cameras keep their configured text. Add up to sixteen named analysis
+rules per camera, each with its own prompt, enabled switch, trigger, interval,
+cooldown and output token limit (128–2048, default 256). The model receives the
+chosen budget and an instruction to finish within it. Notification conditions
+are configured separately from the description prompt. Combine up to eight
+presence, absence, or change conditions with AND or OR, or choose to notify
+after every successful analysis. The AI observes each target and classifies its
+state; the application evaluates the operators and combination. Unknown evidence
+does not satisfy a condition. Change conditions compare observations with the
+previous successful monitoring event for the same rule; the first observation
+establishes a baseline, and manual tests do not alter it. Existing rules can
+continue to use the notification instructions in their prompt. The camera's
+model, motion zones and notification destinations are shared by its rules. Existing single-prompt cameras appear as one rule. Select a
+rule to test manually; tests save an event without sending notifications.
+Periodic and motion rules capture independently of inference. Coincident rules
+can share a snapshot and enter the FIFO analysis queue, and the capture worker
+continues sampling while Ollama analyzes queued frames. A rule coalesces repeat
+automatic triggers while its earlier analysis is pending; the queue holds at most
+64 outstanding jobs. Motion zones use image percentages, and the per-rule
+cooldown limits repeat analyses. Motion rules can optionally record a
+5-, 15-, or 60-second MP4 clip alongside the image analysis (default 15 seconds).
+Enable Record audio to include AAC audio if the camera provides an audio stream.
+Coincident rules with the same recording duration and audio setting share a clip;
+recordings are held in memory and saved with the event only when its notification
+conditions match. Clips are encoded as H.264 at up to 1280×720, with up to four
+recordings running concurrently. A failed recording still allows the photo alert. Play saved
+videos from the camera event history, or switch between photo and video in the
+event viewer. Periodic and manual triggers do not record clips. Motion sampling can miss short visits, and
+recognition depends on the selected model. For legacy prompt-based rules, a
+negative notification decision is checked against the generated description. Camera work reserves Ollama only when
+the existing model jobs are idle. Chat requests received during an active camera
+analysis can retry after completion. The last 50 events per camera include the
+rule name, thumbnail, full photograph, saved motion video (when available), result and delivery status. Use Select in
+the event history to delete selected events or clear the saved history. New
+monitoring events can continue to appear after history is cleared.
 
 **Smart Watches** manages saved Bluetooth watches, their pairing key file paths,
 the default watch for chat tools, and reply completion alerts. Existing Bip service
 settings are imported on first use. The original Amazfit Bip is the supported watch
-adapter. The notification dispatcher supports Telegram allowed-user destinations
-and saved watches. Telegram sends a photo and caption; the Bip sends short text.
+adapter. The notification dispatcher supports explicitly selected Telegram private-chat
+recipients and saved watches. For a public-access bot, the camera editor lists
+users who have contacted it; for restricted access, it lists allowed users.
+Recipients must be selected individually for each camera. Telegram sends a photo
+and caption, or a photo-and-video album for a recorded event. The Bip sends short text.
 Camera and watch settings and camera history are stored locally in
 `.telegram/devices.sqlite3` (override with `OLLAMA_DEVICE_DB`). The camera password
 and stream credentials are kept out of settings responses. Device management follows the app’s configured access-token policy, including on
@@ -666,7 +701,8 @@ Assistant answers have **Copy**, **Retry**, and, when Piper is available, **Read
 answer text, excluding thinking, labels, tools, metrics, and button captions. It
 uses the browser clipboard API where available and a user-initiated copy fallback
 for ordinary HTTP LAN access. If copying is blocked, the UI explains that manual
-copying is needed.
+copying is needed. User messages and expanded thinking sections also have a
+Copy action for their own text.
 
 Read aloud uses the project-local Piper installation in `.piper/.venv` and
 voices in `.piper/voices`. It plays on the device running the browser. Choose
