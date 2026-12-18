@@ -1,4 +1,27 @@
 const $ = id => document.getElementById(id);
+const dialogBackStacks=new WeakMap();
+function pushDialogBack(dialog,back,replace=false){
+  let stack=dialogBackStacks.get(dialog);
+  if(!stack){stack=[];dialogBackStacks.set(dialog,stack);}
+  if(replace&&stack.length)stack[stack.length-1]=back;
+  else stack.push(back);
+}
+function leaveDialogView(dialog){
+  const stack=dialogBackStacks.get(dialog);
+  if(stack?.length)stack.pop();
+}
+document.addEventListener('click',event=>{
+  const dialog=event.target;
+  if(!(dialog instanceof HTMLDialogElement)||!dialog.open)return;
+  const rect=dialog.getBoundingClientRect();
+  if(event.clientX>=rect.left&&event.clientX<=rect.right&&event.clientY>=rect.top&&event.clientY<=rect.bottom)return;
+  const stack=dialogBackStacks.get(dialog);
+  if(stack?.length)stack.pop()();
+  else dialog.close();
+});
+document.addEventListener('close',event=>{
+  if(event.target instanceof HTMLDialogElement)dialogBackStacks.delete(event.target);
+},true);
 const storedThinking=localStorage.getItem('ollamaLastThinking');
 const defaultGenerationSettings={temperature:0,max_output_tokens:2048,max_tool_iterations:4,timeout:600,keep_alive:'15m'};
 let storedGenerationSettings={};try{storedGenerationSettings=JSON.parse(localStorage.getItem('ollamaLastGenerationSettings')||'{}');}catch(_error){}
@@ -2029,16 +2052,36 @@ function workspaceMetric(turn){
   return ` · workspace incomplete${count?`; ${count} file${count===1?'':'s'} changed`:''}`;
 }
 function persistedRetry(turn,turnIndex,chatId) {
-  return ()=>{
+  return wikipediaSelection=>{
     if(state.chat!==chatId||state.busy||state.deletingChats)return;
     generateTurn({text:turn.instruction,previews:turn.attachments||[],
       coding_mode:!!turn.coding_mode,router_disabled:!!turn.router_disabled,
-      retry:{retry_turn:turnIndex,retry_key:turn.retry_key},
+      retry:{retry_turn:turnIndex,retry_key:turn.retry_key,
+        ...(wikipediaSelection?{wikipedia_selection:{title:wikipediaSelection.title,lang:wikipediaSelection.lang}}:{})},
+      selectionLabel:wikipediaSelection?`Selected Wikipedia article: ${wikipediaSelection.title}`:undefined,
       imageLoader:async index=>{
         const response=await fetch(`/api/chats/${encodeURIComponent(chatId)}/images/${turnIndex}/${index}`,{headers:authHeaders()});
         if(!response.ok)throw new Error('Saved image is unavailable.');return response.blob();
       }});
   };
+}
+function wikipediaSelectionActions(host,options,onSelect){
+  if(!Array.isArray(options)||!options.length)return;
+  const panel=document.createElement('section');panel.className='wikipedia-selection-options';
+  const heading=document.createElement('strong');heading.textContent='Choose a Wikipedia article to continue';panel.append(heading);
+  for(const option of options){
+    const button=document.createElement('button');button.type='button';button.className='wikipedia-selection-option';
+    const title=document.createElement('strong');title.textContent=option.title;
+    button.append(title);
+    if(option.snippet){const snippet=document.createElement('span');snippet.textContent=option.snippet;button.append(snippet);}
+    button.onclick=()=>{
+      if(state.busy)return;
+      panel.querySelectorAll('button').forEach(item=>{item.disabled=true;});
+      onSelect(option);
+    };
+    panel.append(button);
+  }
+  host.append(panel);
 }
 function cancelEditing(clearPrompt=true){
   state.editing=null;$('edit-status').classList.add('hidden');
@@ -2075,7 +2118,8 @@ function renderStoredAttempt(group,selected,chat,id,host) {
   if(answerPlayback&&host.contains(answerPlayback.button))stopAnswerPlayback();
   host.replaceChildren();
   const {turn,index:turnIndex}=group[selected];
-  const user=message('user',turn.instruction,'You',host);
+  const user=message('user',turn.instruction,turn.wikipedia_selection
+    ?`Selected Wikipedia article: ${turn.wikipedia_selection.title}`:'You',host);
   savedImages(user.parentElement,turn.attachments,async imageIndex=>{
     const response=await fetch(`/api/chats/${encodeURIComponent(id)}/images/${turnIndex}/${imageIndex}`,{headers:authHeaders()});
     if(!response.ok)throw new Error('Saved image is unavailable.');return response.blob();
@@ -2086,6 +2130,10 @@ function renderStoredAttempt(group,selected,chat,id,host) {
   if(turn.thinking)thinkingMessage(turn.thinking,false,host);
   const answer=message('assistant',turn.answer,'Assistant',host);
   answerActions(answer,persistedRetry(turn,turnIndex,id));
+  if(turn.stop_reason==='selection_required'){
+    wikipediaSelectionActions(answer.parentElement,turn.selection_options,
+      option=>persistedRetry(turn,turnIndex,id)(option));
+  }
   if(turn.tool_trace?.length)message('tool',turn.tool_trace.map(t=>`${t.tool}: ${t.status}`).join('\n'),'Tool history',host);
   for(const entry of turn.tool_trace||[]){
     if(entry.page_check){
@@ -2553,8 +2601,9 @@ async function generateTurn(options) {
   }
   const requestCodingMode=$('coding-mode').checked;
   const requestRouterDisabled=!$('enable-router').checked;
-  const requestToolsDisabled=$('disable-tools').checked;
-  const requestRawMode=rawMode.checked;
+  const selectedWikipediaArticle=retry?.wikipedia_selection;
+  const requestToolsDisabled=selectedWikipediaArticle?false:$('disable-tools').checked;
+  const requestRawMode=selectedWikipediaArticle?false:rawMode.checked;
   state.lastModel=$('model').value;localStorage.setItem('ollamaLastModel',state.lastModel);
   const epoch=state.viewEpoch;
   const chatId=state.chat,draft=consumeDraft?$('prompt').value.trim():null;
@@ -2562,11 +2611,13 @@ async function generateTurn(options) {
     const response=await fetch(`data:${previews[index].mime_type||'image/jpeg'};base64,${previews[index].data}`);return response.blob();
   });
   let saved=false,completedSuccessfully=false,savedReference=null,thought=null,answer=null,actions=null;
+  let selectionOptionsToShow=null;
   let generationId=resume,lastEvent=0,terminal=false,streamTimer=null,completionChimed=false;
   let submission=options.submission, submissionUnconfirmed=false;
   state.busy=true;state.generating=true;$('delete-chat').disabled=true;$('stop').disabled=false;$('stop').classList.remove('hidden');
   if(consumeDraft)$('prompt').value='';
-  const user=message('user',text,options.isEdit?'Edited prompt':retry||options.isRetry?'Retry':'You');
+  const user=message('user',text,options.selectionLabel||
+    (options.isEdit?'Edited prompt':retry||options.isRetry?'Retry':'You'));
   savedImages(user.parentElement,previews,imageLoader);
   const userActions=messageCopyActions(user,'user');
   updateComposer();$('model').disabled=true;
@@ -2748,6 +2799,7 @@ async function generateTurn(options) {
         saved=ev.data.persisted;completedSuccessfully=ev.data.success===true;
         if(saved&&Number.isInteger(ev.data.turn_index)&&ev.data.retry_key)savedReference=ev.data;
         if(typeof ev.data.answer==='string')updateMessages(()=>{ensureAnswer().textContent=ev.data.answer;});
+        if(ev.data.stop_reason==='selection_required')selectionOptionsToShow=ev.data.selection_options;
         if(ev.data.success===false)message('tool',`${ev.data.message||'The attempt did not finish.'} Retry is available.${diagnosticReference(ev.data.diagnostic_id)}`,'Attempt did not finish');
         else if(!completionChimed){completionChimed=true;playCompletionChime();}
       }
@@ -2794,6 +2846,14 @@ async function generateTurn(options) {
     // A stopped or failed request still has a retry action, even before any answer text.
     ensureAnswer();actions.copy.disabled=!answer.textContent;actions.speak.disabled=!answer.textContent.trim();
     state.contextDecision=null;$('context-dialog').classList.add('hidden');state.busy=false;state.generating=false;$('model').disabled=false;
+    if(selectionOptionsToShow&&savedReference){
+      wikipediaSelectionActions(answer.parentElement,selectionOptionsToShow,option=>{
+        generateTurn({text,previews,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,
+          retry:{retry_turn:savedReference.turn_index,retry_key:savedReference.retry_key,
+            wikipedia_selection:{title:option.title,lang:option.lang}},
+          selectionLabel:`Selected Wikipedia article: ${option.title}`});
+      });
+    }
     if(saved){
       imageError('');if(completedSuccessfully&&previews.length)state.historyMedia.push(...previews.map(({mime_type})=>({mime_type})));
       if(consumeDraft)clearAttachments();
@@ -2853,10 +2913,15 @@ promptInput.onkeydown=e=>{
 };
 connect().catch(e=>{$('auth-error').textContent=e.message;});
 
-// Keep the preview list in the history drawer so the mobile chat header fits.
-let sitesButton=$('sites-button');
-if(!sitesButton){sitesButton=document.createElement('button');sitesButton.id='sites-button';sitesButton.type='button';sitesButton.textContent='Sites';}
-document.querySelector('aside .history-actions').after(sitesButton);
+const moreMenu=$('more-menu');
+const sitesButton=$('sites-button');
+$('more-menu-items').addEventListener('click',event=>{
+  if(event.target.closest('button'))moreMenu.open=false;
+});
+document.addEventListener('click',event=>{
+  if(moreMenu.open&&!moreMenu.contains(event.target))moreMenu.open=false;
+});
+
 sitesButton.onclick=async()=>{
   setHistoryMenu(false);
   try {
@@ -2875,7 +2940,6 @@ sitesButton.onclick=async()=>{
     if(!data.sites.length){const empty=document.createElement('p');empty.textContent='No sites yet.';dialog.append(empty);}
     const close=document.createElement('button');close.textContent='Close';close.onclick=()=>dialog.close();dialog.append(close);
     dialog.addEventListener('close',()=>dialog.remove());
-    dialog.addEventListener('click',event=>{if(event.target===dialog){const r=dialog.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)dialog.close();}});
     document.body.append(dialog);dialog.showModal();
   } catch(error){alert(error.message);}
 };
@@ -3093,6 +3157,9 @@ async function promptAction(action){
   try{await action();}catch(error){$('camera-prompts-status').textContent=error.message;}
 }
 function editSavedPrompt(prompt={},fromCamera=false){
+  pushDialogBack(cameraPromptsDialog,()=>{
+    $('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;
+  },true);
   editingPrompt=prompt.id||'';promptSaveFromCamera=fromCamera;
   $('camera-prompt-form-title').textContent=editingPrompt?'Edit prompt':'Add prompt';
   $('camera-prompt-name').value=prompt.name||'';$('camera-prompt-text').value=prompt.prompt||'';
@@ -3107,7 +3174,7 @@ async function refreshSavedPrompts(){
     buttons.push(deviceButton('Edit / rename',()=>editSavedPrompt(prompt)),deviceButton('Delete',()=>promptAction(async()=>{
       if(!confirm(`Delete saved prompt ${prompt.name}?`))return;
       await deviceRequest(`/api/camera-prompts/${prompt.id}`,'DELETE');
-      if(editingPrompt===prompt.id){$('camera-prompt-form').hidden=true;editingPrompt='';}
+      if(editingPrompt===prompt.id){leaveDialogView(cameraPromptsDialog);$('camera-prompt-form').hidden=true;editingPrompt='';}
       await refreshSavedPrompts();
     }),'danger'));
     return deviceRow(prompt.name,prompt.prompt,buttons);
@@ -3123,14 +3190,14 @@ $('camera-prompts-open').onclick=()=>promptAction(openSavedPrompts);
 $('camera-prompt-manage').onclick=()=>promptAction(openSavedPrompts);
 $('camera-prompt-save-as').onclick=()=>promptAction(()=>openSavedPrompts(true));
 $('camera-prompt-add').onclick=()=>editSavedPrompt();
-$('camera-prompt-cancel').onclick=()=>{$('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;};
+$('camera-prompt-cancel').onclick=()=>{leaveDialogView(cameraPromptsDialog);$('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;};
 $('camera-prompts-close').onclick=()=>cameraPromptsDialog.close();
 cameraPromptsDialog.addEventListener('close',()=>{$('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;});
 $('camera-prompt-form').onsubmit=event=>{
   event.preventDefault();promptAction(async()=>{
     const saved=await deviceRequest(editingPrompt?`/api/camera-prompts/${editingPrompt}`:'/api/camera-prompts',editingPrompt?'PUT':'POST',{
       name:$('camera-prompt-name').value,prompt:$('camera-prompt-text').value});
-    const apply=promptSaveFromCamera;$('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;
+    const apply=promptSaveFromCamera;leaveDialogView(cameraPromptsDialog);$('camera-prompt-form').hidden=true;editingPrompt='';promptSaveFromCamera=false;
     await refreshSavedPrompts();
     if(apply){useCameraPrompt(saved);cameraPromptsDialog.close();}
   });
@@ -3146,8 +3213,8 @@ async function refreshCameras() {
         deviceButton('Delete',()=>cameraAction(async()=>{
           if(!confirm(`Delete ${camera.name} and its camera event history?`))return;
           await deviceRequest(`/api/cameras/${camera.id}`,'DELETE');
-          if(inspectedCamera===camera.id){inspectedCamera='';resetCameraEvents();$('camera-inspect').hidden=true;}
-          if(editingCamera===camera.id){$('camera-form').hidden=true;editingCamera='';}
+          if(inspectedCamera===camera.id){leaveDialogView(cameraDialog);inspectedCamera='';resetCameraEvents();$('camera-inspect').hidden=true;}
+          if(editingCamera===camera.id){leaveDialogView(cameraDialog);$('camera-form').hidden=true;editingCamera='';}
           await refreshCameras();
         }),'danger')]);
     const heading=document.createElement('div');heading.className='camera-card-heading';
@@ -3302,6 +3369,10 @@ $('camera-recipients-refresh').onclick=()=>cameraAction(async()=>{
   cameraTargets=data.targets;renderCameraRecipients(selected);
 });
 async function editCamera(camera={}) {
+  pushDialogBack(cameraDialog,()=>{
+    $('camera-form').hidden=true;$('camera-inspect').hidden=true;editingCamera='';inspectedCamera='';
+    $('camera-password').value='';$('camera-preview').removeAttribute('src');resetCameraEvents();
+  },true);
   editingCamera=camera.id||''; $('camera-form').hidden=false; $('camera-inspect').hidden=true; inspectedCamera='';resetCameraEvents();
   $('camera-form-title').textContent=editingCamera?'Edit camera':'Add camera';
   for(const [key,value] of Object.entries({name:'',type:'onvif',host:'',port:8000,username:'admin',stream_path:'/live/channel0',prompt:'',trigger:'motion',interval:15,cooldown:120,...camera})){
@@ -3325,7 +3396,7 @@ async function editCamera(camera={}) {
 $('camera-type').onchange=()=>{const rtsp=$('camera-type').value==='rtsp';$('camera-path-field').hidden=!rtsp;$('camera-port').value=rtsp?554:8000;};
 $('camera-zone-add').onclick=()=>{if($('camera-zones').children.length<8)addCameraZone();};
 $('camera-add').onclick=()=>cameraAction(()=>editCamera());
-$('camera-cancel').onclick=()=>{$('camera-form').hidden=true;editingCamera='';$('camera-password').value='';};
+$('camera-cancel').onclick=()=>{leaveDialogView(cameraDialog);$('camera-form').hidden=true;editingCamera='';$('camera-password').value='';};
 $('camera-form').onsubmit=event=>{
   event.preventDefault();cameraAction(async()=>{
     saveRuleDraft();
@@ -3335,10 +3406,14 @@ $('camera-form').onsubmit=event=>{
     body.zones=Array.from($('camera-zones').children,row=>{const values=Array.from(row.querySelectorAll('input'),input=>input.value);return {name:values[0],rect:values.slice(1).map(Number)};});
     body.destinations=selectedCameraRecipients();
     const saved=await deviceRequest(editingCamera?`/api/cameras/${editingCamera}`:'/api/cameras',editingCamera?'PUT':'POST',body);
-    $('camera-form').hidden=true;$('camera-password').value='';editingCamera='';await refreshCameras();await inspectCamera(saved.id);
+    $('camera-password').value='';editingCamera='';await refreshCameras();await inspectCamera(saved.id);
   });
 };
 async function inspectCamera(id){
+  pushDialogBack(cameraDialog,()=>{
+    $('camera-form').hidden=true;$('camera-inspect').hidden=true;editingCamera='';inspectedCamera='';
+    $('camera-password').value='';$('camera-preview').removeAttribute('src');resetCameraEvents();
+  },true);
   resetCameraEvents();inspectedCamera=id;$('camera-form').hidden=true;$('camera-password').value='';$('camera-inspect').hidden=false;
   const camera=cameraRecords.find(item=>item.id===id);
   $('camera-test-rule').replaceChildren(...cameraRules(camera).map(rule=>new Option(rule.name,rule.id)));
@@ -3697,18 +3772,19 @@ async function refreshWatches(){
   const data=await api('/api/watches');watchRecords=data.watches;$('watches-status').textContent=`${watchRecords.length} saved watch${watchRecords.length===1?'':'es'}`;
   $('watch-list').replaceChildren(...watchRecords.map(watch=>deviceRow(watch.name,`${watch.address} · Amazfit Bip · ${watch.connected==null?'Connection unknown':watch.connected?'Connected':'Disconnected'}${watch.default?' · Default':''}${watch.completion_alerts?' · Completion alerts':''}`,[
     deviceButton('Test notification',()=>watchAction(async()=>{await deviceRequest(`/api/watches/${watch.id}/test`,'POST');$('watches-status').textContent='Test notification delivered.';})),
-    deviceButton('Edit / rename',()=>editWatch(watch)),deviceButton('Delete',()=>watchAction(async()=>{if(!confirm(`Delete ${watch.name}?`))return;await deviceRequest(`/api/watches/${watch.id}`,'DELETE');if(editingWatch===watch.id)$('watch-form').hidden=true;await refreshWatches();}),'danger')])));
+    deviceButton('Edit / rename',()=>editWatch(watch)),deviceButton('Delete',()=>watchAction(async()=>{if(!confirm(`Delete ${watch.name}?`))return;await deviceRequest(`/api/watches/${watch.id}`,'DELETE');if(editingWatch===watch.id){leaveDialogView(watchDialog);$('watch-form').hidden=true;editingWatch='';}await refreshWatches();}),'danger')])));
 }
 function editWatch(watch={}){
+  pushDialogBack(watchDialog,()=>{$('watch-form').hidden=true;$('watch-key').value='';editingWatch='';},true);
   editingWatch=watch.id||'';$('watch-form').hidden=false;$('watch-form-title').textContent=editingWatch?'Edit watch':'Add watch';
   $('watch-name').value=watch.name||'';$('watch-type').value=watch.type||'bip';$('watch-address').value=watch.address||'';$('watch-key').value='';$('watch-key').placeholder=watch.key_saved?'Saved key file · leave blank to keep it':'Path to your 16-byte key';
   $('watch-default').checked=watch.default??!watchRecords.length;$('watch-completion').checked=!!watch.completion_alerts;
 }
-$('watch-add').onclick=()=>editWatch();$('watch-cancel').onclick=()=>{$('watch-form').hidden=true;$('watch-key').value='';};
+$('watch-add').onclick=()=>editWatch();$('watch-cancel').onclick=()=>{leaveDialogView(watchDialog);$('watch-form').hidden=true;$('watch-key').value='';editingWatch='';};
 $('watch-form').onsubmit=event=>{event.preventDefault();watchAction(async()=>{
   await deviceRequest(editingWatch?`/api/watches/${editingWatch}`:'/api/watches',editingWatch?'PUT':'POST',{
     name:$('watch-name').value,type:$('watch-type').value,address:$('watch-address').value,key_path:$('watch-key').value,default:$('watch-default').checked,completion_alerts:$('watch-completion').checked});
-  $('watch-form').hidden=true;$('watch-key').value='';await refreshWatches();
+  leaveDialogView(watchDialog);$('watch-form').hidden=true;$('watch-key').value='';editingWatch='';await refreshWatches();
 });};
 $('watches-button').onclick=()=>{setHistoryMenu(false);watchDialog.showModal();watchAction(refreshWatches);};
 $('watches-close').onclick=()=>watchDialog.close();watchDialog.addEventListener('close',()=>{$('watch-form').hidden=true;$('watch-key').value='';editingWatch='';});

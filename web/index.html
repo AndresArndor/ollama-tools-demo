@@ -24,11 +24,16 @@
         <button id="new-chat" class="primary">+ New chat</button>
         <button id="select-chats" type="button" aria-pressed="false">Select</button>
       </div>
-      <button id="new-dialogue" type="button">LLM Dialogue</button>
-      <button id="sites-button" type="button">Sites</button>
-      <button id="telegram-button" type="button">Telegram bot</button>
-      <button id="cameras-button" type="button">Cameras</button>
-      <button id="watches-button" type="button">Smart Watches</button>
+      <details id="more-menu" class="more-menu">
+        <summary>More</summary>
+        <div id="more-menu-items" class="more-menu-items">
+          <button id="new-dialogue" type="button">LLM Dialogue</button>
+          <button id="sites-button" type="button">Sites</button>
+          <button id="telegram-button" type="button">Telegram bot</button>
+          <button id="cameras-button" type="button">Cameras</button>
+          <button id="watches-button" type="button">Smart Watches</button>
+        </div>
+      </details>
       <div id="history-selection" class="history-selection hidden">
         <label><input id="select-all-chats" type="checkbox"> Select all</label>
         <span id="selected-chat-count" aria-live="polite">0 selected</span>

@@ -465,6 +465,43 @@ def retry_key(turn):
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def wikipedia_selection_options(turn):
+    saved = turn.get('selection_options')
+    if isinstance(saved, list) and saved:
+        return saved
+    if turn.get('stop_reason') != 'selection_required':
+        return []
+    trace = turn.get('tool_trace') if isinstance(turn.get('tool_trace'), list) else []
+    messages = turn.get('messages') if isinstance(turn.get('messages'), list) else []
+    lang = next((item.get('arguments', {}).get('lang')
+                 for item in reversed(trace)
+                 if isinstance(item, dict)
+                 and item.get('tool') == 'wikipedia_search'
+                 and isinstance(item.get('arguments'), dict)), 'ru')
+    for message in reversed(messages):
+        if message.get('role') != 'tool' or message.get('tool_name') != 'wikipedia_search':
+            continue
+        try:
+            result = json.loads(message.get('content', ''))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(result, dict) or result.get('requires_selection') is not True:
+            continue
+        options = []
+        for candidate in result.get('candidates', []):
+            if not isinstance(candidate, dict) or not isinstance(candidate.get('title'), str):
+                continue
+            options.append({
+                'title': candidate['title'],
+                'snippet': str(candidate.get('snippet') or '')[:500],
+                'url': str(candidate.get('url') or ''),
+                'lang': lang,
+            })
+        if options:
+            return options[:8]
+    return []
+
+
 def _attempt_root(turns, index):
     seen = set()
     while index not in seen:
@@ -2260,10 +2297,13 @@ def create_app(access_token: str | None = None) -> Flask:
             "timestamp", "instruction", "answer", "model", "device", "coding_mode", "router_disabled",
             "tools_disabled", "raw_mode", "tools_used", "tool_trace",
             "elapsed_seconds", "prompt_tokens", "generated_tokens", "stop_reason", "success", "attachments", "retry_of", "error",
+            "selection_options", "wikipedia_selection",
             "diagnostic_id", "repetition_channel",
             "page_checks", "pending_site_checks", "workspace_status", "workspace_files_changed", "workspace_operations", "workspace_write_failures", "coding_recovery_used",
         )} for turn in chat.get("turns", [])]
         for view, stored in zip(turns, chat.get('turns', [])):
+            if view.get('stop_reason') == 'selection_required':
+                view['selection_options'] = wikipedia_selection_options(stored)
             if stored.get('run_id'):
                 view['generation_id'] = stored['run_id']
             if stored.get('stop_reason') == 'generating' and generation is None:
@@ -2545,6 +2585,15 @@ def create_app(access_token: str | None = None) -> Flask:
             return jsonify({'error': 'tools_disabled must be a boolean'}), 400
         if 'raw_mode' in body and not isinstance(body['raw_mode'], bool):
             return jsonify({'error': 'raw_mode must be a boolean'}), 400
+        selection = body.get('wikipedia_selection')
+        if 'wikipedia_selection' in body:
+            if ('retry_turn' not in body or not isinstance(selection, dict)
+                    or set(selection) != {'title', 'lang'}
+                    or not isinstance(selection.get('title'), str)
+                    or not selection['title'].strip() or len(selection['title']) > 300
+                    or not isinstance(selection.get('lang'), str)
+                    or not re.fullmatch(r'[a-z][a-z0-9-]{1,11}', selection['lang'])):
+                return jsonify({'error': 'Select an article from a saved Wikipedia choice.'}), 400
         if 'think' in body and not isinstance(body['think'], (bool, str)):
             return jsonify({'error': 'think must be a boolean or a supported thinking level'}), 400
         device = body.get('device', 'cpu')
@@ -2615,6 +2664,19 @@ def create_app(access_token: str | None = None) -> Flask:
             if (not instruction and not attachments) or len(instruction) > 20_000:
                 return jsonify({"error": "message must contain 1-20000 characters, or attach an image"}), 400
         source_chat = load_chat(chat_id, main.MODEL_NAME)
+        if selection is not None:
+            turn_index = body.get('retry_turn')
+            if (isinstance(turn_index, bool) or not isinstance(turn_index, int)
+                    or turn_index < 0 or turn_index >= len(source_chat['turns'])):
+                return jsonify({'error': 'The selected article request is no longer available.'}), 409
+            source_turn = source_chat['turns'][turn_index]
+            if (retry_key(source_turn) != body.get('retry_key')
+                    or source_turn.get('stop_reason') != 'selection_required'
+                    or not any(option.get('title') == selection['title']
+                               and option.get('lang') == selection['lang']
+                               for option in wikipedia_selection_options(source_turn)
+                               if isinstance(option, dict))):
+                return jsonify({'error': 'That Wikipedia choice is no longer valid. Refresh the chat.'}), 409
         try:
             settings = generation_settings(body.get('generation_settings'), source_chat.get('generation_settings'))
         except ValueError as exc:
@@ -2777,6 +2839,8 @@ def create_app(access_token: str | None = None) -> Flask:
                     if is_retry:
                         run_instruction, run_attachments, prior = retry_inputs(
                             chat, body['retry_turn'], body['retry_key'], raw_mode=raw_mode)
+                        if selection is not None:
+                            prior = [message for message in prior if message.get('role') == 'user']
                         if edited_message is not None:
                             run_instruction = edited_message
                         elif not raw_mode and not run_instruction and run_attachments:
@@ -2803,6 +2867,8 @@ def create_app(access_token: str | None = None) -> Flask:
                     }
                     if is_retry:
                         pending['retry_of'] = {'turn_index': body['retry_turn'], 'retry_key': body['retry_key']}
+                    if selection is not None:
+                        pending['wikipedia_selection'] = selection
                     if submission:
                         pending['submission'] = submission
                     pending['request_id'] = request_id
@@ -2869,6 +2935,7 @@ def create_app(access_token: str | None = None) -> Flask:
                             context_handler=choose_context,
                             event_callback=publish, console_output=False,
                             cancel_event=cancel_event, task_drafts=True,
+                            wikipedia_selection=selection,
                         )
                     except InterruptedError:
                         kind, failure = 'cancelled', 'Generation interrupted. Request, attachments and partial output were saved.'
@@ -2935,6 +3002,8 @@ def create_app(access_token: str | None = None) -> Flask:
                                    'message': failure or 'Incomplete attempt saved.',
                                    'diagnostic_id': record.get('diagnostic_id'),
                                    'repetition_channel': record.get('repetition_channel'),
+                                   'stop_reason': record.get('stop_reason'),
+                                   'selection_options': record.get('selection_options', []),
                                    'turn_index': pending_index, 'retry_key': retry_key(record)})
             except Exception as exc:
                 publish('error', {'message': str(exc)})

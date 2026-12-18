@@ -108,6 +108,12 @@ h1,h2 { margin:0; } #chat-meta { color:var(--muted); font-size:.85rem; }
 @media(max-height:600px) { .image-attachments { max-height:90px; } .attachment-card img { height:45px; } }
 
 .history-actions { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; }
+.more-menu { flex:0 0 auto; }
+.more-menu summary { list-style:none; cursor:pointer; border:1px solid var(--line); background:#232630; border-radius:9px; padding:.65rem .9rem; }
+.more-menu summary::-webkit-details-marker { display:none; }
+.more-menu[open] summary { border-color:#52617a; background:#293246; }
+.more-menu-items { display:grid; gap:7px; padding:8px; margin-top:6px; background:#20232b; border:1px solid var(--line); border-radius:10px; }
+.more-menu-items button { width:100%; text-align:left; }
 .history-selection { display:grid; grid-template-columns:1fr 1fr; align-items:center; gap:8px; }
 .history-selection label { display:flex; align-items:center; gap:6px; }
 .history-selection input,.selection-item input { accent-color:var(--accent); padding:0; flex:0 0 auto; }
@@ -122,6 +128,10 @@ h1,h2 { margin:0; } #chat-meta { color:var(--muted); font-size:.85rem; }
 
 .answer-actions, .user-actions, .thinking-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:10px; white-space:normal; }
 .answer-actions button, .user-actions button, .thinking-actions button { padding:.3rem .65rem; font-size:.8rem; }
+.wikipedia-selection-options { display:grid; gap:8px; margin-top:12px; }
+.wikipedia-selection-options > strong { color:#dbe5f5; }
+.wikipedia-selection-option { display:grid; gap:4px; width:100%; text-align:left; background:#202a37; border-color:#53627a; }
+.wikipedia-selection-option > span { color:#c2cad6; font-size:.85rem; font-weight:400; white-space:normal; }
 .answer-player { width:min(100%,260px); height:36px; }
 .answer-action-feedback { color:var(--muted); font-size:.8rem; }
 .thinking-disclosure { white-space:normal; }
@@ -547,9 +557,13 @@ dialog::backdrop {background:rgba(0,0,0,.5);}
 .camera-photo-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0; }
 .camera-photo-header h2 { font-size: 1.1rem; }
 .camera-photo-header button { flex-shrink: 0; }
-.camera-photo-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 18px; flex-shrink: 0; }
-.camera-photo-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
+.camera-photo-toolbar { display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); align-items: center; gap: 8px 12px; flex-shrink: 0; }
+.camera-photo-toolbar > :first-child { grid-column: 1; justify-self: start; }
+.camera-photo-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0; min-width: 0; max-width: 100%; }
 .camera-photo-controls button { padding: .4rem .8rem; }
+#camera-media-controls { grid-column: 2; justify-self: center; }
+#camera-media-controls[hidden] { display: none; }
+#camera-photo-zoom-controls { grid-column: 3; justify-self: end; }
 #camera-photo-zoom-value { min-width: 4.5em; text-align: center; font-variant-numeric: tabular-nums; }
 #camera-photo-position { min-width: 3.5em; text-align: center; font-variant-numeric: tabular-nums; }
 .camera-photo-content { flex: 1; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, auto); gap: 10px; }

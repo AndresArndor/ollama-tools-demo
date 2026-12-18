@@ -9,7 +9,12 @@ import requests
 
 CHUNK_SIZE = 6000
 MAX_OFFSET = 2_000_000
-SEARCH_LIMIT = 5
+SEARCH_LIMIT = 8
+_TIME_QUALIFIERS = {
+    "сейчас", "нынешний", "нынешняя", "нынешнее", "текущий", "текущая", "текущее",
+    "действующий", "действующая", "действующее", "сегодня", "current", "currently",
+    "present", "today", "latest", "incumbent",
+}
 USER_AGENT = "OllamaToolDemo/2.0 (local educational tool)"
 _LANG_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -90,6 +95,33 @@ def _summary(title: str, lang: str) -> dict:
         "extract": data.get("extract") or "", "content_kind": "summary",
         "url": data.get("content_urls", {}).get("desktop", {}).get("page"),
     }
+
+
+def execute_selected(title: str, lang: str = "ru", original_query: str = "") -> dict:
+    """Fetch the exact article a user selected, without searching again."""
+    title = title.strip()
+    if not title:
+        return {"ok": False, "error_code": "empty_title"}
+    if len(title) > 300:
+        return {"ok": False, "error_code": "title_too_long"}
+    if not _LANG_RE.fullmatch(lang):
+        return {"ok": False, "error_code": "invalid_language"}
+    try:
+        result = _summary(title, lang)
+        result.update({"original_query": original_query or title, "requires_selection": False})
+        return result
+    except requests.Timeout:
+        return {"ok": False, "error_code": "timeout", "error": "Wikipedia timed out"}
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        return {"ok": False, "error_code": "not_found" if status == 404 else "network_error",
+                "message": "The selected Wikipedia article could not be loaded."}
+    except requests.RequestException:
+        return {"ok": False, "error_code": "network_error",
+                "message": "Wikipedia could not be reached."}
+    except (ValueError, KeyError):
+        return {"ok": False, "error_code": "invalid_response",
+                "message": "Wikipedia returned an invalid article response."}
 
 
 @lru_cache(maxsize=8)
@@ -184,8 +216,16 @@ def execute(query: str = "", lang: str = "ru", selected_title: str = "",
             chosen = selected_title
         else:
             exact = [item["title"] for item in candidates if item["exact_title_match"]]
-            qualified = [item["title"] for item in candidates
-                         if _normalize(search_query).startswith(_normalize(item["title"]) + " ")]
+            normalized_query = _normalize(search_query)
+            qualified = []
+            for item in candidates:
+                title = _normalize(item["title"])
+                if not title or not normalized_query.startswith(title + " "):
+                    continue
+                suffix = normalized_query[len(title):].split()
+                if (suffix and not any(word in _TIME_QUALIFIERS or word.isdigit()
+                                       for word in suffix)):
+                    qualified.append(item["title"])
             if len(exact) == 1:
                 chosen = exact[0]
             elif len(qualified) == 1:
