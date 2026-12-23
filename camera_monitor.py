@@ -3,6 +3,7 @@ import base64
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import subprocess
@@ -11,11 +12,12 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import Future
+from statistics import median
 from urllib.parse import quote, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
 import requests
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageStat
 from requests.auth import HTTPDigestAuth
 
 from image_inputs import normalize_image
@@ -25,9 +27,20 @@ class CameraBusy(RuntimeError):
     pass
 
 
+class CameraOperationError(RuntimeError):
+    def __init__(self, message, debug_info=None):
+        super().__init__(message)
+        self.debug_info = debug_info or {}
+
+
+class CameraAnalysisError(CameraOperationError):
+    pass
+
+
 DEFAULT_CAMERA = dict(name='', type='onvif', host='', port=8000, username='admin', password='',
                       stream_path='/live/channel0', model='', prompt='', enabled=False,
-                      trigger='motion', interval=15, cooldown=120, destinations=[], zones=[])
+                      trigger='motion', interval=15, cooldown=120, destinations=[], zones=[],
+                      motion_sensitivity=6, motion_ignore_timestamp=True)
 
 
 DEFAULT_OUTPUT_TOKENS = 256
@@ -40,6 +53,35 @@ MAX_PENDING_ANALYSES = 64
 MOTION_VIDEO_DURATIONS = (5, 15, 60)
 MAX_VIDEO_BYTES = 8 * 1024 * 1024
 MAX_ACTIVE_RECORDINGS = 4
+MOTION_CONFIRMATION_SAMPLES = 2
+MOTION_SAMPLE_HISTORY = 12
+
+
+def _ffmpeg_stderr(error):
+    value = getattr(error, 'stderr', None)
+    if isinstance(value, bytes):
+        value = value.decode('utf-8', errors='replace')
+    if not isinstance(value, str):
+        return ''
+    value = re.sub(r'(?i)rtsp://[^\s]+', '[RTSP URL redacted]', value)
+    value = re.sub(r'(?i)(password|token)([=:]\s*)[^\s,&]+', r'\1\2[REDACTED]', value)
+    return value.strip()[-800:]
+
+
+def _ffmpeg_debug(stage, error, timeout=None):
+    details = {'stage': stage, 'error_type': type(error).__name__}
+    code = getattr(error, 'returncode', None)
+    if isinstance(code, int):
+        details['exit_code'] = code
+    number = getattr(error, 'errno', None)
+    if isinstance(number, int):
+        details['errno'] = number
+    if timeout is not None:
+        details['timeout_seconds'] = timeout
+    stderr = _ffmpeg_stderr(error)
+    if stderr:
+        details['stderr_preview'] = stderr
+    return details
 
 
 def camera_rules(camera):
@@ -156,6 +198,10 @@ def validate_camera(body, previous, channels):
         raise ValueError('Choose a connection and trigger type.')
     if type(result['enabled']) is not bool:
         raise ValueError('Invalid monitoring state.')
+    if type(result['motion_sensitivity']) is not int or not 1 <= result['motion_sensitivity'] <= 10:
+        raise ValueError('Motion sensitivity must be from 1 to 10.')
+    if type(result['motion_ignore_timestamp']) is not bool:
+        raise ValueError('Choose whether to ignore the timestamp overlay.')
     for key, lo, hi in (('port', 1, 65535), ('interval', 5, 3600), ('cooldown', 5, 86400)):
         if type(result[key]) is not int or not lo <= result[key] <= hi:
             raise ValueError(f'{key} must be between {lo} and {hi}.')
@@ -190,49 +236,77 @@ def onvif_stream(camera):
     session.trust_env = False
     session.auth = HTTPDigestAuth(camera['username'], camera['password'])
 
-    def soap(path, body):
+    def soap(stage, path, body):
         envelope = ('<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
                     'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
                     'xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body>' + body + '</s:Body></s:Envelope>')
-        with session.post(base + path, data=envelope, headers={'Content-Type': 'application/soap+xml; charset=utf-8'},
-                          timeout=(3, 5), allow_redirects=False, stream=True) as response:
+        try:
+            response_context = session.post(base + path, data=envelope,
+                headers={'Content-Type': 'application/soap+xml; charset=utf-8'},
+                timeout=(3, 5), allow_redirects=False, stream=True)
+        except requests.Timeout as exc:
+            raise CameraOperationError('Could not retrieve the camera stream through ONVIF.',
+                {'stage': stage, 'error_type': type(exc).__name__, 'timeout_seconds': 5}) from None
+        except requests.RequestException as exc:
+            raise CameraOperationError('Could not retrieve the camera stream through ONVIF.',
+                {'stage': stage, 'error_type': type(exc).__name__}) from None
+        with response_context as response:
             if response.status_code == 401:
-                raise RuntimeError('Camera rejected the ONVIF credentials.')
+                raise CameraOperationError('Camera rejected the ONVIF credentials.',
+                                           {'stage': stage, 'http_status': response.status_code})
             if response.status_code != 200:
-                raise RuntimeError('Camera ONVIF request failed.')
+                raise CameraOperationError('Camera ONVIF request failed.',
+                                           {'stage': stage, 'http_status': response.status_code})
             data = response.raw.read(1024 * 1024 + 1, decode_content=True)
             if len(data) > 1024 * 1024:
-                raise RuntimeError('Camera response is too large.')
-            return ET.fromstring(data)
+                raise CameraOperationError('Camera response is too large.',
+                    {'stage': stage, 'response_bytes': len(data), 'limit_bytes': 1048576})
+            try:
+                return ET.fromstring(data)
+            except ET.ParseError as exc:
+                raise CameraOperationError('The camera returned invalid ONVIF XML.',
+                    {'stage': stage, 'error_type': type(exc).__name__, 'response_bytes': len(data)}) from None
 
     try:
-        capabilities = soap('/onvif/device_service', '<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>Media</Category></GetCapabilities>')
+        capabilities = soap('onvif_capabilities', '/onvif/device_service', '<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>Media</Category></GetCapabilities>')
         media = capabilities.findtext('.//{*}Media/{*}XAddr')
         endpoint = urlsplit(media or base + '/onvif/media_service')
-        if endpoint.scheme != 'http' or endpoint.hostname != camera['host'] or (endpoint.port or 80) != camera['port']:
-            raise RuntimeError('ONVIF media endpoint does not match the camera.')
+        same_host = endpoint.hostname == camera['host']
+        same_port = (endpoint.port or 80) == camera['port']
+        if endpoint.scheme != 'http' or not same_host or not same_port:
+            raise CameraOperationError('ONVIF media endpoint does not match the camera.',
+                {'stage': 'onvif_endpoint_validation', 'http_scheme': endpoint.scheme == 'http',
+                 'host_matches_camera': same_host, 'port_matches_camera': same_port})
         path = endpoint.path
-        profiles = soap(path, '<trt:GetProfiles/>')
+        profiles = soap('onvif_profiles', path, '<trt:GetProfiles/>')
         profile = profiles.find('.//{*}Profiles')
         if profile is None or not re.fullmatch(r'[\w.:-]{1,128}', profile.get('token', '')):
-            raise RuntimeError('Camera did not provide a usable media profile.')
+            raise CameraOperationError('Camera did not provide a usable media profile.',
+                {'stage': 'onvif_profiles', 'profile_found': profile is not None,
+                 'profile_token_valid': bool(profile is not None and re.fullmatch(r'[\w.:-]{1,128}', profile.get('token', '')))})
         token = profile.get('token')
-        response = soap(path, '<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>'
+        response = soap('onvif_stream_uri', path, '<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>'
                         '<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>'
                         f'<trt:ProfileToken>{token}</trt:ProfileToken></trt:GetStreamUri>')
         return checked_stream(camera, response.findtext('.//{*}Uri') or '')
-    except (requests.RequestException, ET.ParseError, ValueError):
-        raise RuntimeError('Could not retrieve the camera stream through ONVIF.') from None
+    except (requests.RequestException, ET.ParseError, ValueError) as exc:
+        raise CameraOperationError('Could not retrieve the camera stream through ONVIF.',
+            {'stage': 'onvif_validation', 'error_type': type(exc).__name__}) from None
     finally:
         session.close()
 
 
 def checked_stream(camera, url):
     parts = urlsplit(url)
-    if parts.scheme != 'rtsp' or parts.hostname != camera['host']:
-        raise RuntimeError('Camera returned an invalid RTSP address.')
+    same_host = parts.hostname == camera['host']
+    if parts.scheme != 'rtsp' or not same_host:
+        raise CameraOperationError('Camera returned an invalid RTSP address.',
+            {'stage': 'rtsp_uri_validation', 'rtsp_scheme': parts.scheme == 'rtsp',
+             'host_matches_camera': same_host})
     if not parts.path or parts.fragment:
-        raise RuntimeError('Camera returned an invalid RTSP path.')
+        raise CameraOperationError('Camera returned an invalid RTSP path.',
+            {'stage': 'rtsp_uri_validation', 'path_present': bool(parts.path),
+             'fragment_present': bool(parts.fragment)})
     # Some Tuya cameras use an opaque credential-derived path and require no userinfo.
     host = f"{camera['host']}:{parts.port or 554}"
     if camera['username']:
@@ -255,8 +329,18 @@ def capture(camera):
                                 capture_output=True, timeout=20, check=True)
         attachment = normalize_image(result.stdout, 'camera.jpg')
         return base64.b64decode(attachment['data'])
-    except (OSError, subprocess.SubprocessError, ValueError):
-        raise RuntimeError('Could not capture a frame from the camera stream.') from None
+    except subprocess.TimeoutExpired as exc:
+        raise CameraOperationError('Could not capture a frame from the camera stream.',
+                                   _ffmpeg_debug('ffmpeg_snapshot', exc, 20)) from None
+    except subprocess.CalledProcessError as exc:
+        raise CameraOperationError('Could not capture a frame from the camera stream.',
+                                   _ffmpeg_debug('ffmpeg_snapshot', exc)) from None
+    except OSError as exc:
+        raise CameraOperationError('Could not capture a frame from the camera stream.',
+                                   _ffmpeg_debug('ffmpeg_snapshot', exc)) from None
+    except (subprocess.SubprocessError, ValueError) as exc:
+        raise CameraOperationError('Could not capture a frame from the camera stream.',
+            {'stage': 'image_decode', 'error_type': type(exc).__name__}) from None
 
 
 def record_motion_video(camera):
@@ -281,15 +365,25 @@ def record_motion_video(camera):
                             '-pix_fmt', 'yuv420p', '-crf', '25', '-maxrate', '2000k',
                             '-bufsize', '2000k', '-movflags', '+faststart',
                             '-fs', str(max_bytes), '-f', 'mp4', '-y', f'/proc/self/fd/{fd}'],
-                           pass_fds=(fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            pass_fds=(fd,), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                            timeout=duration + 25, check=True)
             output.seek(0)
             video = output.read(max_bytes + 1)
             if len(video) < 1024 or len(video) > max_bytes:
                 raise ValueError('Invalid recorded clip size')
             return video
-    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
-        raise RuntimeError('Could not record the camera video.') from None
+    except subprocess.TimeoutExpired as exc:
+        raise CameraOperationError('Could not record the camera video.',
+                                   _ffmpeg_debug('ffmpeg_video', exc, duration + 25)) from None
+    except subprocess.CalledProcessError as exc:
+        raise CameraOperationError('Could not record the camera video.',
+                                   _ffmpeg_debug('ffmpeg_video', exc)) from None
+    except OSError as exc:
+        raise CameraOperationError('Could not record the camera video.',
+                                   _ffmpeg_debug('ffmpeg_video', exc)) from None
+    except (subprocess.SubprocessError, ValueError, AttributeError) as exc:
+        raise CameraOperationError('Could not record the camera video.',
+            {'stage': 'video_validation', 'error_type': type(exc).__name__}) from None
 
 
 def motion_image(jpeg):
@@ -297,17 +391,189 @@ def motion_image(jpeg):
         return image.convert('L').resize((160, 90))
 
 
-def motion_zones(before, after, zones):
-    difference = ImageChops.difference(before, after)
+def motion_details(before, after, zones, sensitivity=6, ignore_timestamp=True):
+    difference, broad_lighting, exposure = _lighting_compensated_difference(before, after)
+    # This camera burns a changing date/time stamp into the upper-left corner.
+    # It is not scene motion and otherwise creates a persistent local trigger.
+    if ignore_timestamp:
+        overlay_right, overlay_bottom = min(44, before.width), min(11, before.height)
+        for y in range(overlay_bottom):
+            for x in range(overlay_right):
+                difference.putpixel((x, y), 0)
     zones = zones or [{'name': 'Full frame', 'rect': [0, 0, 100, 100]}]
+    local_threshold = 4.5 - .4 * (sensitivity - 1)
     moved = []
+    zone_details = []
     for zone in zones:
         x1, y1, x2, y2 = zone['rect']
         crop = difference.crop((int(x1 * 1.6), int(y1 * .9), max(int(x1 * 1.6) + 1, int(x2 * 1.6)),
                                 max(int(y1 * .9) + 1, int(y2 * .9))))
-        if ImageStat.Stat(crop).mean[0] >= 4:
+        # Retain the strong whole-zone signal, and also look for a small moving
+        # object anywhere in the zone. Overlapping windows keep this sensitive
+        # to distant people without lowering the whole-frame threshold to noise.
+        mean_change = ImageStat.Stat(crop).mean[0]
+        local_motion = _local_motion_detected(crop, local_threshold)
+        coherent_regions = _coherent_motion_regions(crop, local_threshold,
+            offset=(int(x1 * 1.6), int(y1 * .9)))
+        zone_details.append({'name': zone['name'], 'mean_change': round(mean_change, 2),
+                             'local_motion': local_motion, 'coherent_regions': coherent_regions})
+        if mean_change >= 4 or local_motion:
             moved.append(zone['name'])
-    return moved
+    pixels = difference.get_flattened_data()
+    diagnostics = {
+        'sensitivity': sensitivity,
+        'local_threshold': round(local_threshold, 2),
+        'mean_change': round(ImageStat.Stat(difference).mean[0], 2),
+        'changed_pixels_percent': round(100 * sum(value >= local_threshold for value in pixels) / len(pixels), 1),
+        'broad_lighting_compensated': broad_lighting,
+        'exposure_normalization': ({'gain': round(exposure['gain'], 3), 'offset': round(exposure['offset'], 2)}
+                                   if broad_lighting else None),
+        'zones': zone_details,
+    }
+    return moved, diagnostics, difference
+
+
+def _motion_regions(diagnostics):
+    return [{'zone': zone['name'], **region} for zone in diagnostics.get('zones', [])
+            for region in zone.get('coherent_regions', [])]
+
+
+def _motion_regions_track(previous, current):
+    return any(first['zone'] == second['zone'] and _regions_track([first], [second])
+               for first in previous for second in current)
+
+
+def motion_zones(before, after, zones, sensitivity=6, ignore_timestamp=True):
+    return motion_details(before, after, zones, sensitivity, ignore_timestamp)[0]
+
+
+def motion_map_png_base64(difference):
+    """Encode a tiny red heatmap of frame-to-frame pixel differences."""
+    image = Image.new('RGB', difference.size)
+    image.putdata([(min(255, value * 32), min(255, max(0, value - 4) * 18), 0)
+                   for value in difference.get_flattened_data()])
+    output = io.BytesIO()
+    image.save(output, format='PNG', optimize=True)
+    return base64.b64encode(output.getvalue()).decode('ascii')
+
+
+def motion_sample_jpeg_base64(jpeg):
+    """Keep a compact color frame for the short diagnostic sample sequence."""
+    with Image.open(io.BytesIO(jpeg)) as source:
+        image = source.convert('RGB')
+        image.thumbnail((320, 180))
+        output = io.BytesIO()
+        image.save(output, format='JPEG', quality=62, optimize=True)
+    return base64.b64encode(output.getvalue()).decode('ascii')
+
+
+def _lighting_compensated_difference(before, after):
+    """Remove smooth frame-wide illumination changes without erasing local motion."""
+    width, height = before.size
+    before_pixels, after_pixels = before.get_flattened_data(), after.get_flattened_data()
+    tile_width, tile_height = 40, 30
+    offsets = []
+    for top in range(0, height, tile_height):
+        for left in range(0, width, tile_width):
+            deltas = []
+            for y in range(top, min(top + tile_height, height)):
+                start = y * width + left
+                end = y * width + min(left + tile_width, width)
+                deltas.extend(after_pixels[index] - before_pixels[index] for index in range(start, end))
+            offsets.append(median(deltas) if deltas else 0)
+    positive = [value for value in offsets if value >= 1.5]
+    negative = [value for value in offsets if value <= -1.5]
+    broad_lighting = max(len(positive), len(negative)) >= math.ceil(len(offsets) * .58)
+    residual = Image.new('L', before.size)
+    exposure = {'gain': 1.0, 'offset': 0.0}
+    if broad_lighting:
+        # Match robust frame luminance percentiles first. Camera auto-exposure
+        # can shift most pixels at once; a global affine correction removes that
+        # shift while preserving small moving objects, which barely affect the
+        # frame-wide percentiles.
+        def percentile(histogram, fraction):
+            target = sum(histogram) * fraction
+            total = 0
+            for value, count in enumerate(histogram):
+                total += count
+                if total >= target:
+                    return value
+            return 255
+
+        before_histogram, after_histogram = before.histogram(), after.histogram()
+        before_low, before_mid, before_high = (percentile(before_histogram, p) for p in (.1, .5, .9))
+        after_low, after_mid, after_high = (percentile(after_histogram, p) for p in (.1, .5, .9))
+        after_span = max(1, after_high - after_low)
+        before_span = max(1, before_high - before_low)
+        gain = max(.5, min(2, before_span / after_span))
+        offset = before_mid - gain * after_mid
+        exposure = {'gain': gain, 'offset': offset}
+        corrected = [max(0, min(255, round(value * gain + offset))) for value in after_pixels]
+        output = [abs(corrected[index] - before_pixels[index]) for index in range(width * height)]
+    else:
+        output = [abs(after_pixels[index] - before_pixels[index]) for index in range(width * height)]
+    residual.putdata(output)
+    return residual, broad_lighting, exposure
+
+
+def _local_motion_detected(crop, threshold):
+    window, stride = 8, 4
+    width, height = crop.size
+    if width < window or height < window:
+        return ImageStat.Stat(crop).mean[0] >= threshold
+    hits = []
+    for top in range(0, height - window + 1, stride):
+        for left in range(0, width - window + 1, stride):
+            if ImageStat.Stat(crop.crop((left, top, left + window, top + window))).mean[0] >= threshold:
+                hits.append((left, top))
+    return any(abs(x1 - x2) <= window and abs(y1 - y2) <= window
+               for index, (x1, y1) in enumerate(hits) for x2, y2 in hits[index + 1:])
+
+
+def _coherent_motion_regions(crop, threshold, *, offset=(0, 0), min_pixels=8, max_pixels=1000):
+    """Return compact, high-contrast changed blobs; ignore isolated codec specks and broad light fields."""
+    cutoff = max(3, math.ceil(threshold * 1.6))
+    pixels = crop.get_flattened_data()
+    width, height = crop.size
+    active = {index for index, value in enumerate(pixels) if value >= cutoff}
+    regions = []
+    while active:
+        seed = active.pop()
+        stack = [seed]
+        component = [seed]
+        while stack:
+            index = stack.pop()
+            x, y = index % width, index // width
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if not dx and not dy:
+                        continue
+                    nx, ny = x + dx, y + dy
+                    candidate = ny * width + nx
+                    if 0 <= nx < width and 0 <= ny < height and candidate in active:
+                        active.remove(candidate)
+                        stack.append(candidate)
+                        component.append(candidate)
+        area = len(component)
+        if min_pixels <= area <= max_pixels:
+            xs = [index % width for index in component]
+            ys = [index // width for index in component]
+            regions.append({'x': min(xs) + offset[0], 'y': min(ys) + offset[1],
+                            'right': max(xs) + offset[0], 'bottom': max(ys) + offset[1],
+                            'pixels': area})
+    return sorted(regions, key=lambda region: region['pixels'], reverse=True)[:8]
+
+
+def _regions_track(previous, current, max_shift=24):
+    for first in previous:
+        x1 = (first['x'] + first['right']) / 2
+        y1 = (first['y'] + first['bottom']) / 2
+        for second in current:
+            x2 = (second['x'] + second['right']) / 2
+            y2 = (second['y'] + second['bottom']) / 2
+            if math.hypot(x1 - x2, y1 - y2) <= max_shift:
+                return True
+    return False
 
 
 class CameraMonitor:
@@ -324,6 +590,8 @@ class CameraMonitor:
         self.job_ready = threading.Event()
         self.thread = None
         self.previous = {}
+        self.motion_candidates = {}
+        self.motion_sample_history = {}
         self.due = {}
         self.cooldown = {}
         self.rule_settings = {}
@@ -356,16 +624,59 @@ class CameraMonitor:
             self.manual.append(key)
         self.wake.set()
 
+    def queue_saved_image(self, identifier, rule_id, settings, jpeg, zones, captured_at, prompt, source_event):
+        key = (identifier, rule_id, True)
+        with self.lock:
+            if key in self.inflight:
+                raise CameraBusy('A test for this analysis rule is already queued.')
+            if len(self.inflight) >= MAX_PENDING_ANALYSES:
+                raise CameraBusy('The camera analysis queue is full.')
+            self.inflight.add(key)
+            self.jobs.append((key, settings, jpeg, zones, captured_at, None, prompt, source_event, None, None))
+        self.job_ready.set()
+
     def start(self):
         if self.thread is None:
             self.thread = threading.Thread(target=self.run, daemon=True, name='camera-capture')
             self.thread.start()
             threading.Thread(target=self.process, daemon=True, name='camera-analysis').start()
 
-    def record_error(self, key, settings, error, jpeg=None, captured_at=None):
-        message = str(error) if type(error) is RuntimeError else 'Camera operation failed.'
-        self.registry.add_event(key[0], {'error': message, 'delivery': [], 'test': key[2],
-            'rule_id': key[1], 'rule_name': settings['rule_name'], 'captured_at': captured_at or time.time()}, jpeg)
+    def record_error(self, key, settings, error, jpeg=None, captured_at=None, clip=None,
+                     prompt_override=None, source_event=None, motion_debug=None, motion_samples=None):
+        message = str(error) if isinstance(error, RuntimeError) else 'Camera operation failed.'
+        debug = {
+            'stage': 'analysis' if isinstance(error, CameraAnalysisError) else 'camera_pipeline',
+            'error_type': type(error).__name__,
+            'model': settings.get('model'),
+            'notification_mode': settings.get('notification_mode'),
+            'trigger': settings.get('trigger'),
+            'output_tokens': settings.get('output_tokens'),
+        }
+        if isinstance(getattr(error, 'debug_info', None), dict):
+            debug.update(error.debug_info)
+        video = None
+        if clip is not None and not key[2]:
+            with self.lock:
+                self.active_status = f"Finishing motion recording · {settings['rule_name']}"
+            try:
+                video = clip.result()
+            except Exception as exc:
+                debug['video_error'] = 'The motion video could not be finalized.'
+                if isinstance(getattr(exc, 'debug_info', None), dict):
+                    debug['video_debug'] = exc.debug_info
+        result = {'error': message, 'debug': debug, 'delivery': [], 'test': key[2],
+            'rule_id': key[1], 'rule_name': settings['rule_name'], 'model': settings.get('model'),
+            'captured_at': captured_at or time.time()}
+        if prompt_override is not None:
+            result.update(prompt_override=prompt_override, retest_of=source_event)
+        if motion_debug is not None:
+            result['motion_debug'] = motion_debug
+        if video is not None:
+            result['video_duration'] = settings.get('video_duration', RULE_DEFAULTS['video_duration'])
+            result['video_audio_requested'] = bool(settings.get('record_audio'))
+        encoded_samples = (json.dumps(motion_samples, separators=(',', ':')).encode('utf-8')
+                           if motion_samples else None)
+        self.registry.add_event(key[0], result, jpeg, video=video, motion_samples=encoded_samples)
         self.update(key[0], status=message)
 
     def release(self, key):
@@ -378,8 +689,12 @@ class CameraMonitor:
     def record_clip(self, camera, future):
         try:
             future.set_result(record_motion_video(camera))
-        except Exception:
-            future.set_exception(RuntimeError('Could not record the camera video.'))
+        except CameraOperationError as exc:
+            future.set_exception(exc)
+        except Exception as exc:
+            future.set_exception(CameraOperationError('Could not record the camera video.',
+                                                       {'stage': 'video_recorder',
+                                                        'error_type': type(exc).__name__}))
         finally:
             with self.lock:
                 identifier = camera['id']
@@ -389,7 +704,8 @@ class CameraMonitor:
                 else:
                     del self.recordings[identifier]
 
-    def enqueue_frame(self, key, settings, jpeg, zones, captured_at, recording=None):
+    def enqueue_frame(self, key, settings, jpeg, zones, captured_at, recording=None, motion_debug=None,
+                      motion_samples=None):
         with self.lock:
             if not key[2]:
                 if key in self.inflight:
@@ -415,7 +731,8 @@ class CameraMonitor:
                             if not self.recordings[identifier]:
                                 del self.recordings[identifier]
                             clip.set_exception(RuntimeError('Could not start camera video recording.'))
-            self.jobs.append((key, settings, jpeg, zones, captured_at, clip))
+            self.jobs.append((key, settings, jpeg, zones, captured_at, clip, None, None, motion_debug,
+                              motion_samples))
         self.job_ready.set()
         return True
 
@@ -429,9 +746,13 @@ class CameraMonitor:
         for key in list(self.rule_settings):
             if rules.get(key) != self.rule_settings[key]:
                 self.previous.pop(key, None)
+                self.motion_candidates.pop(key, None)
                 self.due.pop(key, None)
                 with self.lock:
                     self.cooldown.pop(key, None)
+        for key in list(self.motion_candidates):
+            if key not in rules:
+                self.motion_candidates.pop(key, None)
         self.rule_settings = rules
         for key in manual[:]:
             if key[:2] not in rules:
@@ -471,30 +792,69 @@ class CameraMonitor:
                 jpeg = capture(camera)
                 captured_at = time.time()
                 frame = motion_image(jpeg)
+                sample_entry = {'captured_at': captured_at, 'image_base64': motion_sample_jpeg_base64(jpeg)}
+                history = self.motion_sample_history.setdefault(identifier, deque(maxlen=MOTION_SAMPLE_HISTORY))
+                history.append(sample_entry)
                 recordings = {}
                 for key, settings in candidates:
                     moved = []
+                    motion_debug = None
                     if not key[2] and settings['trigger'] == 'motion':
                         before = self.previous.get(key[:2])
                         self.previous[key[:2]] = frame
+                        motion_diagnostics = None
+                        difference = None
                         if before is not None:
-                            moved = motion_zones(before, frame, settings['zones'])
+                            moved, motion_diagnostics, difference = motion_details(
+                                before, frame, settings['zones'], settings.get('motion_sensitivity', 6),
+                                settings.get('motion_ignore_timestamp', True))
+                            sample_entry['detector'] = motion_diagnostics
+                            sample_entry['motion_zones'] = moved
                         if not moved:
+                            self.motion_candidates.pop(key[:2], None)
                             continue
-                    with self.lock:
-                        cooling = time.monotonic() < self.cooldown.get(key[:2], 0)
-                    if key[2] or not cooling:
-                        recording = None
-                        if not key[2] and settings['trigger'] == 'motion' and settings['record_video']:
-                            recording_options = (settings['video_duration'], settings['record_audio'])
-                            if recording_options not in recordings:
-                                recordings[recording_options] = Future()
-                            recording = recordings[recording_options]
-                        if not self.enqueue_frame(key, settings, jpeg, moved, captured_at, recording):
-                            self.record_error(key, settings, RuntimeError('Camera analysis queue is full.'), jpeg, captured_at)
+                        with self.lock:
+                            pending = key in self.inflight
+                            cooling = time.monotonic() < self.cooldown.get(key[:2], 0)
+                        if pending or cooling:
+                            self.motion_candidates.pop(key[:2], None)
+                            continue
+                        regions = _motion_regions(motion_diagnostics)
+                        if not regions:
+                            self.motion_candidates.pop(key[:2], None)
+                            continue
+                        previous_candidate = self.motion_candidates.get(key[:2])
+                        if (previous_candidate is None or
+                                not _motion_regions_track(previous_candidate['regions'], regions)):
+                            self.motion_candidates[key[:2]] = {'captured_at': captured_at, 'zones': moved,
+                                                               'regions': regions}
+                            continue
+                        motion_debug = {
+                            'confirmation_samples': MOTION_CONFIRMATION_SAMPLES,
+                            'sample_gap_seconds': round(max(0, captured_at - previous_candidate['captured_at']), 1),
+                            'zones': moved,
+                            'detector': motion_diagnostics,
+                            'map_png_base64': motion_map_png_base64(difference),
+                        }
+                        motion_samples = list(history)
+                        self.motion_candidates.pop(key[:2], None)
+                    else:
+                        motion_samples = None
+                    recording = None
+                    if not key[2] and settings['trigger'] == 'motion' and settings['record_video']:
+                        recording_options = (settings['video_duration'], settings['record_audio'])
+                        if recording_options not in recordings:
+                            recordings[recording_options] = Future()
+                        recording = recordings[recording_options]
+                    if not self.enqueue_frame(key, settings, jpeg, moved, captured_at, recording, motion_debug,
+                                              motion_samples):
+                        self.record_error(key, settings, RuntimeError('Camera analysis queue is full.'), jpeg,
+                                          captured_at, motion_debug=motion_debug, motion_samples=motion_samples)
                 self.update(identifier, status='Watching' if camera['enabled'] else 'Ready')
             except Exception as exc:
                 for key, settings in candidates:
+                    if not key[2] and settings['trigger'] == 'motion':
+                        self.motion_candidates.pop(key[:2], None)
                     if key[2]:
                         self.release(key)
                     self.record_error(key, settings, exc)
@@ -522,24 +882,40 @@ class CameraMonitor:
         with self.lock:
             if not self.jobs:
                 return False
-            key, settings, jpeg, zones, captured_at, clip = self.jobs[0]
+            (key, settings, jpeg, zones, captured_at, clip, prompt_override, source_event,
+             motion_debug, motion_samples) = self.jobs[0]
             self.active = key
             self.active_status = f"Analyzing {'test photo' if key[2] else 'photo'} · {settings['rule_name']}"
         waiting = False
         try:
             if self.current_settings(key) != settings:
-                self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg, captured_at)
+                self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg, captured_at,
+                                  clip, prompt_override, source_event, motion_debug, motion_samples)
             else:
                 analysis = settings
                 if settings['notification_mode'] == 'conditions' and any(
                         condition['operator'] == 'changed' for condition in settings['conditions']):
-                    previous = next((event for event in self.registry.events(key[0])
-                                     if not event.get('test') and not event.get('error')
-                                     and event.get('rule_id', 'default') == key[1]), None)
+                    events = self.registry.events(key[0])
+                    if source_event is not None:
+                        source = next((event for event in events if event['id'] == source_event), None)
+                        source_order = ((source or {}).get('captured_at', captured_at), source_event)
+                        earlier = [event for event in events if not event.get('test') and not event.get('error')
+                                   and event.get('rule_id', 'default') == key[1]
+                                   and (event.get('captured_at', 0), event['id']) < source_order]
+                        previous = max(earlier, key=lambda event: (event.get('captured_at', 0), event['id']),
+                                       default=None)
+                    else:
+                        previous = next((event for event in events
+                                         if not event.get('test') and not event.get('error')
+                                         and event.get('rule_id', 'default') == key[1]), None)
                     observations = []
                     if previous and previous.get('notification_conditions') == settings['conditions']:
                         observations = previous.get('condition_results', [])
                     analysis = {**settings, 'previous_condition_results': observations}
+                if prompt_override is not None:
+                    analysis = {**analysis, 'prompt': prompt_override}
+                if motion_debug is not None:
+                    analysis = {**analysis, 'motion_debug': motion_debug}
                 result = self.analyze(analysis, jpeg, zones)
                 if self.current_settings(key) == settings:
                     deliveries = []
@@ -560,24 +936,33 @@ class CameraMonitor:
                                           if video else self.channels.send(settings['destinations'], text, jpeg))
                         else:
                             video = None
-                            self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg, captured_at)
+                            self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg,
+                                              captured_at, clip, prompt_override, source_event, motion_debug, motion_samples)
                             return True
+                    encoded_samples = (json.dumps(motion_samples, separators=(',', ':')).encode('utf-8')
+                                       if motion_samples else None)
                     self.registry.add_event(key[0], {**result, 'delivery': deliveries, 'test': key[2],
-                        'rule_id': key[1], 'rule_name': settings['rule_name'], 'zones': zones, 'captured_at': captured_at},
-                        jpeg, video=video)
+                        'rule_id': key[1], 'rule_name': settings['rule_name'], 'model': settings['model'],
+                        **({'prompt_override': prompt_override, 'retest_of': source_event}
+                           if prompt_override is not None else {}),
+                        **({'motion_debug': motion_debug} if motion_debug is not None else {}),
+                        'zones': zones, 'captured_at': captured_at},
+                        jpeg, video=video, motion_samples=encoded_samples)
                     if not key[2]:
                         with self.lock:
                             self.cooldown[key[:2]] = time.monotonic() + settings['cooldown']
                     self.update(key[0], status='Watching' if settings['enabled'] else 'Analysis complete')
                 else:
-                    self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg, captured_at)
+                    self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg,
+                                      captured_at, clip, prompt_override, source_event, motion_debug, motion_samples)
         except CameraBusy:
             waiting = True
             with self.lock:
                 self.active_status = f"{'Test waiting' if key[2] else 'Waiting'} for Ollama · {settings['rule_name']}"
             return False
         except Exception as exc:
-            self.record_error(key, settings, exc, jpeg, captured_at)
+            self.record_error(key, settings, exc, jpeg, captured_at, clip, prompt_override, source_event,
+                              motion_debug, motion_samples)
         finally:
             if not waiting:
                 with self.lock:

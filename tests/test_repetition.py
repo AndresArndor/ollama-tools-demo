@@ -64,6 +64,36 @@ class RepetitionTests(unittest.TestCase):
         self.assertEqual(run(5_000_000_000)['state'],'benefit_detected')
         self.assertEqual(run(45_000_000_000)['state'],'not_detected')
 
+    def test_reports_ollama_cached_tokens_and_keeps_thinking_protocol_fields(self):
+        response = Mock(status_code=200, headers={}, reason='OK')
+        response.iter_lines.return_value = [json.dumps({
+            'message': {'role': 'assistant', 'thinking': 'Next step.', 'content': 'Done.'},
+            'done': True, 'prompt_eval_count': 1000, 'prompt_eval_cached_count': 720,
+            'prompt_eval_duration': 3_000_000_000,
+        })]
+        session = Mock(); session.post.return_value = response
+        events = []
+        token = ACTIVE_CONTEXT.set(ContextControl(8192, emit=lambda kind, data: events.append((kind, data))))
+        try:
+            main._ollama_chat_once(session, {
+                'model': 'test', '_preserve_thinking': True,
+                'messages': [{'role': 'assistant', 'content': 'Earlier answer', 'thinking': 'Earlier thought'},
+                             {'role': 'user', 'content': 'Continue'}],
+                'options': {'num_ctx': 8192, 'num_predict': 512},
+            }, 20)
+        finally:
+            ACTIVE_CONTEXT.reset(token)
+        sent = session.post.call_args.kwargs['json']
+        self.assertNotIn('_preserve_thinking', sent)
+        self.assertEqual(sent['messages'][0]['thinking'], 'Earlier thought')
+        status = next(data for kind, data in events
+                      if kind == 'status' and data.get('message') == 'kv_cache')
+        self.assertEqual(status['state'], 'benefit_detected')
+        self.assertTrue(status['cache_reported'])
+        self.assertEqual(status['cached_prompt_tokens'], 720)
+        self.assertEqual(status['prompt_tokens'], 1000)
+        self.assertEqual(status['cache_hit_ratio'], 0.72)
+
     def test_detects_observed_loop_and_long_phrase_loops(self):
         self.assertTrue(main.repetitive_tail('Reading this: '+ '-1'*100))
         self.assertTrue(main.repetitive_tail('Let me inspect the image again. '*12))

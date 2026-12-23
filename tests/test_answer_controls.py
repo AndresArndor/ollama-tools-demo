@@ -33,9 +33,53 @@ class AnswerControlTests(unittest.TestCase):
                           {'role': 'assistant', 'content': 'Later answer'}]},
         ]
         chat['turns'] = deepcopy(turns)
+        chat['model'] = 'test'
+        for turn in chat['turns']:
+            turn['model'] = 'test'
         chat['summary'] = {'through_turn': 2, 'data': {'assistant_claims': ['Original answer in summary']}}
         chat_store.save_chat(chat)
         return chat, photo
+
+    def test_previous_thinking_is_opt_in_and_only_replayed_for_the_same_model(self):
+        chat, _ = self.seed()
+        chat.pop('summary', None)
+        chat['turns'].append({
+            'model': 'test', 'instruction': 'Failed request', 'answer': '', 'success': False,
+            'messages': [{'role': 'user', 'content': 'Failed request'},
+                         {'role': 'assistant', 'content': '', 'thinking': 'Failed reasoning'}],
+        })
+        ordinary, _ = chat_store.context_messages(chat, model='test')
+        enabled, _ = chat_store.context_messages(chat, model='test', include_thinking=True)
+        other_model, _ = chat_store.context_messages(chat, model='other', include_thinking=True)
+        raw, _ = chat_store.context_messages(chat, model='test', include_thinking=True, raw_mode=True)
+        self.assertNotIn('Earlier thinking', json.dumps(ordinary))
+        self.assertIn('Earlier thinking', json.dumps(enabled))
+        self.assertIn('Reasoning 1', json.dumps(enabled))
+        self.assertNotIn('Failed reasoning', json.dumps(enabled))
+        self.assertNotIn('Earlier thinking', json.dumps(other_model))
+        self.assertNotIn('Earlier thinking', json.dumps(raw))
+
+    def test_generation_setting_replays_and_persists_previous_thinking(self):
+        chat, _ = self.seed()
+        chat.pop('summary', None)
+        chat_store.save_chat(chat)
+
+        def fake_run(instruction, model, **kwargs):
+            self.assertTrue(kwargs['include_previous_thinking'])
+            self.assertIn('Earlier thinking', json.dumps(kwargs['prior_messages']))
+            kwargs['run_details'].update(
+                success=True, instruction=instruction, answer='Continued answer', model=model,
+                messages=[{'role': 'user', 'content': instruction},
+                          {'role': 'assistant', 'content': 'Continued answer'}])
+
+        with patch.object(main, 'run', side_effect=fake_run):
+            response = self.client.post('/api/chats/retry-chat/messages', headers=self.headers, json={
+                'message': 'Continue the reasoning.',
+                'generation_settings': {'include_previous_thinking': True},
+            })
+            response.get_data()
+        stored = chat_store.load_chat('retry-chat', 'test')
+        self.assertTrue(stored['generation_settings']['include_previous_thinking'])
 
     def retry(self, source, index=1):
         return self.client.post('/api/chats/retry-chat/messages', headers=self.headers,

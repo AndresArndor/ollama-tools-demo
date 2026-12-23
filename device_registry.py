@@ -8,6 +8,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+MAX_CAMERA_EVENTS = 100
+
 
 def registry_path():
     bot = Path(os.getenv('OLLAMA_TELEGRAM_DB', Path(__file__).parent / '.telegram/bot.sqlite3'))
@@ -41,6 +43,8 @@ class DeviceRegistry:
                 columns = {column['name'] for column in db.execute('PRAGMA table_info(camera_events)')}
                 if 'video' not in columns:
                     db.execute('ALTER TABLE camera_events ADD COLUMN video BLOB')
+                if 'motion_samples' not in columns:
+                    db.execute('ALTER TABLE camera_events ADD COLUMN motion_samples BLOB')
                 # Deleted event IDs must never be reused by a later photograph.
                 db.execute("INSERT OR IGNORE INTO metadata(key,value) "
                            "SELECT 'camera_event_sequence', COALESCE(MAX(id),0) FROM camera_events")
@@ -97,16 +101,17 @@ class DeviceRegistry:
                 db.execute('DELETE FROM camera_events WHERE camera=?', (identifier,))
             return bool(removed)
 
-    def add_event(self, camera, result, image=None, *, video=None):
+    def add_event(self, camera, result, image=None, *, video=None, motion_samples=None):
         with self.database() as db:
             if not db.execute("SELECT 1 FROM devices WHERE kind='camera' AND id=?", (camera,)).fetchone():
                 return None
             db.execute("UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='camera_event_sequence'")
             identifier = int(db.execute("SELECT value FROM metadata WHERE key='camera_event_sequence'").fetchone()[0])
-            db.execute('INSERT INTO camera_events(id,camera,created,result,image,video) VALUES (?,?,?,?,?,?)',
-                       (identifier, camera, time.time(), json.dumps(result), image, video))
+            db.execute('INSERT INTO camera_events(id,camera,created,result,image,video,motion_samples) VALUES (?,?,?,?,?,?,?)',
+                       (identifier, camera, time.time(), json.dumps(result), image, video, motion_samples))
             db.execute('DELETE FROM camera_events WHERE camera=? AND id NOT IN '
-                       '(SELECT id FROM camera_events WHERE camera=? ORDER BY id DESC LIMIT 50)', (camera, camera))
+                       '(SELECT id FROM camera_events WHERE camera=? ORDER BY id DESC LIMIT ?)',
+                       (camera, camera, MAX_CAMERA_EVENTS))
             return identifier
 
     def delete_events(self, camera, ids=None):
@@ -126,9 +131,11 @@ class DeviceRegistry:
 
     def events(self, camera):
         with self.database() as db:
-            rows = db.execute('SELECT id,created,result,image IS NOT NULL AS has_image,video IS NOT NULL AS has_video FROM camera_events '
+            rows = db.execute('SELECT id,created,result,image IS NOT NULL AS has_image,video IS NOT NULL AS has_video,'
+                              'motion_samples IS NOT NULL AS has_motion_samples FROM camera_events '
                               'WHERE camera=? ORDER BY id DESC', (camera,)).fetchall()
             return [dict(id=row['id'], created=row['created'], has_image=bool(row['has_image']), has_video=bool(row['has_video']),
+                         has_motion_samples=bool(row['has_motion_samples']),
                          **json.loads(row['result'])) for row in rows]
 
     def event_image(self, camera, event):
@@ -140,3 +147,11 @@ class DeviceRegistry:
         with self.database() as db:
             row = db.execute('SELECT video FROM camera_events WHERE camera=? AND id=?', (camera, event)).fetchone()
             return row['video'] if row else None
+
+    def event_motion_samples(self, camera, event):
+        with self.database() as db:
+            row = db.execute('SELECT motion_samples FROM camera_events WHERE camera=? AND id=?',
+                             (camera, event)).fetchone()
+            if not row or row['motion_samples'] is None:
+                return None
+            return json.loads(row['motion_samples'])

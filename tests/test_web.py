@@ -239,6 +239,18 @@ class WebApiTests(unittest.TestCase):
         self.assertTrue(deleted.get_json()["deleted"])
         self.assertEqual(self.client.get("/api/chats/web-test", headers=self.headers).status_code, 404)
 
+    def test_inference_availability_waits_for_camera_analysis(self):
+        with patch.object(web_app, '_CAMERA_ACTIVE', True), \
+                patch.object(web_app, '_TELEGRAM_ACTIVE', False), \
+                patch.object(web_app, '_ACTIVE_JOBS', {}), \
+                patch.object(web_app, '_TITLE_JOBS', set()), \
+                patch.object(web_app, '_MODEL_LOAD_ACTIVE', False), \
+                patch.object(web_app.BENCHMARKS, 'running', return_value=False):
+            response = self.client.get('/api/inference/availability', headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.get_json()['available'])
+        self.assertTrue(response.get_json()['camera_generating'])
+
     def test_thinking_setting_is_kept_per_chat_and_used_by_messages(self):
         created = self.client.post('/api/chats', headers=self.headers,
                                    json={'id':'think-chat','model':'test','thinking':'off'})
@@ -374,7 +386,7 @@ class WebApiTests(unittest.TestCase):
     def test_generation_settings_are_validated_saved_and_used(self):
         self.assertEqual(web_app.generation_settings(None)['keep_alive'], '15m')
         settings={'temperature':0.7,'max_output_tokens':777,'max_tool_iterations':6,
-                  'timeout':90,'keep_alive':'10m'}
+                  'timeout':90,'keep_alive':'10m','include_previous_thinking':False}
         created=self.client.post('/api/chats',headers=self.headers,
                                  json={'id':'settings','model':'test','generation_settings':settings})
         self.assertEqual(created.status_code,201)

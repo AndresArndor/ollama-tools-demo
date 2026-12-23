@@ -47,14 +47,28 @@ Unsent drafts are not guaranteed to survive page reload or process termination.
 - Keyboard and system-bar insets handled by the native layout.
 - Editable URL/token, show-token toggle, explicit connection test, reconnect and
   offline/error screens. Certificates are never silently bypassed.
-- Only the INTERNET permission; no microphone, camera, all-files or contacts
-  permissions. HTTP is supported for the existing LAN server.
+- The app uses INTERNET plus Bluetooth connect/advertise permissions for the
+  optional relay; it does not request microphone, camera, all-files or contacts
+  access. HTTP is supported for the existing LAN server.
 - No token, server address or user chat data is embedded in the APK. Native saved
   tokens use Android Keystore AES-GCM. The existing web UI also stores its login
   token in the app's private WebView site storage. App backup is disabled.
 - Tokens are injected before the chat JavaScript starts, only for the configured
   server origin. There is no exposed native JavaScript bridge. HTTPS pages cannot
   load mixed HTTP content; external navigations do not receive native credentials.
+
+## Bluetooth SPP text bridge
+
+The Android app contains a foreground Bluetooth SPP text relay for paired
+clients that implement the documented text protocol. It forwards messages to
+the Ollama Chat server configured in this app. The Android phone still needs
+Wi-Fi or another network path to the PC.
+
+Tap **Bluetooth**, grant Android's Bluetooth permissions, start the bridge and
+accept the discoverability prompt. Pair the client from its Bluetooth settings
+and connect to the SPP service. Each Bluetooth connection creates a saved chat
+on the server. This version uses Bluetooth SPP text, not headset audio.
+Rebuild the APK to include the relay.
 
 Keep Android System WebView current. Physical Xiaomi/MIUI behavior still needs
 checking on the user's device; a compiled APK and host checks are not a physical

@@ -304,7 +304,8 @@ def estimated_input_tokens(payload: dict) -> int:
     return math.ceil(estimate(visible) * 1.25) + 256
 
 
-def budget_payload(payload: dict, on_compaction=None, on_usage=None) -> dict:
+def budget_payload(payload: dict, on_compaction=None, on_usage=None, *,
+                   preserve_thinking: bool = False) -> dict:
     """Compact evidence before rejecting; preserve users, schemas and tool-call IDs."""
     payload = deepcopy(payload)
     options = payload.setdefault('options', {})
@@ -346,13 +347,16 @@ def budget_payload(payload: dict, on_compaction=None, on_usage=None) -> dict:
     if fits():
         return payload
 
-    # Deliberately drop private reasoning only under pressure, oldest first.
-    for message in payload.get('messages', []):
-        if message.get('thinking'):
-            message.pop('thinking')
-            record('thinking_removed')
-            if fits():
-                return payload
+    # Drop private reasoning under pressure unless the user explicitly asked
+    # to replay it. In preserve mode, keep Ollama's assistant protocol intact
+    # and continue compacting tool evidence before reporting a budget error.
+    if not preserve_thinking:
+        for message in payload.get('messages', []):
+            if message.get('thinking'):
+                message.pop('thinking')
+                record('thinking_removed')
+                if fits():
+                    return payload
 
     for limit in (3000, 1500, 750, 350):
         for message, data in decoded:

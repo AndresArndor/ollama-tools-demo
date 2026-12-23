@@ -153,12 +153,15 @@ class CameraModuleTests(unittest.TestCase):
         camera = self.registry.save('camera', settings)
         monitor = CameraMonitor(self.registry, channels,
                                 Mock(return_value={'notify': True, 'message': 'matched'}), Mock())
-        def jpeg(color):
+        def jpeg(color, object_rect=None):
             buf = io.BytesIO()
-            Image.new('RGB', (160, 90), color).save(buf, 'JPEG')
+            image = Image.new('RGB', (160, 90), color)
+            if object_rect:
+                image.paste('white', object_rect)
+            image.save(buf, 'JPEG')
             return buf.getvalue()
         channels.send.return_value = []
-        with patch('camera_monitor.capture', side_effect=[jpeg('black'), jpeg('white')]), \
+        with patch('camera_monitor.capture', side_effect=[jpeg('black'), jpeg('black', (30, 20, 45, 70))]), \
                 patch('camera_monitor.time.monotonic', return_value=100) as clock, \
                 patch('camera_monitor.record_motion_video', side_effect=lambda rule: b'audio' if rule['record_audio'] else b'silent') as record:
             monitor.sample_once()
@@ -185,11 +188,14 @@ class CameraModuleTests(unittest.TestCase):
                       for duration in (5, 15, 60)]}, {}, channels))
         monitor = CameraMonitor(self.registry, channels,
                                 Mock(return_value={'notify': True, 'message': 'matched'}), Mock())
-        def jpeg(color):
+        def jpeg(color, object_rect=None):
             buf = io.BytesIO()
-            Image.new('RGB', (160, 90), color).save(buf, 'JPEG')
+            image = Image.new('RGB', (160, 90), color)
+            if object_rect:
+                image.paste('white', object_rect)
+            image.save(buf, 'JPEG')
             return buf.getvalue()
-        with patch('camera_monitor.capture', side_effect=[jpeg('black'), jpeg('white')]), \
+        with patch('camera_monitor.capture', side_effect=[jpeg('black'), jpeg('black', (30, 20, 45, 70))]), \
                 patch('camera_monitor.time.monotonic', return_value=100) as clock, \
                 patch('camera_monitor.record_motion_video', side_effect=lambda settings: str(settings['video_duration']).encode()):
             monitor.sample_once()
@@ -341,10 +347,12 @@ class CameraModuleTests(unittest.TestCase):
         camera = self.registry.save('camera', settings)
         analyze = Mock(return_value={'notify': False, 'message': 'Observed scene'})
         monitor = CameraMonitor(self.registry, channels, analyze, Mock())
-        def jpeg(color):
-            buf = io.BytesIO(); Image.new('RGB', (160, 90), color).save(buf, 'JPEG'); return buf.getvalue()
-        before, after = jpeg('black'), jpeg('white')
-        with patch('camera_monitor.capture', side_effect=[before, after]) as capture, \
+        def jpeg(color, object_rect=None):
+            buf = io.BytesIO(); image = Image.new('RGB', (160, 90), color)
+            if object_rect:
+                image.paste('white', object_rect)
+            image.save(buf, 'JPEG'); return buf.getvalue()
+        with patch('camera_monitor.capture', side_effect=[jpeg('black'), jpeg('black', (30, 20, 45, 70))]) as capture, \
                 patch('camera_monitor.time.monotonic', return_value=100) as clock:
             monitor.sample_once()
             self.assertEqual(monitor.status(camera['id'])['queued'], 1)
@@ -432,6 +440,23 @@ class CameraModuleTests(unittest.TestCase):
         zones = [{'name': 'Left', 'rect': [0, 0, 50, 100]}, {'name': 'Right', 'rect': [50, 0, 100, 100]}]
         self.assertEqual(motion_zones(sample(False), sample(True), zones), ['Left'])
 
+    def test_motion_zones_suppress_broad_light_change_and_keep_local_object(self):
+        before = Image.new('L', (160, 90))
+        before.putdata([70 if (x // 8 + y // 8) % 2 else 100
+                        for y in range(90) for x in range(160)])
+        lit = Image.eval(before, lambda pixel: pixel + 30)
+        zones = [{'name': 'Left', 'rect': [0, 0, 50, 100]},
+                 {'name': 'Right', 'rect': [50, 0, 100, 100]}]
+        self.assertEqual(motion_zones(before, lit, zones), [])
+        gradient = Image.new('L', before.size)
+        gradient.putdata([min(255, pixel + (index % 160) // 10)
+                          for index, pixel in enumerate(before.get_flattened_data())])
+        self.assertEqual(motion_zones(before, gradient, zones, sensitivity=10), [])
+
+        with_object = lit.copy()
+        with_object.paste(220, (30, 20, 45, 70))
+        self.assertEqual(motion_zones(before, with_object, zones), ['Left'])
+
     def test_bip_text_notification_frames(self):
         message = 'Камера: человек'
         payload = bip_notification_payload(message)
@@ -497,24 +522,21 @@ class CameraModuleTests(unittest.TestCase):
                                  {'operator': 'absent', 'prompt': 'a dog'},
                                  {'operator': 'changed', 'prompt': 'door position'}],
                   'condition_join': 'all'}
-        evidence = {'condition_1': 'A person is visible.', 'condition_2': 'No dog visible.',
-                    'condition_3': 'The door is open.'}
-        with patch.object(web_app, 'camera_condition_state', side_effect=['PRESENT', 'ABSENT']) as check:
-            result = web_app.evaluate_camera_conditions('test', camera, 'A person at the door.', evidence, 4096)
-            self.assertFalse(result['notify'])
-            self.assertEqual([item['state'] for item in result['condition_results']], ['PRESENT', 'ABSENT', 'UNKNOWN'])
-            self.assertEqual(check.call_count, 2)
-        with patch.object(web_app, 'camera_condition_state', side_effect=['PRESENT', 'ABSENT']):
-            self.assertTrue(web_app.evaluate_camera_conditions('test', {**camera, 'condition_join': 'any'},
-                                                               'A person at the door.', evidence, 4096)['notify'])
-        camera['previous_condition_results'] = [{}, {}, {'observation': 'The door is closed.'}]
-        with patch.object(web_app, 'camera_condition_state', side_effect=['PRESENT', 'ABSENT', 'CHANGED']) as check:
-            self.assertTrue(web_app.evaluate_camera_conditions('test', camera, 'A person at the door.', evidence, 4096)['notify'])
-            self.assertEqual(check.call_args.args[4], 'The door is closed.')
-        with patch.object(web_app, 'camera_condition_state', side_effect=['PRESENT', 'UNKNOWN', 'CHANGED']):
-            result = web_app.evaluate_camera_conditions('test', camera, 'A person at the door.', evidence, 4096)
-            self.assertFalse(result['notify'])
-            self.assertFalse(result['condition_results'][1]['matched'])
+        states = {'condition_1': {'state': 'PRESENT', 'observation': 'Person visible at the door.'},
+                  'condition_2': {'state': 'ABSENT', 'observation': 'No dog visible.'},
+                  'condition_3': {'state': 'UNCHANGED', 'observation': 'The door is open.'}}
+        result = web_app.evaluate_camera_conditions(camera, states, 'A person at the door.')
+        self.assertFalse(result['notify'])
+        self.assertEqual([item['state'] for item in result['condition_results']],
+                         ['PRESENT', 'ABSENT', 'UNCHANGED'])
+        self.assertTrue(web_app.evaluate_camera_conditions({**camera, 'condition_join': 'any'}, states,
+                                                           'A person at the door.')['notify'])
+        states['condition_3']['state'] = 'CHANGED'
+        self.assertTrue(web_app.evaluate_camera_conditions(camera, states, 'A person at the door.')['notify'])
+        states['condition_2']['state'] = 'UNKNOWN'
+        result = web_app.evaluate_camera_conditions(camera, states, 'A person at the door.')
+        self.assertFalse(result['notify'])
+        self.assertFalse(result['condition_results'][1]['matched'])
 
     def test_change_condition_uses_previous_monitoring_event_not_test(self):
         channels = Mock()
@@ -540,24 +562,24 @@ class CameraModuleTests(unittest.TestCase):
         camera = {'model': 'test', 'prompt': 'Describe clothing', 'notification_mode': 'conditions',
                   'conditions': [{'operator': 'present', 'prompt': 'a person'}], 'condition_join': 'all'}
         vision = {'done': True, 'message': {'content':
-            '{"message":"Grey hoodie.","observations":{"condition_1":"A person is visible."}}'}}
-        response = Mock()
-        response.json.return_value = {'done': True, 'response': '{"decision":"MATCH"}'}
+            '{"message":"Grey hoodie.","condition_results":{"condition_1":'
+            '{"state":"PRESENT","observation":"A person is visible."}}}'}}
         with patch.object(web_app.main, 'get_model_capabilities', return_value={'vision'}), \
                 patch.object(web_app, 'check_context_memory', return_value={'allowed': True}), \
                 patch.object(web_app, 'normalize_image', return_value={'data': 'encoded'}), \
                 patch.object(web_app.main, '_ollama_chat_once', return_value=vision) as run, \
-                patch.object(web_app.requests, 'post', return_value=response) as check:
+                patch.object(web_app.requests, 'post') as check:
             result = web_app.analyze_camera(camera, b'jpeg', [])
             self.assertTrue(result['notify'])
             self.assertEqual(result['message'], 'Grey hoodie.')
             self.assertEqual(result['condition_results'][0]['observation'], 'A person is visible.')
             self.assertNotIn('notify', run.call_args.args[1]['format']['properties'])
-            self.assertEqual(check.call_count, 1)
+            self.assertIn('condition_results', run.call_args.args[1]['format']['properties'])
+            self.assertEqual(check.call_count, 0)
             run.return_value = {'done': True, 'message': {'content': '{"message":"Empty room."}'}}
             result = web_app.analyze_camera({**camera, 'notification_mode': 'always'}, b'jpeg', [])
             self.assertTrue(result['notify'])
-            self.assertEqual(check.call_count, 1)
+            self.assertEqual(check.call_count, 0)
 
     def test_camera_notification_decision_checked_against_description(self):
         camera = {'model': 'test', 'prompt': 'Notify if a person or dog is visible.'}

@@ -58,6 +58,13 @@ public final class MainActivity extends Activity {
         reconnect.setOnClickListener(v -> syncTokenThen(this::connect)); bar.addView(reconnect,new LinearLayout.LayoutParams(dp(48),dp(44)));
         Button settings = button("Connection"); settings.setOnClickListener(v -> syncTokenThen(this::showConnection));
         bar.addView(settings,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,dp(44)));
+        Button bluetooth = button("Bluetooth"); bluetooth.setOnClickListener(v -> syncTokenThen(() -> {
+            if (server.isEmpty()) { showConnection(); return; }
+            Intent relay = new Intent(this, BluetoothRelayActivity.class);
+            relay.putExtra("server", server); relay.putExtra("token", accessToken);
+            startActivity(relay);
+        }));
+        bar.addView(bluetooth,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,dp(44)));
         root.addView(bar);
         progress = new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal); progress.setMax(100); root.addView(progress,new LinearLayout.LayoutParams(-1,dp(2)));
         FrameLayout frame = new FrameLayout(this); root.addView(frame,new LinearLayout.LayoutParams(-1,0,1));

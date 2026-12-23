@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=asset_version) }}">
 </head>
 <body>
-  <div id="auth" class="modal">
+  <div id="auth" class="modal{% if not auth_required %} hidden{% endif %}">
     <form id="auth-form" class="dialog">
       <h1>Local Ollama Chat</h1>
       <p>Enter the access token printed by <code>web_app.py</code>.</p>
@@ -190,6 +190,7 @@
       <div class="context-choices">
         <button id="context-double" type="button">Context ×2</button>
         <button id="context-half" type="button">Context ×1.5</button>
+        <button id="context-safe" type="button" hidden>Use RAM-safe context</button>
         <button id="context-cancel" type="button" class="danger">Cancel generation</button>
       </div>
       <div id="context-error" class="error"></div>
@@ -198,7 +199,16 @@
   <div id="image-viewer" class="modal hidden" role="dialog" aria-modal="true" aria-label="Attachment preview">
     <div class="dialog image-viewer-dialog">
       <button id="close-image-viewer" type="button">Close preview</button>
-      <img id="full-image" alt="Attached image">
+      <div id="image-viewer-zoom-controls" class="image-viewer-controls" role="group" aria-label="Image zoom controls">
+        <button id="image-viewer-zoom-out" type="button" aria-label="Zoom out">−</button>
+        <output id="image-viewer-zoom-value" aria-live="polite">Fit</output>
+        <button id="image-viewer-zoom-in" type="button" aria-label="Zoom in">+</button>
+        <button id="image-viewer-fit" type="button">Fit</button>
+        <button id="image-viewer-actual" type="button" title="Actual image pixels">100%</button>
+      </div>
+      <div id="image-viewer-viewport" class="image-viewer-viewport">
+        <div class="image-viewer-stage"><img id="full-image" alt="Attached image"></div>
+      </div>
       <audio id="full-audio" class="hidden" controls preload="none"></audio>
     </div>
   </div>
@@ -215,12 +225,20 @@
         <label>Model static/dynamic <select id="telegram-model-mode">
           <option value="static">Static</option><option value="dynamic">Dynamic</option>
         </select></label>
-        <label id="telegram-static-model">Model <select id="telegram-model"></select></label>
+        <label id="telegram-static-model">Text model <select id="telegram-model"></select></label>
         <label class="telegram-dynamic-model" hidden>Text model <select id="telegram-model-text"></select></label>
         <label class="telegram-dynamic-model" hidden>Image model <select id="telegram-model-vision"></select></label>
         <label class="telegram-dynamic-model" hidden>Voice and audio model <select id="telegram-model-audio"></select></label>
         <label class="telegram-dynamic-model" hidden>Video model <select id="telegram-model-video"></select></label>
         <label class="telegram-dynamic-model" hidden>Task command model <select id="telegram-model-task"></select></label>
+        <fieldset id="telegram-fallbacks" class="telegram-fallbacks">
+          <legend>Low-memory fallback models</legend>
+          <label>Text fallback <select id="telegram-fallback-text"></select></label>
+          <label>Image fallback <select id="telegram-fallback-vision"></select></label>
+          <label>Voice fallback <select id="telegram-fallback-audio"></select></label>
+          <label>Video fallback <select id="telegram-fallback-video"></select></label>
+          <label>Task fallback <select id="telegram-fallback-task"></select></label>
+        </fieldset>
         <label>Run on <select id="telegram-device"><option value="auto">Auto (Ollama default)</option><option value="cpu">CPU</option><option value="gpu">GPU</option></select></label>
         <label id="telegram-thinking-field">Thinking <select id="telegram-thinking"><option value="auto">Auto</option></select></label>
         <div>
@@ -229,8 +247,11 @@
           <label class="telegram-enabled"><input id="telegram-default-temperature" type="checkbox" checked> Use model default</label>
         </div>
         <label>Bot instructions <textarea id="telegram-instructions" rows="3" maxlength="4000"></textarea></label>
-        <label>Access <select id="telegram-access"><option value="restricted">Allowed users only</option><option value="anyone">Anyone in a private chat</option></select></label>
-        <label id="telegram-allowlist">Allowed Telegram user IDs <textarea id="telegram-users" rows="2" placeholder="Separate numeric IDs with commas or spaces"></textarea></label>
+        <label>Access <select id="telegram-access"><option value="restricted">Allowed users only</option><option value="anyone">Anyone except blocked users</option></select></label>
+        <label id="telegram-user-list-label"><span id="telegram-user-list-title">Allowed users</span>
+          <div class="telegram-user-entry"><input id="telegram-user-input" list="telegram-user-options" autocomplete="off" placeholder="@username or Telegram user ID"><datalist id="telegram-user-options"></datalist><button id="telegram-user-add" type="button">Add</button></div>
+          <div id="telegram-user-list" class="telegram-user-list"></div>
+        </label>
         <label>Clear context after idle minutes <input id="telegram-idle" type="number" min="1" max="1440" required></label>
         <div>
           <div class="temperature-heading"><label for="telegram-output">Maximum reply tokens</label><output id="telegram-output-value" for="telegram-output">512</output></div>
@@ -301,6 +322,11 @@
         <label id="camera-record-audio-field" class="telegram-enabled" hidden><input id="camera-record-audio" type="checkbox"> Record audio</label>
         </div>
         <fieldset><legend>Motion zones (shared by motion rules)</legend><div id="camera-zones"></div><button id="camera-zone-add" type="button">+ Add zone</button><small>Coordinates are percentages of the image, from top left to bottom right.</small></fieldset>
+        <label for="camera-motion-sensitivity">Motion sensitivity <output id="camera-motion-sensitivity-value" for="camera-motion-sensitivity">6 / 10 · Moderate</output>
+          <input id="camera-motion-sensitivity" type="range" min="1" max="10" step="1" value="6">
+          <small>Checks small local changes within each motion zone, or across the whole frame when no zones are set. Higher values can also react to lighting and image noise.</small>
+        </label>
+        <label class="telegram-enabled"><input id="camera-motion-ignore-timestamp" type="checkbox" checked> Ignore the changing timestamp in the top-left corner for motion detection</label>
         <fieldset><legend>Notification recipients</legend><div id="camera-recipients" class="device-recipients"></div><button id="camera-recipients-refresh" type="button">Refresh recipients</button></fieldset>
       </fieldset>
       <div class="device-actions"><button type="submit" class="primary">Save camera</button><button id="camera-cancel" type="button">Cancel</button></div>
@@ -322,6 +348,16 @@
       <p id="camera-events-status" role="status"></p>
       <div id="camera-events" class="device-list"></div>
     </section>
+  </dialog>
+  <dialog id="camera-retest-dialog" class="telegram-dialog" aria-labelledby="camera-retest-heading">
+    <form id="camera-retest-form">
+      <h2 id="camera-retest-heading">Retest saved photo</h2>
+      <label>Analysis rule <select id="camera-retest-rule" required></select></label>
+      <label>Prompt <textarea id="camera-retest-prompt" rows="7" maxlength="8000" required></textarea></label>
+      <p>Uses the rule’s current model and notification conditions. This is a test only; it will not send notifications or change the saved rule.</p>
+      <p id="camera-retest-status" role="status"></p>
+      <div class="device-actions"><button id="camera-retest-cancel" type="button">Cancel</button><button id="camera-retest-submit" class="primary" type="submit">Run retest</button></div>
+    </form>
   </dialog>
   <dialog id="camera-photo-dialog" class="telegram-dialog camera-photo-dialog" aria-labelledby="camera-photo-heading">
     <div class="camera-photo-header"><h2 id="camera-photo-heading">Camera photo</h2><button id="camera-photo-close" type="button">Close</button></div>

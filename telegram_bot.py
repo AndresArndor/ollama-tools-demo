@@ -21,10 +21,12 @@ from scheduled_tasks import bot_scope, is_command, is_free_form_command
 MODEL_ROUTES = {'text': 'Text', 'vision': 'Image', 'audio': 'Voice and audio',
                 'video': 'Video', 'task': 'Task commands'}
 MEDIA_CAPABILITIES = {'vision': 'vision', 'audio': 'audio', 'video': 'vision'}
+ROUTE_CAPABILITIES = {'text': 'completion', 'vision': 'vision', 'audio': 'audio',
+                      'video': 'vision', 'task': 'completion'}
 DEFAULTS = {
     'enabled': False, 'model': '', 'device': 'auto', 'thinking': 'auto', 'instructions': '', 'allow_all': False,
-    'allowed_users': [], 'idle_minutes': 30, 'max_output_tokens': 512,
-    'model_mode': 'static', 'models': {}, 'temperature': None,
+    'allowed_users': [], 'blocked_users': [], 'idle_minutes': 30, 'max_output_tokens': 512,
+    'model_mode': 'static', 'models': {}, 'fallback_models': {}, 'temperature': None,
 }
 TOKEN_PATTERN = re.compile(r'[0-9]+:[A-Za-z0-9_-]{20,128}')
 QUEUE_LIMIT = 8
@@ -39,8 +41,12 @@ THINKING_REPLIES = (
 COMMANDS = (
     ('start', 'Show the command list'),
     ('help', 'Show help and examples'),
+    ('fast_mode', 'Use configured fallback models until the conversation expires'),
+    ('smart_mode', 'Use the default models for this conversation'),
     ('reset', 'Clear conversation memory'),
 )
+FAST_MODE_COMMANDS = {'/fast_mode'}
+SMART_MODE_COMMANDS = {'/smart_mode'}
 TASK_COMMAND = ('task', 'Schedule, list, or cancel tasks')
 
 LOGGER = logging.getLogger('ollama.telegram')
@@ -100,6 +106,12 @@ def validate_settings(body, previous):
             for key, value in updates.items())):
         raise ValueError('Supply model names for the supported Telegram routes.')
     settings['models'] = {**previous['models'], **updates}
+    fallbacks = settings['fallback_models']
+    if (not isinstance(fallbacks, dict) or any(
+            key not in MODEL_ROUTES or not isinstance(value, str) or len(value) > 200
+            for key, value in fallbacks.items())):
+        raise ValueError('Supply fallback model names for supported Telegram routes.')
+    settings['fallback_models'] = {**previous.get('fallback_models', {}), **fallbacks}
     if settings['device'] != 'auto':
         gpu_layers(settings['device'])
     if settings['model'] != previous['model'] and 'thinking' not in body:
@@ -118,11 +130,12 @@ def validate_settings(body, previous):
         if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
             raise ValueError('Temperature must be between 0 and 2, or null for the model default.')
         settings['temperature'] = float(temperature)
-    users = settings['allowed_users']
-    if (not isinstance(users, list) or len(users) > 100
-            or any(type(user) is not int or not 0 < user < 2**52 for user in users)):
-        raise ValueError('Supply up to 100 numeric Telegram user IDs.')
-    settings['allowed_users'] = sorted(set(users))
+    for key in ('allowed_users', 'blocked_users'):
+        users = settings[key]
+        if (not isinstance(users, list) or len(users) > 100
+                or any(type(user) is not int or not 0 < user < 2**52 for user in users)):
+            raise ValueError('Supply up to 100 numeric Telegram user IDs.')
+        settings[key] = sorted(set(users))
     token = body.get('token', previous['token'])
     if not isinstance(token, str) or (token and not TOKEN_PATTERN.fullmatch(token)):
         raise ValueError('Enter a valid Telegram bot token.')
@@ -130,7 +143,7 @@ def validate_settings(body, previous):
         settings['models'].get(route) for route in MODEL_ROUTES)
     if settings['enabled'] and (not token or not all(required)):
         raise ValueError('Select a model and save a bot token before enabling.')
-    if settings['enabled'] and not (settings['allow_all'] or users):
+    if settings['enabled'] and not (settings['allow_all'] or settings['allowed_users']):
         raise ValueError('Add an allowed Telegram user ID or allow anyone.')
     return {**settings, 'token': token}
 
@@ -190,7 +203,10 @@ class TelegramBot:
                         if not self._schema_ready:
                             db.executescript("""
                                 CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, settings TEXT, cursor INTEGER);
-                                CREATE TABLE IF NOT EXISTS sessions (chat INTEGER PRIMARY KEY, seen REAL, history TEXT);
+                                CREATE TABLE IF NOT EXISTS sessions (
+                                    chat INTEGER PRIMARY KEY, seen REAL, history TEXT,
+                                    reply_mode TEXT NOT NULL DEFAULT 'default'
+                                );
                                 CREATE TABLE IF NOT EXISTS inbox (
                                     id INTEGER PRIMARY KEY, chat INTEGER, sender INTEGER, text TEXT, arrived REAL,
                                     state TEXT DEFAULT 'pending', reply TEXT, part INTEGER DEFAULT 0,
@@ -213,6 +229,9 @@ class TelegramBot:
                                 db.execute('ALTER TABLE inbox ADD COLUMN media TEXT')
                             if 'reply_context' not in columns:
                                 db.execute('ALTER TABLE inbox ADD COLUMN reply_context TEXT')
+                            session_columns = {column['name'] for column in db.execute('PRAGMA table_info(sessions)')}
+                            if 'reply_mode' not in session_columns:
+                                db.execute("ALTER TABLE sessions ADD COLUMN reply_mode TEXT NOT NULL DEFAULT 'default'")
                             db.commit()
                             self._schema_ready = True
                 db.execute('PRAGMA secure_delete=ON')
@@ -248,6 +267,16 @@ class TelegramBot:
                                  'known': row is not None})
             return settings, contacts
 
+    def user_contacts(self):
+        settings = self.settings()
+        allowed, blocked = set(settings['allowed_users']), set(settings.get('blocked_users', []))
+        with self.database() as db:
+            rows = db.execute('SELECT sender, name, username FROM notification_contacts '
+                              'ORDER BY name, username, sender').fetchall()
+        return [{'id': row['sender'], 'name': row['name'], 'username': row['username'],
+                 'allowed': row['sender'] in allowed, 'blocked': row['sender'] in blocked}
+                for row in rows]
+
     @staticmethod
     def record_notification_contact(db, sender):
         name = ' '.join(str(sender.get(key) or '').strip() for key in ('first_name', 'last_name')).strip()[:160]
@@ -268,7 +297,7 @@ class TelegramBot:
                         model = settings['models'][route]
                         if model not in installed_models:
                             raise ValueError(f'{label}: choose an installed model.')
-                        required = MEDIA_CAPABILITIES.get(route)
+                        required = ROUTE_CAPABILITIES[route]
                         if required and capabilities:
                             if model not in profiles:
                                 profiles[model] = capabilities(model)
@@ -278,6 +307,22 @@ class TelegramBot:
                 raise ValueError('Choose an installed model.')
             elif 'thinking' in body:
                 settings['thinking'] = validate_thinking(settings['model'], settings['thinking'])
+            if settings['enabled'] and capabilities:
+                models_to_check = [(route, settings['fallback_models'].get(route, ''))
+                                   for route in MODEL_ROUTES]
+                if settings['model_mode'] == 'static':
+                    models_to_check.append(('text', settings['model']))
+                profiles = {}
+                for route, model in models_to_check:
+                    if not model:
+                        continue
+                    if model not in installed_models:
+                        raise ValueError(f'{MODEL_ROUTES[route]} fallback: choose an installed model.')
+                    if model not in profiles:
+                        profiles[model] = capabilities(model)
+                    required = ROUTE_CAPABILITIES[route]
+                    if required not in profiles[model]:
+                        raise ValueError(f'{MODEL_ROUTES[route]} model {model} must support {required}.')
             if previous['token'] != settings['token']:
                 cursor = 0
                 db.execute('DELETE FROM sessions')
@@ -337,7 +382,8 @@ class TelegramBot:
 
     @staticmethod
     def allowed(settings, sender):
-        return settings['allow_all'] or sender in settings['allowed_users']
+        return (sender not in settings.get('blocked_users', [])
+                and (settings['allow_all'] or sender in settings['allowed_users']))
 
     def receive(self, settings, cursor, limit=QUEUE_LIMIT):
         updates = telegram_call(settings['token'], 'getUpdates', offset=cursor, limit=limit,
@@ -370,17 +416,17 @@ class TelegramBot:
                             quote = (message.get('quote') or {}).get('text')
                             reply_context = (quote or original['text']).strip()[:4096] or None
                 if (chat.get('type') == 'private' and isinstance(chat.get('id'), int)
-                        and isinstance(sender.get('id'), int) and not sender.get('is_bot')
-                        and (text or media) and self.allowed(current, sender['id'])):
-                    inserted = db.execute('INSERT OR IGNORE INTO inbox (id, chat, sender, text, arrived, media, reply_context) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                               (identifier, chat['id'], sender['id'], text[:4096], message.get('date', time.time()),
-                                json.dumps(media) if media else None, reply_context))
-                    if inserted.rowcount:
-                        self.record_activity(db, sender['id'], seen, current['idle_minutes'])
-                        self.record_notification_contact(db, sender)
-                        if self.tasks is not None and (media or (not text.startswith('/') and not standalone_trigger(text))):
-                            self.tasks.on_message('telegram', bot_scope(current['token'], sender['id']),
-                                                  chat['id'], seen)
+                        and isinstance(sender.get('id'), int) and not sender.get('is_bot') and (text or media)):
+                    self.record_notification_contact(db, sender)
+                    if self.allowed(current, sender['id']):
+                        inserted = db.execute('INSERT OR IGNORE INTO inbox (id, chat, sender, text, arrived, media, reply_context) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                                   (identifier, chat['id'], sender['id'], text[:4096], message.get('date', time.time()),
+                                    json.dumps(media) if media else None, reply_context))
+                        if inserted.rowcount:
+                            self.record_activity(db, sender['id'], seen, current['idle_minutes'])
+                            if self.tasks is not None and (media or (not text.startswith('/') and not standalone_trigger(text))):
+                                self.tasks.on_message('telegram', bot_scope(current['token'], sender['id']),
+                                                      chat['id'], seen)
             db.execute('UPDATE config SET cursor=? WHERE id=1',
                        (max(cursor, max(update['update_id'] for update in updates) + 1),))
         self.wake.set()
@@ -396,6 +442,22 @@ class TelegramBot:
             db.execute(f'DELETE FROM inbox WHERE arrived <= ? AND {eligible}', (cutoff, *excluded))
             return settings, cursor, db.execute(
                 f'SELECT * FROM inbox WHERE {eligible} ORDER BY id LIMIT 1', excluded).fetchone()
+
+    def reply_mode(self, chat):
+        with self.database() as db:
+            row = db.execute('SELECT reply_mode FROM sessions WHERE chat=?', (chat,)).fetchone()
+        return row['reply_mode'] if row and row['reply_mode'] in ('default', 'fast') else 'default'
+
+    @staticmethod
+    def mode_command(text):
+        stripped = text.strip()
+        command = stripped.split(maxsplit=1)[0].lower() if stripped else ''
+        command = command.split('@', 1)[0]
+        if command in FAST_MODE_COMMANDS:
+            return 'fast'
+        if command in SMART_MODE_COMMANDS:
+            return 'default'
+        return None
 
     def deliver(self, token, item):
         parts = item['part']
@@ -471,6 +533,7 @@ class TelegramBot:
         text = item['text']
         media = json.loads(item['media']) if item['media'] else None
         reset = not media and text == '/reset'
+        requested_mode = self.mode_command(text) if not media else None
         success = False
         if task_input is None and not media and self.tasks is not None and is_command(text):
             task_input = text
@@ -496,6 +559,10 @@ class TelegramBot:
                     self.tasks.on_message('telegram', scope, item['chat'], time.time())
         elif reset:
             reply = 'Conversation cleared.'
+        elif requested_mode is not None:
+            reply = ('Fast mode enabled for this conversation. I’ll use configured fallback models until the conversation expires or you reset it.'
+                     if requested_mode == 'fast' else
+                     'Default mode enabled for this conversation.')
         elif not media and text in ('/start', '/help'):
             commands = COMMANDS + (TASK_COMMAND,) if self.tasks is not None else COMMANDS
             command_list = '\n'.join(f'/{name} — {description}' for name, description in commands)
@@ -565,8 +632,18 @@ class TelegramBot:
                 if item['reply_context']:
                     quoted_text = json.dumps(item['reply_context'], ensure_ascii=False)
                     request = f'Telegram message being replied to (quoted context): {quoted_text}\n\nNew message:\n{text}'
-                reply = self.generate(current, history, request, on_thinking=on_thinking, log_event=log_event,
-                                      **media_kwargs).strip()
+                try:
+                    reply = self.generate(current, history, request, on_thinking=on_thinking,
+                                          log_event=log_event, **media_kwargs).strip()
+                except TelegramError as exc:
+                    fallback = current.get('fallback_model')
+                    if exc.code not in ('context_memory', 'context_limit', 'context_unverified') or not fallback or fallback == current['model']:
+                        raise
+                    log_event('memory_fallback_started', primary_model=current['model'], fallback_model=fallback,
+                              code=exc.code)
+                    current = {**current, 'model': fallback, 'thinking': 'auto'}
+                    reply = self.generate(current, history, request, on_thinking=on_thinking,
+                                          log_event=log_event, **media_kwargs).strip()
                 if not reply:
                     raise TelegramError('Empty model reply.', code='empty_reply')
             except TelegramMediaError as exc:
@@ -596,15 +673,22 @@ class TelegramBot:
                 return
             if reset:
                 db.execute('DELETE FROM sessions WHERE chat=?', (item['chat'],))
+            elif requested_mode is not None:
+                db.execute('INSERT OR REPLACE INTO sessions (chat, seen, history, reply_mode) VALUES (?, ?, ?, ?)',
+                           (item['chat'], time.time(), json.dumps(history), requested_mode))
             elif history:
-                db.execute('INSERT OR REPLACE INTO sessions VALUES (?, ?, ?)',
-                           (item['chat'], time.time(), json.dumps(history)))
+                row = db.execute('SELECT reply_mode FROM sessions WHERE chat=?', (item['chat'],)).fetchone()
+                reply_mode = row['reply_mode'] if row and row['reply_mode'] in ('default', 'fast') else 'default'
+                db.execute('INSERT OR REPLACE INTO sessions (chat, seen, history, reply_mode) VALUES (?, ?, ?, ?)',
+                           (item['chat'], time.time(), json.dumps(history), reply_mode))
             db.execute("UPDATE inbox SET state='reply', reply=?, text='', arrived=?, media=NULL, reply_context=NULL WHERE id=?",
                        (reply, time.time(), item['id']))
         if success and self.on_generated:
             self.on_generated()
         if reset:
             log_telegram('conversation_reset', update_id=item['id'])
+        elif requested_mode is not None:
+            log_telegram('reply_mode_changed', update_id=item['id'], mode=requested_mode)
 
     def step(self):
         deferred = set()
@@ -644,16 +728,24 @@ class TelegramBot:
                 # The preceding inbox item may have created a draft after this update arrived.
                 self.tasks.on_message('telegram', bot_scope(settings['token'], item['sender']),
                                       item['chat'], item['arrived'] + 1)
+            mode_command = self.mode_command(item['text']) if not item['media'] else None
             local_reply = (item['state'] == 'running' and not task_needs_model
                            or task_input and not task_needs_model
-                           or not item['media'] and item['text'] in ('/start', '/help', '/reset'))
+                           or not item['media'] and item['text'] in ('/start', '/help', '/reset')
+                           or mode_command is not None)
             if local_reply:
                 self.answer(settings, item, task_input=task_input)
                 return 0
             dynamic = settings['model_mode'] == 'dynamic'
             route = self.model_route(item, task_input)
-            if dynamic:
-                settings = {**settings, 'model': settings['models'][route], 'thinking': 'auto'}
+            base_model = settings['models'][route] if dynamic else settings['model']
+            fallback_model = settings.get('fallback_models', {}).get(route, '')
+            reply_mode = self.reply_mode(item['chat'])
+            selected_model = fallback_model if reply_mode == 'fast' and fallback_model else base_model
+            settings = {**settings, 'model': selected_model,
+                        'fallback_model': fallback_model if fallback_model != selected_model else ''}
+            if dynamic or (reply_mode == 'fast' and selected_model != base_model):
+                settings = {**settings, 'thinking': 'auto'}
             if self.reserve(settings['model'], dynamic):
                 self.status = 'Generating'
                 try:

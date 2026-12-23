@@ -88,18 +88,19 @@ def append_turn(chat: dict[str, Any], turn: dict[str, Any]) -> None:
     save_chat(chat)
 
 
-def _context_copy(messages: list[dict]) -> list[dict]:
-    """Remove private reasoning and copy only Ollama protocol fields."""
+def _context_copy(messages: list[dict], *, include_thinking: bool = False) -> list[dict]:
+    """Copy Ollama protocol fields, optionally retaining returned reasoning."""
     copied = []
     for message in messages:
-        item = {key: value for key, value in message.items() if key != "thinking"}
+        item = {key: value for key, value in message.items()
+                if include_thinking or key != "thinking"}
         copied.append(item)
     return copied
 
 
-def _compact_tool_results(messages: list[dict]) -> list[dict]:
+def _compact_tool_results(messages: list[dict], *, include_thinking: bool = False) -> list[dict]:
     """Keep provenance and a text preview when one turn exceeds the prompt budget."""
-    compacted = _context_copy(messages)
+    compacted = _context_copy(messages, include_thinking=include_thinking)
     for message in compacted:
         if message.get("role") != "tool" or len(str(message.get("content", ""))) <= 4_000:
             continue
@@ -119,7 +120,8 @@ def _compact_tool_results(messages: list[dict]) -> list[dict]:
     return compacted
 
 
-def context_messages(chat: dict[str, Any], *, raw_mode: bool = False) -> tuple[list[dict], int]:
+def context_messages(chat: dict[str, Any], *, raw_mode: bool = False,
+                     include_thinking: bool = False, model: str | None = None) -> tuple[list[dict], int]:
     """Select newest whole turns within the context budget."""
     selected: list[list[dict]] = []
     summary_messages: list[dict] = []
@@ -172,7 +174,12 @@ def context_messages(chat: dict[str, Any], *, raw_mode: bool = False) -> tuple[l
                 and turn.get("answer") != "[модель не вернула текстовый ответ]"]
     turns = eligible[-MAX_CHAT_CONTEXT_TURNS:]
     for turn in reversed(turns):
-        messages = _context_copy(turn.get("messages", []))
+        # Reasoning traces are model-specific protocol data. Never replay them
+        # after a model switch, even if the user left this setting enabled.
+        turn_model = turn.get("model")
+        keep_thinking = (include_thinking and not raw_mode and isinstance(model, str)
+                         and isinstance(turn_model, str) and turn_model == model)
+        messages = _context_copy(turn.get("messages", []), include_thinking=keep_thinking)
         if raw_mode:
             user = next((message for message in messages if message.get('role') == 'user'), {})
             user = {key: user[key] for key in ('role', 'content', 'images') if key in user}
@@ -182,7 +189,8 @@ def context_messages(chat: dict[str, Any], *, raw_mode: bool = False) -> tuple[l
         size = message_context_size(messages)
         if used + size > MAX_CHAT_CONTEXT_CHARS:
             if not selected and not raw_mode:
-                messages = _compact_tool_results(turn.get("messages", []))
+                messages = _compact_tool_results(turn.get("messages", []),
+                                                 include_thinking=keep_thinking)
                 size = message_context_size(messages)
                 if size <= MAX_CHAT_CONTEXT_CHARS or any(m.get("images") for m in messages):
                     selected.insert(0, messages)

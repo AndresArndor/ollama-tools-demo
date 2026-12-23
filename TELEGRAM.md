@@ -18,6 +18,7 @@ The worker polls Telegram over outbound HTTPS. The web app can stay on the local
 
 - Each private Telegram conversation has its own local memory. It keeps up to six recent successful exchanges and drops the oldest exchanges when the next request needs more context.
 - Local memory clears after 30 minutes of inactivity by default. You can set the timeout from 1 to 1,440 minutes. Use `/reset` to clear the current conversation’s memory immediately. Previously delivered messages remain in Telegram.
+- Use `/fast_mode` to use configured per-route fallback models for this conversation. Routes without a configured fallback continue using their default model. This mode expires with the conversation’s local memory; `/reset` also clears it. Use `/smart_mode` to return to the default models before then.
 - `/start` and `/help` list the bot’s commands. The same commands are available in Telegram’s command menu in private chats. Regular web chat commands such as `/context` and `/compact` are outside the bot’s command set.
 - Dynamic mode routes from the Telegram message type. An attachment and its caption go together to the corresponding media model. An ordinary text follow-up goes to the text model with recent conversation history, including earlier captions and answers. To have the bot inspect an attachment again, use Telegram’s **Reply** on the original attachment and type your question. The bot downloads it again and sends it to the configured media model.
 - Use Telegram’s **Reply** on a text message in the same chat to give the model that text even after the bot’s conversation memory expires. If you select a quote, the model receives just that excerpt. The replied-to text is also saved with the turn in the bot’s expiring history so follow-up questions can refer to it.
@@ -52,7 +53,7 @@ type, and answer in ordinary expiring conversation history.
 
 | Area | Telegram bot | Main web chat |
 |---|---|---|
-| Model selection | One installed model in Static, or installed models by message type in Dynamic. Bot instructions apply to every route. | Model and settings per saved chat. |
+| Model selection | One installed model in Static, or installed models by message type in Dynamic. Configured fallback models can be selected for the current expiring conversation with `/fast_mode`; `/smart_mode` returns to defaults. Bot instructions apply to every route. | Model and settings per saved chat. |
 | Thinking controls | Same model-specific options and validation. Telegram shows a stock status line when it receives thinking chunks. | Shows streamed thinking and answer text in the browser. |
 | Repetition protection | Same streaming loop detector for thinking and answer text. A detected loop ends the run and the bot sends its generic failure message. | Shares that detector. The web flow can also save partial output and apply its existing targeted recovery paths. |
 | Context and RAM | Context is sized to the request, up to 8,192 tokens for text and audio, 12,288 for video, or 16,384 for photos. Photo requests above 8,192 require verified model and RAM estimates. The bot drops old exchanges when needed and explains any remaining context or memory limit. | App context policy, context compaction, and interactive context expansion where available. |

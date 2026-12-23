@@ -228,6 +228,25 @@ paths:
                           properties:
                             connections: { type: integer, minimum: 0 }
                             unique_users: { type: integer, minimum: 0 }
+  /api/inference/availability:
+    get:
+      summary: Check whether a queued web request can start
+      responses:
+        '200':
+          description: Current model-slot availability
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [available, camera_generating, telegram_generating, active_requests, title_jobs, model_loading, benchmark_running]
+                properties:
+                  available: { type: boolean }
+                  camera_generating: { type: boolean }
+                  telegram_generating: { type: boolean }
+                  active_requests: { type: integer, minimum: 0 }
+                  title_jobs: { type: integer, minimum: 0 }
+                  model_loading: { type: boolean }
+                  benchmark_running: { type: boolean }
         default: {$ref: '#/components/responses/Error'}
   /api/benchmarks/models:
     get:
@@ -557,7 +576,13 @@ paths:
                 factor:
                   type: number
                   enum: [1.5, 2]
-              required: [request_id, factor]
+                context_tokens:
+                  type: integer
+                  minimum: 2048
+              required: [request_id]
+              oneOf:
+              - required: [factor]
+              - required: [context_tokens]
       responses:
         '200':
           description: Approve a pending context expansion

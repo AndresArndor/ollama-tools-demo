@@ -2,7 +2,6 @@
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
-import math
 import time
 
 ACTIVE_CONTEXT = ContextVar('active_context', default=None)
@@ -46,13 +45,15 @@ class ContextControl:
                        'estimated': estimated, 'required_tokens': int(required),
                        'memory': memory_usage()}
         new_limit = self.choose(information)
+        if new_limit is False:
+            return False
         if self.cancel and self.cancel.is_set():
             raise InterruptedError('generation cancelled')
         if new_limit is None:
             raise InterruptedError('generation cancelled')
         new_limit = int(new_limit)
-        if new_limit not in {math.ceil(self.limit * 1.5), self.limit * 2}:
-            raise ValueError('Context increase must be ×1.5 or ×2.')
+        if new_limit <= self.limit or new_limit > self.limit * 2:
+            raise ValueError('Context increase must be larger and no more than ×2.')
         self.limit = new_limit
         self.progress(used, estimated, force=True)
         return True

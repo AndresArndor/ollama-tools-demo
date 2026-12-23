@@ -26,6 +26,7 @@ from functools import wraps
 from pathlib import Path
 
 from flask import Flask, Response, g, jsonify, render_template, request, send_file, send_from_directory, url_for
+from PIL import Image
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from image_inputs import (ImageInputError, MAX_IMAGES, MAX_IMAGE_BYTES, prepare_attachment,
                           prepare_attachments, decode_image, saved_attachments, image_metadata,
@@ -34,9 +35,10 @@ from face_compare import FaceCompareError, FaceComparison
 
 import main
 from watch_notifications import WatchNotifications, deliver_watch_notification, WATCH_DRIVERS
-from device_registry import DeviceRegistry, DeviceSettingsChanged, registry_path
+from device_registry import DeviceRegistry, DeviceSettingsChanged, registry_path, MAX_CAMERA_EVENTS
 from notification_channels import NotificationChannels
-from camera_monitor import CameraMonitor, CameraBusy, capture, public_camera, validate_camera, camera_rules, DEFAULT_OUTPUT_TOKENS
+from camera_monitor import (CameraMonitor, CameraBusy, CameraAnalysisError, capture, public_camera,
+                            validate_camera, camera_rules, analysis_settings, DEFAULT_OUTPUT_TOKENS)
 from llm_dialogue import dialogue_payload, dialogue_settings
 from system_metrics import METRICS
 from chat_titles import fallback_title, generate_title
@@ -99,7 +101,9 @@ _PRELOADED_MODEL: str | None = None
 _PRELOADED_DEVICE: str | None = None
 BENCHMARKS = BenchmarkManager()
 DEFAULT_GENERATION_SETTINGS = {'temperature': 0.0, 'max_output_tokens': 2048,
-                               'max_tool_iterations': 4, 'timeout': 600, 'keep_alive': '15m'}
+                               'max_tool_iterations': 4, 'timeout': 600, 'keep_alive': '15m',
+                               'include_previous_thinking': False}
+MIN_AUTO_OUTPUT_TOKENS = 256
 
 
 def _stored_thinking(value):
@@ -160,7 +164,7 @@ def _unload_model(endpoint, model):
 
 
 def request_context_budget(instruction, attachments, prior, settings, capabilities,
-                           coding_mode, tools_disabled, raw_mode):
+                           coding_mode, tools_disabled, raw_mode, router_disabled=False):
     message = {'role': 'user', 'content': instruction}
     if attachments:
         message['images'] = [attachment['data'] for attachment in attachments]
@@ -170,10 +174,31 @@ def request_context_budget(instruction, attachments, prior, settings, capabiliti
         if not tools_disabled and 'tools' in capabilities:
             schemas, _ = main.load_tools(diagnostics=False, coding_mode=coding_mode)
             schemas.append(TASK_SCHEMA)
-        payload['tools'] = schemas
-        payload['messages'].insert(0, {'role': 'system',
-            'content': main.build_system_prompt(instruction, [schema['function']['name'] for schema in schemas])})
-    used = main.estimated_input_tokens(payload)
+        names = {schema['function']['name'] for schema in schemas}
+        if router_disabled or coding_mode or len(schemas) <= 1:
+            payload['tools'] = schemas
+            payload['messages'].insert(0, {'role': 'system',
+                'content': main.build_system_prompt(instruction, names)})
+            used = main.estimated_input_tokens(payload)
+        else:
+            # The router narrows the final answer call to one selected tool
+            # (plus schedule_task). Budget for the largest such call rather
+            # than every unrelated schema sent together.
+            mandatory = main._explicitly_requested_tools(instruction, names)
+            if 'schedule_task' in names:
+                mandatory.add('schedule_task')
+            candidates = [mandatory]
+            candidates.extend(mandatory | {name} for name in names - mandatory)
+            used = 0
+            for selected in candidates:
+                selected_schemas = [schema for schema in schemas
+                                    if schema['function']['name'] in selected]
+                candidate = {'messages': [
+                    {'role': 'system', 'content': main.build_system_prompt(instruction, selected)},
+                    *payload['messages']], 'tools': selected_schemas}
+                used = max(used, main.estimated_input_tokens(candidate))
+    else:
+        used = main.estimated_input_tokens(payload)
     required = max(MIN_CONTEXT_TOKENS, used + settings['max_output_tokens'])
     # Leave room for Ollama's template, coding instructions and initial tool results.
     margin = max(2048 if coding_mode else 1024, required // 8)
@@ -208,6 +233,8 @@ def generation_settings(value, fallback=None):
     keep_alive = settings['keep_alive']
     if not isinstance(keep_alive, str) or not re.fullmatch(r'(?:-1|0|[1-9]\d*(?:ms|s|m|h))', keep_alive):
         raise ValueError('Keep alive must be -1, 0, or a duration such as 5m or 1h.')
+    if not isinstance(settings['include_previous_thinking'], bool):
+        raise ValueError('Include previous thinking must be a boolean.')
     settings['temperature'] = float(temperature)
     return settings
 
@@ -514,7 +541,7 @@ def _attempt_root(turns, index):
     return index
 
 
-def retry_inputs(chat, index, key, *, raw_mode=False):
+def retry_inputs(chat, index, key, *, raw_mode=False, include_thinking=False, model=None):
     if index < 0 or index >= len(chat['turns']):
         raise ValueError('This answer no longer exists. Refresh the chat.')
     source = chat['turns'][index]
@@ -530,7 +557,8 @@ def retry_inputs(chat, index, key, *, raw_mode=False):
     summary = earlier.get('summary')
     if isinstance(summary, dict) and int(summary.get('through_turn', -1)) >= root:
         earlier.pop('summary', None)  # A rolling summary must not leak this answer/later turns.
-    prior, _ = context_messages(earlier, raw_mode=raw_mode)
+    prior, _ = context_messages(earlier, raw_mode=raw_mode,
+                                include_thinking=include_thinking, model=model)
     instruction = str(source.get('instruction') or '').strip()
     attachments = saved_attachments(source)
     if not instruction and not attachments:
@@ -1021,82 +1049,62 @@ def confirm_camera_match(model, prompt, description, context):
     return decision == 'MATCH'
 
 
-def camera_condition_state(model, target, description, observation, baseline, context):
-    """Classify one condition without letting other conditions bias the decision."""
-    schema = {'type': 'object', 'properties': {
-        'decision': {'type': 'string', 'enum': ['MATCH', 'NO_MATCH', 'UNKNOWN']}},
-        'required': ['decision'], 'additionalProperties': False}
-    if baseline is None:
-        rule = (
-            'Decide whether the target is clearly present in the current observations. '
-            'MATCH means explicit evidence that the target is present. '
-            'NO_MATCH means explicit evidence that the target is absent. UNKNOWN means uncertain or unmentioned. '
-            'An observation of a red car with no bicycle is MATCH for target red car, '
-            'and NO_MATCH for target bicycle. A dark image where neither can be identified is UNKNOWN. '
-            'A short observation naming an object is evidence of its presence. '
-            'Do not let the absence of unrelated objects override positive evidence.')
-        state_map = {'MATCH': 'PRESENT', 'NO_MATCH': 'ABSENT', 'UNKNOWN': 'UNKNOWN'}
-    else:
-        rule = (
-            'Decide whether the observed state of the target changed from the previous observation '
-            'to the current observation. MATCH means a meaningful change in its state, position or count. '
-            'NO_MATCH means the state remained the same, even when wording differs. '
-            'UNKNOWN means either observation is unclear. Compare only the target. '
-            'For example, a door previously closed and now open is MATCH; '
-            'a door previously open and still open is NO_MATCH.')
-        state_map = {'MATCH': 'CHANGED', 'NO_MATCH': 'UNCHANGED', 'UNKNOWN': 'UNKNOWN'}
-    evidence = {'target': target, 'observation': observation, 'scene_description': description}
-    if baseline is not None:
-        evidence['previous_observation'] = baseline
-    prompt = (rule + ' Return only the decision JSON.\nDATA:\n'
-              + json.dumps(evidence, ensure_ascii=False) + '\nDECISION JSON:\n')
-    required = main.estimated_input_tokens({'messages': [{'content': prompt}]}) + 48 + 512
-    decision_context = max(context, math.ceil(required / 1024) * 1024)
-    if decision_context > 16384 or (decision_context > context and not
-            check_context_memory(model, decision_context, main.OLLAMA_URL)['allowed']):
-        raise ValueError('Notification evidence exceeds the available context')
-    response = requests.post(main.OLLAMA_URL.rsplit('/api/', 1)[0] + '/api/generate', json={
-        'model': model, 'raw': True, 'stream': False, 'think': False, 'format': schema,
-        'options': {'num_ctx': decision_context, 'num_predict': 48, 'temperature': 0},
-        'prompt': prompt}, timeout=(3, 60))
-    response.raise_for_status()
-    output = response.json()
-    if not output.get('done') or output.get('done_reason') == 'length':
-        raise ValueError('Incomplete notification condition check')
-    decision = json.loads(output['response'])['decision']
-    return state_map[decision]
-
-
-def evaluate_camera_conditions(model, camera, description, observations, context):
+def evaluate_camera_conditions(camera, condition_values, description):
+    """Apply condition operators to image-grounded structured model states."""
     conditions = camera['conditions']
-    previous = camera.get('previous_condition_results', [])
+    keys = {f'condition_{index + 1}' for index in range(len(conditions))}
+    if not isinstance(condition_values, dict) or set(condition_values) != keys:
+        raise ValueError('Missing or unexpected camera condition results')
     results = []
-    failed = False
     for index, condition in enumerate(conditions):
-        observation = observations[f'condition_{index + 1}'].strip()
-        result = {**condition, 'observation': observation, 'state': 'UNKNOWN', 'matched': False}
-        results.append(result)
-        baseline = None
-        if condition['operator'] == 'changed':
-            baseline = previous[index].get('observation', '') if index < len(previous) else ''
-            if not baseline or baseline.casefold() == 'unknown' or observation.casefold() == 'unknown':
-                continue
-        try:
-            result['state'] = camera_condition_state(model, condition['prompt'], description,
-                                                     observation, baseline, context)
-            result['matched'] = result['state'] == {
-                'present': 'PRESENT', 'absent': 'ABSENT', 'changed': 'CHANGED'}[result['operator']]
-        except (requests.RequestException, ValueError, KeyError, TypeError):
-            failed = True
+        value = condition_values[f'condition_{index + 1}']
+        if (not isinstance(value, dict) or not isinstance(value.get('state'), str)
+                or not isinstance(value.get('observation'), str) or not value['observation'].strip()):
+            raise ValueError(f'Invalid result for camera condition {index + 1}')
+        state = value['state'].upper()
+        allowed = {'CHANGED', 'UNCHANGED', 'UNKNOWN'} if condition['operator'] == 'changed' else {
+            'PRESENT', 'ABSENT', 'UNKNOWN'}
+        if state not in allowed:
+            raise ValueError(f'Invalid state for camera condition {index + 1}')
+        matched_state = {'present': 'PRESENT', 'absent': 'ABSENT', 'changed': 'CHANGED'}[condition['operator']]
+        results.append({**condition, 'observation': value['observation'].strip(),
+                        'state': state, 'matched': state == matched_state})
 
     matches = [item['matched'] for item in results]
     notify = bool(matches) and (all(matches) if camera['condition_join'] == 'all' else any(matches))
     result = {'notify': notify, 'message': description, 'notification_mode': 'conditions',
               'notification_conditions': conditions, 'condition_join': camera['condition_join'],
               'condition_results': results}
-    if failed:
-        result['notification_check_error'] = 'One or more notification conditions could not be checked.'
     return result
+
+
+def camera_motion_crop(jpeg, motion_debug, max_edge):
+    """Enlarge the strongest compact motion region while retaining full-frame context separately."""
+    detector = (motion_debug or {}).get('detector') or {}
+    regions = [region for zone in detector.get('zones', [])
+               for region in zone.get('coherent_regions', []) if isinstance(region, dict)]
+    if not regions:
+        return None
+    region = max(regions, key=lambda item: item.get('pixels', 0))
+    try:
+        with Image.open(io.BytesIO(jpeg)) as source:
+            source = source.convert('RGB')
+            width, height = source.size
+            scale_x, scale_y = width / 160, height / 90
+            left = max(0, int((region['x'] - 16) * scale_x))
+            top = max(0, int((region['y'] - 12) * scale_y))
+            right = min(width, int((region['right'] + 17) * scale_x))
+            bottom = min(height, int((region['bottom'] + 13) * scale_y))
+            crop = source.crop((left, top, max(left + 1, right), max(top + 1, bottom)))
+            scale = max_edge * .85 / max(crop.width, crop.height)
+            target_width = max(1, round(crop.width * scale))
+            target_height = max(1, round(crop.height * scale))
+            crop = crop.resize((target_width, target_height), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            crop.save(output, format='JPEG', quality=88)
+            return output.getvalue()
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
 
 
 def analyze_camera(camera, jpeg, zones):
@@ -1125,13 +1133,21 @@ def analyze_camera(camera, jpeg, zones):
                 'required': ['message'], 'additionalProperties': False}
             if notification_mode == 'conditions':
                 keys = [f'condition_{index + 1}' for index in range(len(conditions))]
-                schema['properties']['observations'] = {
-                    'type': 'object', 'properties': {key: {'type': 'string', 'minLength': 1} for key in keys},
-                    'required': keys, 'additionalProperties': False}
-                schema['required'].append('observations')
+                condition_properties = {}
+                for key, condition in zip(keys, conditions):
+                    states = (['CHANGED', 'UNCHANGED', 'UNKNOWN'] if condition['operator'] == 'changed'
+                              else ['PRESENT', 'ABSENT', 'UNKNOWN'])
+                    condition_properties[key] = {'type': 'object', 'properties': {
+                        'state': {'type': 'string', 'enum': states},
+                        'observation': {'type': 'string', 'minLength': 1, 'maxLength': 500}},
+                        'required': ['state', 'observation'], 'additionalProperties': False}
+                schema['properties']['condition_results'] = {'type': 'object',
+                    'properties': condition_properties, 'required': keys, 'additionalProperties': False}
+                schema['required'].append('condition_results')
         output_tokens = camera.get('output_tokens', DEFAULT_OUTPUT_TOKENS)
         # Smaller inference frames reduce the cost of recurring analysis. The original
         # normalized capture remains available in history and for notifications.
+        previous_debug = {}
         for attempt, edge in enumerate((1024, 768)):
             instruction = ('Inspect this camera image. ' + prompt + '\n'
                            'Always describe visible evidence, including when no event matches. '
@@ -1142,17 +1158,28 @@ def analyze_camera(camera, jpeg, zones):
                 instruction += (' Return JSON with message containing the requested description. '
                                 'The application handles notifications; only provide factual observations.')
                 if notification_mode == 'conditions':
-                    targets = {f'condition_{index + 1}': {
-                        'target': condition['prompt'],
-                        'focus': 'current state' if condition['operator'] == 'changed' else 'presence or absence'}
-                        for index, condition in enumerate(conditions)}
-                    instruction += (' Also return observations as an object with a short factual statement '
-                                    'for each of these targets. Explicitly state whether each is visible or absent, '
-                                    'or UNKNOWN when unclear. For current state describe its position, count or state '
-                                    'as applicable, independently of the main description. Targets: '
-                                    + json.dumps(targets, ensure_ascii=False))
+                    targets = {}
+                    previous = camera.get('previous_condition_results', [])
+                    for index, condition in enumerate(conditions):
+                        target = {'target': condition['prompt'], 'operator': condition['operator']}
+                        if condition['operator'] == 'changed':
+                            baseline = previous[index].get('observation', '') if index < len(previous) else ''
+                            target['previous_observation'] = baseline or 'No usable previous observation; use UNKNOWN.'
+                        targets[f'condition_{index + 1}'] = target
+                    instruction += (
+                        ' For every target, inspect the image itself and return a condition result with '
+                        'state and a short observation grounded in visible evidence. For present and absent '
+                        'operators, state must be PRESENT only when the target is visibly supported, ABSENT '
+                        'when the image is clear enough to establish it is not visible, or UNKNOWN when small, '
+                        'occluded, blurred, or otherwise uncertain. For changed, compare the current image to '
+                        'the supplied previous observation and use CHANGED, UNCHANGED, or UNKNOWN. If there is '
+                        'no usable previous observation, use UNKNOWN. Do not infer absence from another target '
+                        'being absent. Keep the description consistent with the condition results; do not make '
+                        'a blanket claim that no people or animals are visible if a condition result says one '
+                        'is present. Return these results in condition_results. Targets: '
+                        + json.dumps(targets, ensure_ascii=False))
                 if attempt:
-                    instruction += ' Keep every observation concise and complete the JSON.'
+                    instruction += ' Keep each observation concise and complete the required JSON.'
             elif attempt:
                 instruction += (' Keep the response concise and leave room to finish it. First line: YES if the requested event is clearly visible, otherwise NO. '
                                 'Second line: a nonempty description of the visible evidence. No other formatting.')
@@ -1162,9 +1189,18 @@ def analyze_camera(camera, jpeg, zones):
                                 'Set notify false only when the condition is absent or unclear. '
                                 'Make the decision consistent with the visible evidence. Never leave message empty.')
             image = normalize_image(jpeg, 'camera.jpg', max_edge=edge)
+            images = [image['data']]
+            motion_crop = camera_motion_crop(jpeg, camera.get('motion_debug'), edge)
+            if motion_crop:
+                crop_image = normalize_image(motion_crop, 'camera-motion-crop.jpg', max_edge=edge)
+                images.append(crop_image['data'])
+                instruction += (' The first image shows the full camera view. The second is an enlarged crop '
+                                'around the detected motion. Use the crop to inspect small details, and the full '
+                                'view to judge scene context. Do not treat the crop boundary as an object.')
             payload = {'model': model, 'messages': [
-                {'role': 'user', 'content': instruction, 'images': [image['data']]}],
-                'think': False, 'options': {'num_predict': output_tokens, 'temperature': 0.1}}
+                {'role': 'user', 'content': instruction, 'images': images}],
+                'think': False, 'options': {'num_predict': output_tokens,
+                                            'temperature': 0.0 if notification_mode == 'conditions' else 0.1}}
             if not attempt:
                 payload['format'] = schema
             needed = main.estimated_input_tokens(payload) + output_tokens + 768
@@ -1177,12 +1213,35 @@ def analyze_camera(camera, jpeg, zones):
                 raise RuntimeError('Insufficient memory for camera analysis.')
             try:
                 with requests.Session() as session:
+                    inference_started = time.monotonic()
                     response = main._ollama_chat_once(session, payload, 180)
+                if not isinstance(response, dict):
+                    response = {}
+                response_message = response.get('message')
+                content = response_message.get('content', '').strip() if isinstance(response_message, dict) else ''
+                response_debug = {
+                    'model': model,
+                    'notification_mode': notification_mode,
+                    'attempt': attempt + 1,
+                    'done': response.get('done') is True,
+                    'done_reason': response.get('done_reason'),
+                    'output_tokens': output_tokens,
+                    'prompt_tokens': response.get('prompt_eval_count'),
+                    'generated_tokens': response.get('eval_count'),
+                    'elapsed_seconds': round(time.monotonic() - inference_started, 2),
+                    'output_chars': len(content),
+                }
+                if content:
+                    response_debug['unverified_output_preview'] = content[:1200]
                 if response.get('done_reason') == 'length' and attempt:
-                    raise RuntimeError('Camera analysis reached its output token limit. Increase the rule’s output token limit or request a shorter description.')
+                    response_debug['validation_error'] = 'The model reached its output token limit.'
+                    raise CameraAnalysisError(
+                        'Camera analysis reached its output token limit. Increase the rule’s output token limit or request a shorter description.',
+                        response_debug)
                 if not response.get('done') or response.get('done_reason') == 'length':
                     raise ValueError('Incomplete response')
-                content = response['message']['content'].strip()
+                if not isinstance(response_message, dict) or not isinstance(response_message.get('content'), str):
+                    raise ValueError('The model response contained no text content.')
                 if notification_mode != 'prompt':
                     try:
                         value = json.loads(content)
@@ -1196,15 +1255,8 @@ def analyze_camera(camera, jpeg, zones):
                     description = value['message'].strip()
                     if notification_mode == 'always':
                         return {'notify': True, 'message': description, 'notification_mode': 'always'}
-                    observations = value.get('observations')
-                    if (not isinstance(observations, dict) or set(observations) != set(keys)
-                            or any(not isinstance(item, str) or not item.strip() for item in observations.values())):
-                        if not attempt:
-                            raise ValueError('Missing camera condition observations')
-                        observations = observations if isinstance(observations, dict) else {}
-                        observations = {key: observations[key] if isinstance(observations.get(key), str)
-                                        and observations[key].strip() else description for key in keys}
-                    return evaluate_camera_conditions(model, camera, description, observations, context)
+                    condition_results = value.get('condition_results')
+                    return evaluate_camera_conditions(camera, condition_results, description)
                 if attempt:
                     match = re.fullmatch(r'(YES|NO)\s*[:.\-]?\s*\n\s*(.+)', content, re.I | re.S)
                     if match:
@@ -1223,12 +1275,20 @@ def analyze_camera(camera, jpeg, zones):
                     except (requests.RequestException, ValueError, KeyError, TypeError):
                         result['notification_check_error'] = 'The notification decision could not be checked.'
                 return result
-            except main.RepetitionError:
+            except main.RepetitionError as exc:
                 if attempt:
-                    raise RuntimeError('The model repeated itself during camera analysis. Try another vision model.') from None
-            except (ValueError, KeyError):
+                    debug = {**previous_debug, 'model': model, 'notification_mode': notification_mode,
+                             'attempt': attempt + 1, 'validation_error': 'The model repeated itself.',
+                             'repetition_channel': getattr(exc, 'channel', None)}
+                    raise CameraAnalysisError(
+                        'The model repeated itself during camera analysis. Try another vision model.', debug) from None
+            except (ValueError, KeyError, TypeError) as exc:
                 if attempt:
-                    raise RuntimeError('Model did not return a valid camera analysis. Try another vision model.') from None
+                    response_debug['validation_error'] = f'{type(exc).__name__}: {exc}'[:240]
+                    raise CameraAnalysisError(
+                        'Model did not return a valid camera analysis. Try another vision model.', response_debug) from None
+                previous_debug = {**response_debug,
+                                  'validation_error': f'{type(exc).__name__}: {exc}'[:240]}
     except (main.OllamaError, requests.RequestException):
         raise RuntimeError('Ollama could not complete camera analysis.') from None
     finally:
@@ -1347,7 +1407,8 @@ def create_app(access_token: str | None = None) -> Flask:
     def index():
         asset_version = max((WEB_DIR / "static" / name).stat().st_mtime_ns
                             for name in ("app.css", "app.js"))
-        return render_template("index.html", asset_version=asset_version)
+        return render_template("index.html", asset_version=asset_version,
+                               auth_required=bool(token))
 
     @app.get("/health")
     @require_token
@@ -1509,7 +1570,7 @@ def create_app(access_token: str | None = None) -> Flask:
         ids = body.get('ids')
         if body.get('all') is True and 'ids' not in body:
             ids = None
-        elif (not isinstance(ids, list) or not 1 <= len(ids) <= 50
+        elif (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_CAMERA_EVENTS
               or any(type(value) is not int or not 1 <= value <= 2**63 - 1 for value in ids)
               or 'all' in body):
             return jsonify(error='Choose valid camera event IDs or delete all.'), 400
@@ -1518,6 +1579,38 @@ def create_app(access_token: str | None = None) -> Flask:
         except KeyError:
             return jsonify(error='Camera not found.'), 404
         return jsonify(deleted=deleted)
+
+    @app.post('/api/cameras/<identifier>/events/<int:event>/retest')
+    @device_admin
+    def camera_event_retest(identifier, event):
+        camera = registry.get('camera', identifier)
+        if not camera:
+            return jsonify(error='Camera not found.'), 404
+        source = next((item for item in registry.events(identifier) if item['id'] == event), None)
+        jpeg = registry.event_image(identifier, event)
+        if not source or not jpeg:
+            return jsonify(error='This event has no saved photo to retest.'), 404
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(error='Supply a rule and prompt for the retest.'), 400
+        rule_id, prompt = body.get('rule_id'), body.get('prompt')
+        if not isinstance(rule_id, str):
+            return jsonify(error='Choose an analysis rule.'), 400
+        rule = next((item for item in camera_rules(camera) if item['id'] == rule_id), None)
+        if rule is None:
+            return jsonify(error='Analysis rule not found.'), 404
+        if not camera.get('model'):
+            return jsonify(error='Select a vision model first.'), 400
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 8000:
+            return jsonify(error='Enter a prompt of up to 8,000 characters.'), 400
+        settings = analysis_settings(camera, rule)
+        try:
+            cameras.queue_saved_image(identifier, rule_id, settings, jpeg, source.get('zones', []),
+                                      source.get('captured_at') or source.get('created'),
+                                      prompt.strip(), event)
+        except CameraBusy as exc:
+            return jsonify(error=str(exc)), 409
+        return jsonify(queued=True, source_event=event), 202
 
     @app.get('/api/cameras/<identifier>/events/<int:event>/image')
     @device_admin
@@ -1544,6 +1637,14 @@ def create_app(access_token: str | None = None) -> Flask:
                              download_name='camera.mp4', max_age=0)
         response.headers['Cache-Control'] = 'no-store'
         return response
+
+    @app.get('/api/cameras/<identifier>/events/<int:event>/motion-samples')
+    @device_admin
+    def camera_event_motion_samples(identifier, event):
+        samples = registry.event_motion_samples(identifier, event)
+        if samples is None:
+            return jsonify(error='Motion samples not found.'), 404
+        return jsonify(samples=samples), 200, {'Cache-Control': 'no-store'}
 
     def public_watch(watch):
         return {**{key: value for key, value in watch.items() if key != 'key_path'},
@@ -1649,7 +1750,18 @@ def create_app(access_token: str | None = None) -> Flask:
             generating = _TELEGRAM_ACTIVE
         if not can_configure_telegram():
             return jsonify(configurable=False, generating=generating), 200, {'Cache-Control': 'no-store'}
-        return jsonify(configurable=True, generating=generating, **bot.public_settings()), 200, {'Cache-Control': 'no-store'}
+        models = []
+        try:
+            for model in main.get_installed_models():
+                try:
+                    capabilities = sorted(main.get_model_capabilities(model))
+                except main.OllamaError:
+                    capabilities = []
+                models.append({'name': model, 'capabilities': capabilities})
+        except (main.OllamaError, RuntimeError):
+            pass
+        return jsonify(configurable=True, generating=generating, contacts=bot.user_contacts(),
+                       model_options=models, **bot.public_settings()), 200, {'Cache-Control': 'no-store'}
 
     @app.put('/api/telegram')
     @require_token
@@ -2032,6 +2144,23 @@ def create_app(access_token: str | None = None) -> Flask:
                 item['title_pending'] = item['id'] in _TITLE_JOBS
         return jsonify({"chats": items}), 200, {'Cache-Control': 'no-store'}
 
+    @app.get('/api/inference/availability')
+    @require_token
+    def inference_availability():
+        with _JOBS_GUARD:
+            camera_generating = _CAMERA_ACTIVE
+            telegram_generating = _TELEGRAM_ACTIVE
+            active_requests = len(_ACTIVE_JOBS)
+            title_jobs = len(_TITLE_JOBS)
+            model_loading = _MODEL_LOAD_ACTIVE
+        benchmark_running = BENCHMARKS.running()
+        available = not (camera_generating or telegram_generating or active_requests
+                         or title_jobs or model_loading or benchmark_running)
+        return jsonify(available=available, camera_generating=camera_generating,
+                       telegram_generating=telegram_generating, active_requests=active_requests,
+                       title_jobs=title_jobs, model_loading=model_loading,
+                       benchmark_running=benchmark_running), 200, {'Cache-Control': 'no-store'}
+
     @app.post("/api/chats")
     @require_token
     def create_chat():
@@ -2318,7 +2447,11 @@ def create_app(access_token: str | None = None) -> Flask:
             view['active_branch'] = index in active_attempts
         limit = chat.get("context_tokens", main.DEFAULT_CONTEXT_TOKENS)
         raw_mode = bool(chat.get("raw_mode"))
-        prior, _ = context_messages(chat, raw_mode=raw_mode)
+        saved_generation_settings = chat.get('generation_settings')
+        include_thinking = (isinstance(saved_generation_settings, dict)
+                            and saved_generation_settings.get('include_previous_thinking') is True)
+        prior, _ = context_messages(chat, raw_mode=raw_mode,
+                                    include_thinking=include_thinking, model=chat.get('model'))
         tools_disabled = raw_mode or bool(chat.get("tools_disabled"))
         schemas = []
         if not tools_disabled:
@@ -2757,11 +2890,33 @@ def create_app(access_token: str | None = None) -> Flask:
             job.publish(kind, data)
 
         def choose_context(information):
+            base_limit = int(information['context_tokens'])
+            allowed_factors = []
+            allowed_context_tokens = []
+            safe_limit = 0
+            for factor in (1.5, 2):
+                target = math.ceil(base_limit * factor)
+                plan = check_context_memory(job.request['model'], target, main.OLLAMA_URL)
+                safe_limit = max(safe_limit, int(plan.get('useful_context_tokens') or 0))
+                if plan['allowed']:
+                    allowed_factors.append(factor)
+                    allowed_context_tokens.append(target)
+            if (not allowed_context_tokens and base_limit < safe_limit < math.ceil(base_limit * 1.5)):
+                allowed_context_tokens.append(safe_limit)
+            if not allowed_context_tokens:
+                publish('status', {'message': 'context_increase_unavailable',
+                                   'context_tokens': base_limit, 'safe_context_tokens': safe_limit})
+                return False
+            information = {**information, 'allowed_factors': allowed_factors,
+                           'allowed_context_tokens': allowed_context_tokens,
+                           'safe_context_tokens': safe_limit}
             identifier = uuid.uuid4().hex
             choices = queue.Queue(maxsize=1)
             with _JOBS_GUARD:
                 _CONTEXT_WAITS[chat_id] = {"id": identifier, "queue": choices,
-                                          "limit": information['context_tokens'], "answered": False}
+                                          "limit": information['context_tokens'], "answered": False,
+                                          "allowed_factors": allowed_factors,
+                                          "allowed_context_tokens": allowed_context_tokens}
             publish('context_required', {**information, 'request_id': identifier})
             try:
                 while not cancel_event.is_set():
@@ -2838,7 +2993,8 @@ def create_app(access_token: str | None = None) -> Flask:
                     run_instruction, run_attachments = instruction, attachments
                     if is_retry:
                         run_instruction, run_attachments, prior = retry_inputs(
-                            chat, body['retry_turn'], body['retry_key'], raw_mode=raw_mode)
+                            chat, body['retry_turn'], body['retry_key'], raw_mode=raw_mode,
+                            include_thinking=settings['include_previous_thinking'], model=selected_model)
                         if selection is not None:
                             prior = [message for message in prior if message.get('role') == 'user']
                         if edited_message is not None:
@@ -2853,7 +3009,9 @@ def create_app(access_token: str | None = None) -> Flask:
                             # discard it before saving the replacement attempt.
                             chat.pop('summary', None)
                     else:
-                        prior, _ = context_messages(chat, raw_mode=raw_mode)
+                        prior, _ = context_messages(chat, raw_mode=raw_mode,
+                                                    include_thinking=settings['include_previous_thinking'],
+                                                    model=selected_model)
                     model = str(body.get("model") or chat.get("model") or main.MODEL_NAME)
                     pending = {
                         'timestamp': datetime.now().astimezone().isoformat(timespec='seconds'),
@@ -2885,17 +3043,59 @@ def create_app(access_token: str | None = None) -> Flask:
                         thinking_metadata = main.get_model_thinking(model)
                         requested_context = int(body.get('context_tokens') or chat.get('context_tokens') or main.DEFAULT_CONTEXT_TOKENS)
                         automatic = chat.get('context_policy', 'auto') == 'auto'
+                        effective_router_disabled = router_disabled
+                        router_fallback_attempted = False
                         used = 0
                         required = None
                         previous_context = requested_context
                         if automatic:
                             used, required, requested_context = request_context_budget(
                                 run_instruction, run_attachments, prior, settings, capabilities,
-                                coding_mode, tools_disabled, raw_mode)
+                                coding_mode, tools_disabled, raw_mode, router_disabled)
                         memory_check = check_context_memory(model, requested_context, main.OLLAMA_URL)
                         allowed = memory_check['allowed']
                         smaller = memory_check.get('suggested_context_tokens')
+                        output_tokens = settings['max_output_tokens']
                         if automatic:
+                            safe_limit = int(memory_check.get('useful_context_tokens') or 0)
+                            if (not allowed and router_disabled and not tools_disabled and not coding_mode
+                                    and 'tools' in capabilities and safe_limit - used < MIN_AUTO_OUTPUT_TOKENS):
+                                router_fallback_attempted = True
+                                routed_used, routed_required, routed_context = request_context_budget(
+                                    run_instruction, run_attachments, prior, settings, capabilities,
+                                    coding_mode, tools_disabled, raw_mode, router_disabled=False)
+                                routed_check = check_context_memory(model, routed_context, main.OLLAMA_URL)
+                                routed_safe = int(routed_check.get('useful_context_tokens') or 0)
+                                used, required, requested_context = routed_used, routed_required, routed_context
+                                memory_check = routed_check
+                                allowed = memory_check['allowed']
+                                smaller = memory_check.get('suggested_context_tokens')
+                                if routed_safe - routed_used >= MIN_AUTO_OUTPUT_TOKENS:
+                                    effective_router_disabled = False
+                                    details['router_overridden_for_memory'] = True
+                                    publish('status', {'message': 'router_enabled_for_memory'})
+                            # The saved output ceiling is a maximum, not a promise
+                            # to reserve that many tokens for every request. If the
+                            # RAM-safe context can hold the estimated prompt plus a
+                            # smaller response, cap this request and let it proceed.
+                            # Keep the user's saved setting so a later request with
+                            # more RAM can use the full allowance again.
+                            safe_limit = int(memory_check.get('useful_context_tokens') or 0)
+                            available_output = safe_limit - used
+                            if (not allowed and MIN_AUTO_OUTPUT_TOKENS <= available_output < output_tokens):
+                                output_tokens = available_output
+                                capped_settings = {**settings, 'max_output_tokens': output_tokens}
+                                used, required, requested_context = request_context_budget(
+                                    run_instruction, run_attachments, prior, capped_settings,
+                                    capabilities, coding_mode, tools_disabled, raw_mode,
+                                    router_disabled=effective_router_disabled)
+                                memory_check = check_context_memory(model, requested_context, main.OLLAMA_URL)
+                                allowed = memory_check['allowed']
+                                smaller = memory_check.get('suggested_context_tokens')
+                                publish('status', {'message': 'output_budget_reduced',
+                                                   'requested_tokens': settings['max_output_tokens'],
+                                                   'effective_tokens': output_tokens,
+                                                   'router_overridden_for_memory': effective_router_disabled != router_disabled})
                             if not allowed and smaller and smaller >= required:
                                 requested_context, allowed = smaller, True
                             if allowed:
@@ -2913,7 +3113,12 @@ def create_app(access_token: str | None = None) -> Flask:
                                                           'estimated': True})
                             reason = memory_check['reason']
                             if automatic:
-                                reason += f' This request needs about {required:,} tokens including its output allowance.'
+                                reason += (f' This request needs about {required:,} tokens including its output '
+                                           f'allowance; the estimated prompt alone needs {used:,} tokens.')
+                                if router_fallback_attempted:
+                                    reason += ' Even the compact routed prompt exceeds the current RAM-safe context.'
+                                elif router_disabled and not tools_disabled and not coding_mode and 'tools' in capabilities:
+                                    reason += ' Enable the tool router to reduce the number of tool schemas in the prompt.'
                             elif smaller:
                                 reason += f' Context reset to {smaller:,} tokens; use Retry to try again.'
                             raise main.OllamaError(reason)
@@ -2923,19 +3128,20 @@ def create_app(access_token: str | None = None) -> Flask:
                                                       'estimated': True, 'automatic': True})
                         main.run(
                             run_instruction, model, think=effective_think, device=device, coding_mode=coding_mode,
-                            router_disabled=router_disabled, tools_disabled=tools_disabled, raw_mode=raw_mode,
+                            router_disabled=effective_router_disabled, tools_disabled=tools_disabled, raw_mode=raw_mode,
                             images=run_attachments, model_capabilities=capabilities,
                             model_thinking=thinking_metadata,
                             keep_alive=settings['keep_alive'], timeout=settings['timeout'],
                             max_tool_iterations=settings['max_tool_iterations'],
                             temperature=settings['temperature'],
                             log_enabled=False, prior_messages=prior, run_details=details,
-                            max_output_tokens=settings['max_output_tokens'],
+                            max_output_tokens=output_tokens,
                             context_tokens=requested_context,
                             context_handler=choose_context,
                             event_callback=publish, console_output=False,
                             cancel_event=cancel_event, task_drafts=True,
                             wikipedia_selection=selection,
+                            include_previous_thinking=settings['include_previous_thinking'],
                         )
                     except InterruptedError:
                         kind, failure = 'cancelled', 'Generation interrupted. Request, attachments and partial output were saved.'
@@ -3040,18 +3246,51 @@ def create_app(access_token: str | None = None) -> Flask:
     def increase_context(chat_id):
         body = request.get_json(silent=True) or {}
         factor = body.get('factor')
-        if isinstance(factor, bool) or factor not in (1.5, 2):
+        target_context = body.get('context_tokens')
+        if target_context is not None:
+            if (isinstance(target_context, bool) or not isinstance(target_context, int)
+                    or factor is not None):
+                return jsonify({'error': 'context_tokens must be an integer and cannot be combined with factor'}), 400
+        elif isinstance(factor, bool) or factor not in (1.5, 2):
             return jsonify({'error': 'factor must be 1.5 or 2'}), 400
         with _JOBS_GUARD:
             pending = _CONTEXT_WAITS.get(chat_id)
             if not pending or pending['id'] != body.get('request_id') or pending['answered']:
                 return jsonify({'error': 'no matching context decision is pending'}), 409
-            limit = math.ceil(pending['limit'] * factor)
+            limit = (target_context if target_context is not None
+                     else math.ceil(pending['limit'] * factor))
+            allowed_context_tokens = pending.get('allowed_context_tokens')
+            if allowed_context_tokens is None:
+                allowed_context_tokens = [math.ceil(pending['limit'] * value)
+                                          for value in pending.get('allowed_factors', (1.5, 2))]
+            if limit not in allowed_context_tokens:
+                return jsonify({'error': 'That context increase is not currently RAM-safe.',
+                                'allowed_factors': pending.get('allowed_factors', []),
+                                'allowed_context_tokens': allowed_context_tokens}), 409
             job = _GENERATIONS.get(chat_id)
             model = job.request['model'] if job else main.MODEL_NAME
         memory_check = check_context_memory(model, limit, main.OLLAMA_URL)
         if not memory_check['allowed']:
-            return jsonify({'error': memory_check['reason'], 'memory_check': memory_check}), 409
+            allowed_factors = []
+            allowed_context_tokens = []
+            safe_limit = 0
+            for option in (1.5, 2):
+                candidate = math.ceil(pending['limit'] * option)
+                plan = check_context_memory(model, candidate, main.OLLAMA_URL)
+                safe_limit = max(safe_limit, int(plan.get('useful_context_tokens') or 0))
+                if plan['allowed']:
+                    allowed_factors.append(option)
+                    allowed_context_tokens.append(candidate)
+            if (not allowed_context_tokens
+                    and pending['limit'] < safe_limit < math.ceil(pending['limit'] * 1.5)):
+                allowed_context_tokens.append(safe_limit)
+            with _JOBS_GUARD:
+                if _CONTEXT_WAITS.get(chat_id) is pending and not pending['answered']:
+                    pending['allowed_factors'] = allowed_factors
+                    pending['allowed_context_tokens'] = allowed_context_tokens
+            return jsonify({'error': memory_check['reason'], 'memory_check': memory_check,
+                            'allowed_factors': allowed_factors,
+                            'allowed_context_tokens': allowed_context_tokens}), 409
         with _JOBS_GUARD:
             if _CONTEXT_WAITS.get(chat_id) is not pending or pending['answered']:
                 return jsonify({'error': 'Context decision is no longer pending.'}), 409

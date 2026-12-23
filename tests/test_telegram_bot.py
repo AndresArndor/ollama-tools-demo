@@ -56,7 +56,7 @@ class TelegramBotTests(unittest.TestCase):
                   'video': 'film', 'task': 'planner'}
         self.bot.save({'model_mode': 'dynamic', 'models': models}, list(models.values()),
                       validate_thinking=web_app.validate_thinking,
-                      capabilities=lambda _: {'vision', 'audio'})
+                      capabilities=lambda _: {'completion', 'vision', 'audio'})
         return models
 
     def test_text_reply_supplies_context_without_saved_history(self):
@@ -80,6 +80,28 @@ class TelegramBotTests(unittest.TestCase):
             {'role': 'user', 'content': request},
             {'role': 'assistant', 'content': 'Как дела?'},
         ])
+
+    def test_context_memory_error_retries_with_route_fallback(self):
+        self.bot.save({'fallback_models': {'text': 'small-model'}}, ['model', 'small-model'],
+                      validate_thinking=web_app.validate_thinking,
+                      capabilities=lambda _: {'completion'})
+        self.generate.side_effect = [telegram_bot.TelegramError('No room', code='context_memory'), 'Fallback answer']
+        self.receive(self.update(10, 1, 'Hello'))
+        self.bot.step()
+        self.assertEqual([call.args[0]['model'] for call in self.generate.call_args_list], ['model', 'small-model'])
+
+    def test_users_can_be_allowed_or_blocked_and_unknown_users_are_listed_without_queueing(self):
+        denied = self.update(10, 3, 'Hello')
+        denied['message']['from']['username'] = 'new_user'
+        self.receive(denied)
+        self.assertIsNone(self.bot.next_item()[2])
+        self.assertEqual(self.bot.user_contacts(), [{'id': 3, 'name': '', 'username': 'new_user',
+                                                     'allowed': False, 'blocked': False}])
+        self.bot.save({'allow_all': True, 'blocked_users': [3]}, ['model'],
+                      validate_thinking=web_app.validate_thinking)
+        settings = self.bot.settings()
+        self.assertFalse(self.bot.allowed(settings, 3))
+        self.assertTrue(self.bot.allowed(settings, 1))
 
     def test_dynamic_routes_media_and_replies_but_shares_text_history(self):
         self.enable_dynamic()
@@ -200,7 +222,7 @@ class TelegramBotTests(unittest.TestCase):
                           validate_thinking=web_app.validate_thinking)
         with self.assertRaisesRegex(ValueError, 'Voice and audio.*support audio'):
             self.bot.save({}, list(models.values()), validate_thinking=web_app.validate_thinking,
-                          capabilities=lambda _: {'vision'})
+                          capabilities=lambda _: {'completion', 'vision'})
         self.assertEqual(self.bot.public_settings()['models'], models)
 
     def test_media_is_queued_for_authorized_users_and_bytes_are_not_saved_in_history(self):
@@ -427,6 +449,31 @@ class TelegramBotTests(unittest.TestCase):
         self.receive(update)
         self.assertIsNone(self.bot.next_item()[2])
         self.assertEqual(self.generate.call_count, 1)
+
+    def test_message_stays_queued_when_camera_owns_model_slot(self):
+        self.bot.reserve = Mock(side_effect=[False, True])
+        self.receive(self.update(10, 1, 'Please analyze this after the camera finishes'))
+        self.assertEqual(self.bot.step(), 1)
+        with self.bot.database() as db:
+            item = db.execute('SELECT state FROM inbox WHERE id=10').fetchone()
+        self.assertEqual(item['state'], 'pending')
+        self.assertEqual(self.bot.usage_metrics()['queued_messages'], 1)
+
+        self.assertEqual(self.bot.step(), 0)
+        with self.bot.database() as db:
+            item = db.execute('SELECT state FROM inbox WHERE id=10').fetchone()
+        self.assertEqual(item['state'], 'reply')
+        self.generate.assert_called_once()
+
+    def test_telegram_model_reservation_waits_for_camera_analysis(self):
+        with patch.object(web_app, '_CAMERA_ACTIVE', True), \
+                patch.object(web_app, '_TELEGRAM_ACTIVE', False), \
+                patch.object(web_app, '_TELEGRAM_MODELS', {}), \
+                patch.object(web_app, '_ACTIVE_JOBS', {}), \
+                patch.object(web_app, '_TITLE_JOBS', set()), \
+                patch.object(web_app, '_MODEL_LOAD_ACTIVE', False), \
+                patch.object(web_app.BENCHMARKS, 'running', return_value=False):
+            self.assertFalse(web_app.reserve_telegram('model', False))
 
     def test_task_command_and_next_message_work_without_an_inference_slot(self):
         self.bot.tasks = TaskScheduler(self.path.with_name('tasks.sqlite3'))
@@ -733,6 +780,7 @@ class TelegramBotTests(unittest.TestCase):
     def test_settings_validate_thinking_against_selected_model(self):
         with patch.dict(os.environ, {'OLLAMA_TELEGRAM_DB': str(self.path), 'OLLAMA_WEB_TOKEN': ''}), \
              patch.object(web_app.main, 'get_installed_models', return_value=['model', 'other']), \
+             patch.object(web_app.main, 'get_model_capabilities', return_value={'completion'}), \
              patch.object(web_app, 'model_thinking_options', return_value={'values': ['off', 'on']}):
             client = web_app.create_app().test_client()
             self.assertEqual(client.get('/api/telegram').json['thinking'], 'auto')

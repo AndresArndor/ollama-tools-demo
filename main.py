@@ -571,12 +571,15 @@ def _ollama_chat_once(
 ) -> dict:
     """Stream an Ollama chat response and assemble its chunks into one response."""
     control = ACTIVE_CONTEXT.get()
+    preserve_thinking = payload.get('_preserve_thinking') is True
+    wire_payload = {key: value for key, value in payload.items() if key != '_preserve_thinking'}
     try:
         request_payload = budget_payload(
-            {**payload, "stream": True},
+            {**wire_payload, "stream": True},
             (lambda kind, details: diagnostic.event("context_compaction", details, action=kind))
             if diagnostic else None,
-            (lambda used, output, limit: control.progress(used, True, force=True)) if control else None)
+            (lambda used, output, limit: control.progress(used, True, force=True)) if control else None,
+            preserve_thinking=preserve_thinking)
     except ValueError as exc:
         raise OllamaError(str(exc)) from exc
     if diagnostic:
@@ -789,27 +792,30 @@ def _ollama_chat_once(
             diagnostic.capture_ollama_service_log("ollama_invalid_response")
         raise OllamaError(f"Некорректная структура ответа Ollama: {str(data)[:300]}")
     if control:
-        # prompt_eval_count is the full prompt count even when Ollama evaluated
-        # only an uncached suffix. Detect a material timing benefit relative to
-        # this model/device's slowest observed prompt cost instead of pretending
-        # the HTTP API exposes an exact cached-token count.
         evaluated = int(data.get('prompt_eval_count') or 0)
         duration = int(data.get('prompt_eval_duration') or 0)
         cost = duration / evaluated if evaluated > 0 and duration > 0 else None
+        cached_value = data.get('prompt_eval_cached_count')
+        cached = (cached_value if isinstance(cached_value, int) and not isinstance(cached_value, bool)
+                  and cached_value >= 0 else None)
         key = (str(request_payload.get('model') or ''), int(request_payload.get('options', {}).get('num_gpu') or 0))
         with _PROMPT_TIMING_LOCK:
             baseline = _PROMPT_TIMING_BASELINES.get(key)
-            cache_state = ('benefit_detected' if cost is not None and baseline and cost <= baseline * .45 else
-                           'not_detected' if cost is not None and baseline and cost >= baseline * .8 else
-                           'uncertain')
+            timing_state = ('benefit_detected' if cost is not None and baseline and cost <= baseline * .45 else
+                            'not_detected' if cost is not None and baseline and cost >= baseline * .8 else
+                            'uncertain')
             if cost is not None and (baseline is None or cost > baseline):
                 _PROMPT_TIMING_BASELINES[key] = cost
+        cache_state = ('benefit_detected' if cached > 0 else 'not_detected') if cached is not None else timing_state
         control.emit('status', {
             'message': 'kv_cache',
             'state': cache_state,
             'prompt_tokens': evaluated,
+            'cached_prompt_tokens': cached,
+            'cache_reported': cached is not None,
+            'cache_hit_ratio': (cached / evaluated if cached is not None and evaluated > 0 else None),
             'prompt_processing_seconds': round(duration / 1_000_000_000, 3),
-            'baseline_available': baseline is not None,
+            'baseline_available': baseline is not None if cached is None else True,
         })
     return data
 
@@ -1152,7 +1158,8 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
         model_thinking: dict | None = None,
         device: str = "cpu", coding_mode: bool = False,
         router_disabled: bool = False, tools_disabled: bool = False, raw_mode: bool = False,
-        task_drafts: bool = False, wikipedia_selection: dict | None = None) -> str:
+        task_drafts: bool = False, wikipedia_selection: dict | None = None,
+        include_previous_thinking: bool = False) -> str:
     def emit(kind: str, data: Any) -> None:
         if event_callback:
             event_callback(kind, data)
@@ -1169,6 +1176,8 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
         raise ValueError('tools_disabled must be a boolean')
     if not isinstance(raw_mode, bool):
         raise ValueError('raw_mode must be a boolean')
+    if not isinstance(include_previous_thinking, bool):
+        raise ValueError('include_previous_thinking must be a boolean')
     if wikipedia_selection is not None and (
             not isinstance(wikipedia_selection, dict)
             or not isinstance(wikipedia_selection.get('title'), str)
@@ -1408,6 +1417,8 @@ def run(instruction: str, model_name: str, *, think: bool | str | None = None,
         "options": {"temperature": temperature, "num_predict": max_output_tokens,
                     "num_ctx": context_tokens, "num_gpu": num_gpu},
     }
+    if include_previous_thinking:
+        base_payload['_preserve_thinking'] = True
     if not model_default_thinking:
         base_payload['think'] = think
     if model_capabilities is not None and 'thinking' not in model_capabilities:

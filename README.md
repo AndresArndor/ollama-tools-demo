@@ -142,13 +142,24 @@ cooldown and output token limit (128–2048, default 256). The model receives th
 chosen budget and an instruction to finish within it. Notification conditions
 are configured separately from the description prompt. Combine up to eight
 presence, absence, or change conditions with AND or OR, or choose to notify
-after every successful analysis. The AI observes each target and classifies its
-state; the application evaluates the operators and combination. Unknown evidence
+after every successful analysis. For condition rules, one image-grounded model
+call returns a state and short evidence for each target; the application evaluates
+the operators and combination without a second text-only classification call. Unknown evidence
 does not satisfy a condition. Change conditions compare observations with the
 previous successful monitoring event for the same rule; the first observation
 establishes a baseline, and manual tests do not alter it. Existing rules can
 continue to use the notification instructions in their prompt. The camera's
-model, motion zones and notification destinations are shared by its rules. Existing single-prompt cameras appear as one rule. Select a
+model, motion zones, motion sensitivity and notification destinations are shared
+by its rules. Sensitivity checks overlapping local image areas within each zone,
+or across the full frame when no zones are set. It compensates broad local
+brightness changes and can ignore a changing timestamp at the top left. A motion
+trigger needs a compact high-contrast changed region in two consecutive samples,
+with that region staying nearby or moving naturally between samples. Frame-wide
+exposure shifts are normalized before differencing. Event details
+include a small heatmap, detector measurements, and up to twelve recent compact
+color samples with their motion scores. Confirmed events are analyzed using both
+the full frame and an enlarged crop around the changed region. Samples are stored only for
+confirmed motion events and load on demand. Existing single-prompt cameras appear as one rule. Select a
 rule to test manually; tests save an event without sending notifications.
 Periodic and motion rules capture independently of inference. Coincident rules
 can share a snapshot and enter the FIFO analysis queue, and the capture worker
@@ -167,7 +178,7 @@ event viewer. Periodic and manual triggers do not record clips. Motion sampling 
 recognition depends on the selected model. For legacy prompt-based rules, a
 negative notification decision is checked against the generated description. Camera work reserves Ollama only when
 the existing model jobs are idle. Chat requests received during an active camera
-analysis can retry after completion. The last 50 events per camera include the
+analysis can retry after completion. The last 100 events per camera include the
 rule name, thumbnail, full photograph, saved motion video (when available), result and delivery status. Use Select in
 the event history to delete selected events or clear the saved history. New
 monitoring events can continue to appear after history is cleared.
@@ -205,8 +216,10 @@ Chats are stored as separate JSON files in `chats/` (override with
 `OLLAMA_CHAT_DIR`). Each turn stores its complete Ollama transcript—including tool
 calls and the exact bounded tool results used—along with model, timing, generated
 and prompt token counts, generation speed, tool trace, and stop reason. Recent whole turns are automatically
-loaded up to the context budget. Private model thinking is displayed live but is
-not reinserted into later prompts. `/info` shows the active chat and `/exit` ends it.
+loaded up to the context budget. Private model thinking is displayed live and,
+by default, is not reinserted into later prompts. The web UI can opt in through
+**Generation settings → Include previous thinking**. `/info` shows the active
+chat and `/exit` ends it.
 The interactive prompt supports Left/Right cursor movement, Home/End,
 Backspace/Delete, and Up/Down navigation through commands entered during the
 current process. Input history stays in memory and is not written to a separate
@@ -290,6 +303,10 @@ chat deletion.
 
 **Generation settings** includes a temperature slider from 0 to 2, plus controls
 for maximum output tokens, tool iterations, inference timeout, and model keep-alive.
+**Include previous thinking** is off by default. When enabled, recent completed
+turns from the same model replay Ollama's saved `thinking` field with their
+assistant message, within the existing context budget. Failed or incomplete
+turns and turns from another model remain excluded. Raw context mode omits thinking.
 It has separate **Enable router** and **Disable tools** controls.
 Disable tools sends the message without model tools and takes precedence over
 routing and Coding workspace. The selection is saved with the chat and each
@@ -539,6 +556,9 @@ Chat metadata includes `phase_timings` for model loading, prompt processing,
 generation, total model wall time, and tool wall time. Each weather trace also
 records geocoding and forecast-fetch durations. Parallel tool durations overlap;
 they should not be added to estimate elapsed time.
+When Ollama reports `prompt_eval_cached_count`, live status shows the exact
+number and share of prompt tokens read from its KV cache. Older Ollama responses
+fall back to a timing-based estimate and label it as inferred.
 
 The existing Nominatim fallback serializes requests and limits their start rate
 to one per second within the server process, with cached resolution and
@@ -724,8 +744,10 @@ preserved while retrying saved answers.
 Live thinking starts expanded. On completion, cancellation, or failure it collapses
 to **Show thinking**. Click or tap to expand it to **Hide thinking**, then tap again
 to collapse it. Saved turns expose their original thinking in the same
-collapsed display after reload; private thinking remains excluded from later model
-prompts. Cancelled and failed web attempts retain partial thinking, output, the request,
+collapsed display after reload. Private thinking is excluded from later prompts
+unless **Include previous thinking** is enabled in Generation settings; the
+setting applies to recent completed turns from the same model, within the normal
+context budget. Cancelled and failed web attempts retain partial thinking, output, the request,
 and images, with an incomplete status and Retry action. They are excluded from
 subsequent model context.
 
@@ -862,8 +884,18 @@ Auto sizes each request from its conversation, attachments, tool schemas and
 output allowance, with extra room for the prompt template and tools. It can
 reuse a suitable loaded context on the selected device. If memory limits rule
 out the preferred size, the server automatically uses a smaller safe size when
-the estimated request still fits. Requests that cannot fit are saved with an
-explanation. An unsafe context increase leaves the context decision pending.
+the estimated request still fits. The configured output token count is a
+maximum: if it is the reason the request does not fit, the server reduces the
+output allowance for that request to the remaining safe context and reports the
+reduced limit in the live status. The saved setting stays unchanged for later
+requests. If direct tool mode cannot fit its full tool list, Auto can temporarily
+enable compact tool routing for that request and reports the override; the saved
+router preference stays unchanged. Routed arguments are still checked against
+the selected tool's full schema. Requests whose estimated prompt alone cannot
+fit are saved with an explanation. An unsafe context increase leaves the context decision pending.
+The paused context dialog disables increases that the current RAM estimate rejects. If a smaller
+increase is safe but neither ×1.5 nor ×2 fits, it offers the current safe context limit instead.
+Every choice is checked again when approved; a change in RAM availability keeps the decision pending.
 If metadata is unavailable, the conservative limit is 16,384 tokens.
 
 Connection and HTTP failures inspect the Ollama service log for OOM evidence,
@@ -932,6 +964,10 @@ The PC continues to run Ollama and all chat/tool processing. The APK contains no
 server credentials. Android 12 is within the supported API range; physical MIUI
 behavior must still be checked on the user's device. Native changes do not
 require restarting this web service.
+
+The Android APK also has an optional Bluetooth SPP text relay for compatible
+paired clients. Android still needs its network path to the PC. The relay has
+not yet been checked against a physical external client.
 
 The shared web interface plays a short, locally synthesized two-note chime when
 a generation completes successfully. The first keyboard or pointer interaction

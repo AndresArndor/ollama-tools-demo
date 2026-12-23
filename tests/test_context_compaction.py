@@ -44,6 +44,23 @@ class CompactionTests(unittest.TestCase):
         self.assertIn('tool_text_shortened', actions)
         self.assertLessEqual(estimated_input_tokens(result) + 1024, 4096)
 
+    def test_previous_thinking_can_be_preserved_or_dropped_under_budget_pressure(self):
+        base = {'messages': [{'role': 'user', 'content': 'Continue.'},
+                             {'role': 'assistant', 'content': 'Answer.',
+                              'thinking': 'A bounded prior reasoning trace.'}],
+                'options': {'num_ctx': 4096, 'num_predict': 1024}}
+        preserved = budget_payload(base, preserve_thinking=True)
+        self.assertEqual(preserved['messages'][1]['thinking'], 'A bounded prior reasoning trace.')
+
+        oversized = {'messages': [{'role': 'user', 'content': 'Continue.'},
+                                  {'role': 'assistant', 'content': 'Answer.',
+                                   'thinking': 'reasoning ' * 5000}],
+                     'options': {'num_ctx': 4096, 'num_predict': 1024}}
+        compacted = budget_payload(oversized)
+        self.assertNotIn('thinking', compacted['messages'][1])
+        with self.assertRaisesRegex(ValueError, 'after compaction'):
+            budget_payload(oversized, preserve_thinking=True)
+
     def test_resolved_candidates_keep_titles_and_urls_but_drop_snippets(self):
         payload = {'messages': [
             {'role': 'tool', 'content': json.dumps({'requires_selection': True, 'candidates': [

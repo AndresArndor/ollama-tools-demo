@@ -88,13 +88,12 @@ def context_memory_plan(model, ollama_url):
                       for m in entries)
         if available is None or total is None:
             raise ValueError('Missing memory or architecture data')
-        # The tag size is the best unloaded-model estimate available. Allow a
-        # modest amount for runtime expansion, and use a separate workspace for
-        # inference. Keep the OS reserve independent but do not make both margins
-        # two GiB: that previously withheld roughly four GiB and rejected an 8B
-        # model even with almost ten GiB of MemAvailable.
+        # Use Ollama's measured allocation for a resident model. The tag size is
+        # an unloaded-model estimate; applying it on top of a live allocation
+        # can reserve model bytes twice when the two values differ. For an
+        # unloaded model, allow modest runtime expansion over the tag size.
         observed_allocation = max((int(m.get('size', 0)) for m in entries), default=0)
-        model_ram = max(int(weights * 1.1), observed_allocation)
+        model_ram = observed_allocation if observed_allocation else int(weights * 1.1)
         workspace = 1 * GIB
         reserve = max(1 * GIB, int(total * .05))
         budget = min(total, available + reclaim) - reserve
