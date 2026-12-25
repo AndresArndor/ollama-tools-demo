@@ -56,7 +56,7 @@ class DeviceApiTests(unittest.TestCase):
 
     def test_api_defaults_to_cpu_and_accepts_gpu(self):
         self.client.post('/api/chats', headers=self.headers, json={'id': 'device', 'model': 'test'})
-        for selected in (None, 'gpu'):
+        for selected in (None, 'auto', 'cpu', 'gpu'):
             body = {'message': 'Explain'}
             if selected:
                 body['device'] = selected
@@ -65,10 +65,10 @@ class DeviceApiTests(unittest.TestCase):
             with patch.object(main, 'run', side_effect=run) as call:
                 response = self.client.post('/api/chats/device/messages', headers=self.headers, json=body)
                 response.get_data()
-                self.assertEqual(call.call_args.kwargs['device'], selected or 'cpu')
+                self.assertEqual(call.call_args.kwargs['device'], 'gpu' if selected == 'gpu' else 'cpu')
             chat = self.client.get('/api/chats/device', headers=self.headers).get_json()
-            self.assertEqual(chat['turns'][-1]['device'], selected or 'cpu')
-        for invalid in ('auto', None, []):
+            self.assertEqual(chat['turns'][-1]['device'], 'gpu' if selected == 'gpu' else 'cpu')
+        for invalid in ('npu', None, []):
             response = self.client.post('/api/chats/device/messages', headers=self.headers,
                                         json={'message': 'Explain', 'device': invalid})
             self.assertEqual(response.status_code, 400)

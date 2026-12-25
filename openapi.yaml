@@ -228,9 +228,33 @@ paths:
                           properties:
                             connections: { type: integer, minimum: 0 }
                             unique_users: { type: integer, minimum: 0 }
+  /api/settings/processor:
+    get:
+      summary: Read processor settings, compatible models, measurements and live assignments
+      responses:
+        '200':
+          description: Current processor mode and model catalog
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProcessorStatus' }
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      summary: Replace processor mode for pending and future requests
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProcessorSettings' }
+      responses:
+        '200':
+          description: Saved processor mode and model catalog
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProcessorStatus' }
+        default: {$ref: '#/components/responses/Error'}
   /api/inference/availability:
     get:
-      summary: Check whether a queued web request can start
+      summary: Check idle status, processor assignments and pending requests
       responses:
         '200':
           description: Current model-slot availability
@@ -240,7 +264,8 @@ paths:
                 type: object
                 required: [available, camera_generating, telegram_generating, active_requests, title_jobs, model_loading, benchmark_running]
                 properties:
-                  available: { type: boolean }
+                  available: { type: boolean, description: All managed workers are idle }
+                  processors: { $ref: '#/components/schemas/Processors' }
                   camera_generating: { type: boolean }
                   telegram_generating: { type: boolean }
                   active_requests: { type: integer, minimum: 0 }
@@ -260,6 +285,22 @@ paths:
                 type: object
                 properties:
                   version: {type: string}
+                  parallel_models:
+                    type: array
+                    description: Installed generation models for parallel tests.
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string}
+                        capabilities: {type: array, items: {type: string}}
+                  unsupported_models:
+                    type: array
+                    description: Installed models that lack text generation support.
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string}
+                        capabilities: {type: array, items: {type: string}}
                   cases:
                     type: object
                     description: Case definitions grouped by benchmark and case ID
@@ -316,7 +357,7 @@ paths:
         default: {$ref: '#/components/responses/Error'}
   /api/benchmarks:
     post:
-      summary: Start the benchmark suite or a speed-only benchmark
+      summary: Start a benchmark suite, a speed test or an independent CPU and GPU workload comparison
       requestBody:
         required: true
         content:
@@ -324,6 +365,11 @@ paths:
             schema:
               type: object
               properties:
+                parallel: {type: boolean, enum: [true], description: Run three paired trials with two distinct models}
+                cpu_model: {type: string}
+                gpu_model: {type: string}
+                cpu_workload: {type: string, enum: [text, vision]}
+                gpu_workload: {type: string, enum: [text, vision]}
                 model: {type: string, description: Model for the legacy speed-only test}
                 models:
                   type: array
@@ -345,6 +391,7 @@ paths:
               oneOf:
                 - required: [model]
                 - required: [models]
+                - required: [parallel, cpu_model, gpu_model, cpu_workload, gpu_workload]
       responses:
         '202':
           description: Benchmark job accepted
@@ -754,6 +801,40 @@ components:
         application/x-ndjson:
           schema: { type: string }
   schemas:
+    ProcessorSettings:
+      type: object
+      required: [enabled, allow_screen_on, models]
+      additionalProperties: false
+      properties:
+        enabled: {type: boolean, default: false}
+        allow_screen_on: {type: boolean, default: false, description: "Allow parallel processing regardless of host display power."}
+        models:
+          type: array
+          uniqueItems: true
+          maxItems: 256
+          items: {type: string}
+    Processors:
+      type: object
+      properties:
+        screen: {type: string, enum: ['on', 'off', unknown]}
+        active: {type: object, description: Current jobs keyed by cpu and gpu}
+        waiting: {type: array, items: {type: object}}
+    ProcessorStatus:
+      type: object
+      properties:
+        settings: { $ref: '#/components/schemas/ProcessorSettings' }
+        processors: { $ref: '#/components/schemas/Processors' }
+        models:
+          type: array
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              compatible: {type: boolean}
+              vision: {type: boolean}
+              size: {type: integer, nullable: true}
+              gpu_tps: {type: number, nullable: true}
+              tests: {type: array, items: {type: object}}
     TaskSettings:
       type: object
       required: [limit, configurable]
@@ -863,7 +944,7 @@ components:
           maxItems: 4
           items: { $ref: '#/components/schemas/Attachment' }
         model: { type: string }
-        device: { type: string, enum: [cpu, gpu] }
+        device: { type: string, enum: [auto, cpu, gpu], default: auto }
         think:
           oneOf:
             - type: boolean

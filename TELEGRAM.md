@@ -7,7 +7,7 @@ The local Ollama web service runs one Telegram bot. Configure it in the desktop 
 1. Create a bot with Telegram’s BotFather and copy its token.
 2. On the server PC, open `http://localhost:8080`. From another device, sign in with the web app token. If web authentication is off, set `OLLAMA_WEB_TOKEN` in the web service environment and restart the service when it is idle. The web token controls access to the app. The BotFather token connects the app to Telegram.
 3. Open **Telegram bot**, paste the BotFather token, and select **Test connection**. Confirm the displayed username. If the test reports an existing webhook, remove it before using polling. Testing leaves the token in the form until you save it.
-4. Under **Model static/dynamic**, choose **Static** for one model and a model-specific Thinking setting, or **Dynamic** to assign installed models to text, images, voice and audio, video, and task commands. You can reuse a model across routes. Dynamic uses automatic thinking. **Run on** applies to all routes. Auto lets Ollama choose the device. Optionally add bot instructions. Under **Access**, enter numeric Telegram user IDs for **Allowed users only**, or choose **Anyone in a private chat** to accept messages from anyone who finds the bot.
+4. Under **Model static/dynamic**, choose **Static** for one model and a model-specific Thinking setting, or **Dynamic** to assign installed models to text, images, voice and audio, video, and task commands. You can reuse a model across routes. Dynamic uses automatic thinking. **Run on** applies to all routes. Auto prefers CPU and allows tested GPU combinations in **More → Settings → Processor mode**. Existing CPU and GPU selections stay pinned. Optionally add bot instructions. Under **Access**, enter numeric Telegram user IDs for **Allowed users only**, or choose **Anyone in a private chat** to accept messages from anyone who finds the bot.
 5. Set the inactivity timeout and reply limit. Check **Enable bot**, select **Save**, and send the bot a private text message.
 
 The worker polls Telegram over outbound HTTPS. The web app can stay on the local network.
@@ -76,18 +76,15 @@ allows one weather lookup per reply with a six-second provider request budget.
 Weather providers see the server IP and the lookup location.
 
 Static mode handles one generation at a time. In Dynamic, two distinct models
-can serve different conversations concurrently when the combined RAM estimate
-for their actual context sizes allows it. If they exceed the estimate, one
-request waits for the running model call to finish before rechecking memory.
-Ollama controls actual model placement and can queue requests if its
-device memory or loaded-model limit prevents overlap. Messages in one conversation
-are processed and delivered in order. A separate poller receives
-Telegram updates in batches of up to eight while replies run. The
-local inbox holds up to 32 messages, with further updates held by Telegram
-until space opens. The worker waits for web generation, title generation,
-model preload, or a benchmark to finish. While it generates, new web sends
-receive a busy response. The access list controls who can use this capacity.
-Per-user throttling is outside the current bot feature set.
+can serve different conversations through the shared [processor scheduler](README.md#cpu-and-gpu-selection).
+The scheduler checks the actual routed model, including a fast or memory
+fallback, and its context size. A busy CPU can be joined by a selected GPU
+model when the workload pair has passed the overlap benchmark. Messages in
+one conversation are processed and delivered in order. A separate poller
+receives Telegram updates in batches of up to eight. The local inbox holds up
+to 32 messages, with further updates held by Telegram until space opens.
+Web requests can queue while Telegram is generating. The access list controls
+who can use this capacity.
 
 The bot token, queued updates, unsent replies, and conversation memory live in the private SQLite file `.telegram/bot.sqlite3`. Set `OLLAMA_TELEGRAM_DB` to use a different local path. **Remove saved token** disables the bot and clears its local conversation memory and queue. The browser never receives the stored token back from the settings API.
 

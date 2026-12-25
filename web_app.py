@@ -4,7 +4,7 @@
 import argparse
 from array import array
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import base64
 import hmac
 import io
@@ -22,7 +22,7 @@ import uuid
 import math
 import time
 from datetime import datetime
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 
 from flask import Flask, Response, g, jsonify, render_template, request, send_file, send_from_directory, url_for
@@ -45,9 +45,9 @@ from chat_titles import fallback_title, generate_title
 from execution_device import gpu_layers
 from context_memory import MIN_CONTEXT_TOKENS, can_share_model_memory, check_context_memory, context_memory_plan
 from benchmark_suites import (FIXTURES as BENCHMARK_FIXTURES, FIXTURE_FILES, ORDER as BENCHMARK_CATEGORIES,
-                              VERSION as BENCHMARK_SUITE_VERSION, case_catalog,
-                              excluded as benchmark_excluded)
+                              VERSION as BENCHMARK_SUITE_VERSION, QUALITY_OUTPUT_TOKENS, case_catalog)
 from ollama_benchmark import BenchmarkManager
+from processor_mode import Job, ProcessorScheduler, model_key
 from task_language import common_task, standalone_trigger
 from scheduled_tasks import SCHEMA as TASK_SCHEMA, TaskScheduler, bot_scope, draft, draft_metadata, extraction_schema, is_command, is_free_form_command, telegram_schema
 from telegram_media import TelegramMediaError, prepare_audio_segments, prepare_media, prepare_video
@@ -315,6 +315,8 @@ class Generation:
         self._partial = {"thinking": [], "content": []}
         self.started = time.monotonic()
         self.started_wall = time.time()
+        self.processor = None
+        self.queued = False
         self.runner_progress = None
         self.runner_progress_checked = 0.0
         self.token_times = deque(maxlen=600)
@@ -398,7 +400,8 @@ class Generation:
                 'chat_id': chat_id, 'generation_id': self.id,
                 'model': final.get('model') or self.request.get('model'),
                 'active': not self.finished,
-                'phase': ('complete' if self.finished else 'generating' if streamed
+                'processor': self.processor.public() if self.processor else None,
+                'phase': ('complete' if self.finished else 'queued' if self.queued else 'generating' if streamed
                           else 'processing_prompt'),
                 'elapsed_seconds': round(float(final.get('elapsed_seconds') or now - self.started), 1),
                 'output_tokens': int(final.get('generated_tokens') or streamed),
@@ -421,7 +424,7 @@ class Generation:
             if finished:
                 return
             if not batch:
-                runner = self.runner_snapshot()
+                runner = None if self.queued or (self.processor and self.processor.overlapped) else self.runner_snapshot()
                 yield json.dumps({"type": "heartbeat", "data": {
                     "active": not finished,
                     "silent_seconds": round(max(0.0, time.monotonic() - self.updated), 1),
@@ -464,8 +467,11 @@ def delete_idle_chat(chat_id):
 
 
 def finish_chat_title(chat_id, model, instruction, answer, fallback, run_id, device, *,
-                      context_tokens, keep_alive, thinking_modes):
+                      context_tokens, keep_alive, thinking_modes, scheduler):
+    title_job = Job('title', model, context_tokens, 'text', device)
     try:
+        if not scheduler.try_title(title_job):
+            return
         with _JOBS_GUARD:
             latest = _GENERATIONS.get(chat_id)
             if latest is None or latest.id != run_id or any(other != chat_id for other in _ACTIVE_JOBS):
@@ -473,6 +479,7 @@ def finish_chat_title(chat_id, model, instruction, answer, fallback, run_id, dev
         title = generate_title(model, instruction, answer, main.OLLAMA_URL, device,
                                context_tokens=context_tokens, keep_alive=keep_alive,
                                thinking_modes=thinking_modes)
+        scheduler.release(title_job)
         with _chat_lock(chat_id):
             if not chat_path(chat_id).exists():
                 return
@@ -482,6 +489,7 @@ def finish_chat_title(chat_id, model, instruction, answer, fallback, run_id, dev
                 chat['title'] = title
                 save_chat(chat)
     finally:
+        scheduler.release(title_job)
         with _JOBS_GUARD:
             _TITLE_JOBS.discard(chat_id)
 
@@ -570,15 +578,17 @@ def telegram_context_limit(route):
     return _TELEGRAM_CONTEXT_LIMITS.get(route, 8192)
 
 
-def telegram_model_key(model):
-    return model if ':' in model.rsplit('/', 1)[-1] else f'{model}:latest'
+def exclusive_inference():
+    # Caller holds _JOBS_GUARD. Ordinary work waits in the processor scheduler.
+    return (_MODEL_LOAD_ACTIVE or BENCHMARKS.running()
+            or any(job.request.get('dialogue') for key, job in _GENERATIONS.items() if key in _ACTIVE_JOBS))
 
 
-def reserve_telegram(model, dynamic):
+def reserve_telegram(model, dynamic, *, scheduled=False):
     global _TELEGRAM_ACTIVE
-    key = telegram_model_key(model)
+    key = model_key(model)
     with _JOBS_GUARD:
-        if _ACTIVE_JOBS or _TITLE_JOBS or _MODEL_LOAD_ACTIVE or _CAMERA_ACTIVE or BENCHMARKS.running():
+        if exclusive_inference() or (not scheduled and (_ACTIVE_JOBS or _TITLE_JOBS or _CAMERA_ACTIVE)):
             return False
         if _TELEGRAM_ACTIVE:
             if not dynamic or len(_TELEGRAM_MODELS) != 1 or key in _TELEGRAM_MODELS:
@@ -593,14 +603,14 @@ def reserve_telegram(model, dynamic):
 def release_telegram(model):
     global _TELEGRAM_ACTIVE
     with _JOBS_GUARD:
-        del _TELEGRAM_MODELS[telegram_model_key(model)]
+        del _TELEGRAM_MODELS[model_key(model)]
         _TELEGRAM_ACTIVE = bool(_TELEGRAM_MODELS)
 
 
 @contextmanager
 def telegram_inference(model, context, log_event=log_telegram, *, require_estimate=False):
     allocation = (model, context)
-    key = telegram_model_key(model)
+    key = model_key(model)
     with _TELEGRAM_MEMORY:
         waiting = False
         while _TELEGRAM_ALLOCATIONS and not can_share_model_memory(
@@ -699,7 +709,8 @@ def telegram_tool_results(calls, *, log_event=log_telegram):
     return [{'role': 'assistant', 'content': '', 'tool_calls': accepted}, *results]
 
 
-def telegram_answer(settings, history, text, *, media=None, on_thinking=None, on_audio_progress=None, log_event=log_telegram):
+def telegram_answer(settings, history, text, *, media=None, on_thinking=None, on_audio_progress=None,
+                    log_event=log_telegram, scheduler=None):
     """Share the guarded Ollama stream and log metadata without persisting its contents."""
     model = settings['model']
     device = settings.get('device', 'auto')
@@ -857,6 +868,8 @@ def telegram_answer(settings, history, text, *, media=None, on_thinking=None, on
         visible = visible[:low].rstrip()
         raise TelegramReplyLimit
 
+    slot = Job('telegram', model, 0, media['kind'] if media else 'text', device)
+
     def stream(session, phase, tool_messages, tools, *, clip=None):
         started = time.monotonic()
         try:
@@ -867,6 +880,13 @@ def telegram_answer(settings, history, text, *, media=None, on_thinking=None, on
                 limit = payload['options']['num_ctx']
                 if limit > ceiling:
                     context_error(required, limit, context_failure)
+                if scheduler:
+                    if not slot.device:
+                        slot.context = limit
+                        scheduler.acquire(slot, status=lambda event, info: log_event(event, **info))
+                    elif not scheduler.resize(slot, limit):
+                        context_error(required, limit, 'memory')
+                    payload['options']['num_gpu'] = gpu_layers(slot.device)
                 expanded_photo = bool(media and media['kind'] == 'vision' and limit > 8192)
                 with telegram_inference(model, limit, log_event, require_estimate=expanded_photo) as plan:
                     if not plan['allowed']:
@@ -907,7 +927,9 @@ def telegram_answer(settings, history, text, *, media=None, on_thinking=None, on
                   elapsed_ms=round((time.monotonic() - started) * 1000))
         return result
 
-    with requests.Session() as session:
+    with ExitStack() as stack, requests.Session() as session:
+        if scheduler:
+            stack.callback(scheduler.release, slot)
         try:
             if len(audio_segments) > 1:
                 segment_notes = []
@@ -1021,7 +1043,7 @@ def interpret_task(mode, text, *, model, device, keep_alive='15m', cancel_event=
 
 
 
-def confirm_camera_match(model, prompt, description, context):
+def confirm_camera_match(model, prompt, description, context, device='cpu'):
     """Check whether the observed evidence satisfies the rule's notification condition."""
     schema = {'type': 'object', 'properties': {
         'decision': {'type': 'string', 'enum': ['MATCH', 'NO_MATCH']}},
@@ -1037,7 +1059,7 @@ def confirm_camera_match(model, prompt, description, context):
         'Return the decision as JSON.\nDATA:\n' + evidence + '\nDECISION JSON:\n')
     response = requests.post(main.OLLAMA_URL.rsplit('/api/', 1)[0] + '/api/generate', json={
         'model': model, 'raw': True, 'stream': False, 'think': False, 'format': schema,
-        'options': {'num_ctx': context, 'num_predict': 48, 'temperature': 0},
+        'options': {'num_ctx': context, 'num_predict': 48, 'temperature': 0, 'num_gpu': gpu_layers(device)},
         'prompt': instruction}, timeout=(3, 60))
     response.raise_for_status()
     data = response.json()
@@ -1107,13 +1129,20 @@ def camera_motion_crop(jpeg, motion_debug, max_edge):
         return None
 
 
-def analyze_camera(camera, jpeg, zones):
+def analyze_camera(camera, jpeg, zones, *, scheduler=None):
     global _CAMERA_ACTIVE
     with _JOBS_GUARD:
-        if (_ACTIVE_JOBS or _TITLE_JOBS or _MODEL_LOAD_ACTIVE or _TELEGRAM_ACTIVE
-                or _CAMERA_ACTIVE or BENCHMARKS.running()):
+        if (exclusive_inference() or _CAMERA_ACTIVE
+                or (not scheduler and (_ACTIVE_JOBS or _TITLE_JOBS or _TELEGRAM_ACTIVE))):
             raise CameraBusy('Ollama is busy.')
         _CAMERA_ACTIVE = True
+    slot = Job('camera', camera.get('model'), 0, 'vision')
+
+    def measured(result):
+        if scheduler:
+            result.update(device=slot.device, wait_seconds=round(slot.wait_seconds, 2))
+        return result
+
     try:
         model = camera['model']
         if 'vision' not in main.get_model_capabilities(model):
@@ -1208,6 +1237,13 @@ def analyze_camera(camera, jpeg, zones):
             if context > 16384:
                 raise RuntimeError('Camera prompt and image exceed the context limit.')
             payload['options']['num_ctx'] = context
+            if scheduler:
+                if not slot.device:
+                    slot.context = context
+                    scheduler.acquire(slot)
+                elif not scheduler.resize(slot, context):
+                    raise RuntimeError('Insufficient shared memory for camera analysis.')
+            payload['options']['num_gpu'] = gpu_layers(slot.device or 'cpu')
             plan = check_context_memory(model, context, main.OLLAMA_URL)
             if not plan['allowed']:
                 raise RuntimeError('Insufficient memory for camera analysis.')
@@ -1222,6 +1258,7 @@ def analyze_camera(camera, jpeg, zones):
                 response_debug = {
                     'model': model,
                     'notification_mode': notification_mode,
+                    'device': slot.device or 'cpu', 'wait_seconds': round(slot.wait_seconds, 2),
                     'attempt': attempt + 1,
                     'done': response.get('done') is True,
                     'done_reason': response.get('done_reason'),
@@ -1254,9 +1291,9 @@ def analyze_camera(camera, jpeg, zones):
                         raise ValueError('Invalid or empty camera description')
                     description = value['message'].strip()
                     if notification_mode == 'always':
-                        return {'notify': True, 'message': description, 'notification_mode': 'always'}
+                        return measured({'notify': True, 'message': description, 'notification_mode': 'always'})
                     condition_results = value.get('condition_results')
-                    return evaluate_camera_conditions(camera, condition_results, description)
+                    return measured(evaluate_camera_conditions(camera, condition_results, description))
                 if attempt:
                     match = re.fullmatch(r'(YES|NO)\s*[:.\-]?\s*\n\s*(.+)', content, re.I | re.S)
                     if match:
@@ -1271,10 +1308,10 @@ def analyze_camera(camera, jpeg, zones):
                 result = {'notify': value['notify'], 'message': value['message'].strip()}
                 if not result['notify']:
                     try:
-                        result['notify'] = confirm_camera_match(model, prompt, result['message'], context)
+                        result['notify'] = confirm_camera_match(model, prompt, result['message'], context, slot.device or 'cpu')
                     except (requests.RequestException, ValueError, KeyError, TypeError):
                         result['notification_check_error'] = 'The notification decision could not be checked.'
-                return result
+                return measured(result)
             except main.RepetitionError as exc:
                 if attempt:
                     debug = {**previous_debug, 'model': model, 'notification_mode': notification_mode,
@@ -1292,6 +1329,8 @@ def analyze_camera(camera, jpeg, zones):
     except (main.OllamaError, requests.RequestException):
         raise RuntimeError('Ollama could not complete camera analysis.') from None
     finally:
+        if scheduler:
+            scheduler.release(slot)
         with _JOBS_GUARD:
             _CAMERA_ACTIVE = False
 
@@ -1306,13 +1345,24 @@ def create_app(access_token: str | None = None) -> Flask:
     tasks = TaskScheduler(Path(os.getenv('OLLAMA_TASK_DB', bot_db.with_name('tasks.sqlite3'))))
     registry = DeviceRegistry(registry_path())
     watch = WatchNotifications(app.logger, registry)
-    bot = TelegramBot(bot_db, telegram_answer, reserve_telegram, release_telegram, tasks=tasks,
-                      task_interpreter=interpret_task,
+    scheduler = ProcessorScheduler(registry, BENCHMARKS, main.OLLAMA_URL)
+    app.extensions['processor_scheduler'] = scheduler
+
+    def telegram_task(mode, text, *, model, device):
+        slot = Job('telegram', model, telegram_context_limit('task'), 'text', device)
+        try:
+            return interpret_task(mode, text, model=model, device=scheduler.acquire(slot))
+        finally:
+            scheduler.release(slot)
+
+    bot = TelegramBot(bot_db, partial(telegram_answer, scheduler=scheduler),
+                      partial(reserve_telegram, scheduled=True), release_telegram, tasks=tasks,
+                      task_interpreter=telegram_task,
                       on_generated=lambda: watch.send('Telegram reply ready'))
     app.extensions['telegram_bot'] = bot
     app.extensions['task_scheduler'] = tasks
     channels = NotificationChannels(registry, bot)
-    cameras = CameraMonitor(registry, channels, analyze_camera, app.logger)
+    cameras = CameraMonitor(registry, channels, partial(analyze_camera, scheduler=scheduler), app.logger)
     app.extensions['camera_monitor'] = cameras
 
     def task_destination(chat):
@@ -1810,7 +1860,7 @@ def create_app(access_token: str | None = None) -> Flask:
             models = []
         return jsonify({"models": models, "default_model": main.MODEL_NAME,
                         "auth_required": bool(token), "coding_workspace": True, "tools_disable_available": True,
-                        "raw_mode_available": True,
+                        "raw_mode_available": True, "processor_mode": True,
                         "face_compare_available": face_comparison.available(),
                         "default_context_tokens": main.DEFAULT_CONTEXT_TOKENS,
                         "speech_voices": speech_voices()})
@@ -2026,6 +2076,7 @@ def create_app(access_token: str | None = None) -> Flask:
         result['token_meters'] = active or sorted(snapshots,
             key=lambda item: next((job.updated for chat_id, job in jobs
                                    if chat_id == item['chat_id']), 0), reverse=True)[:1]
+        result['processors'] = scheduler.snapshot()
         result['benchmark'] = BENCHMARKS.snapshot(compact=True)
         return jsonify(result), 200, {'Cache-Control': 'no-store'}
 
@@ -2039,16 +2090,23 @@ def create_app(access_token: str | None = None) -> Flask:
     def benchmark_models():
         try:
             installed = main.get_installed_models()
-            models = []
+            models, parallel_models, unsupported = [], [], []
             for model in installed:
-                if benchmark_excluded(model):
-                    continue
                 try:
                     capabilities = sorted(main.get_model_capabilities(model))
+                    if 'completion' not in capabilities:
+                        unsupported.append({'name': model, 'capabilities': capabilities})
+                        continue
+                    parallel_models.append({'name': model, 'capabilities': capabilities})
+                    thinking = model_thinking_options(model)
                 except RuntimeError:
                     capabilities = None
-                models.append({'name': model, 'capabilities': capabilities})
-            return (jsonify(models=models, version=BENCHMARK_SUITE_VERSION, cases=case_catalog()), 200,
+                    thinking = None
+                models.append({'name': model, 'capabilities': capabilities, 'thinking': thinking})
+            return (jsonify(models=models, parallel_models=parallel_models,
+                            unsupported_models=unsupported,
+                            version=BENCHMARK_SUITE_VERSION, cases=case_catalog(),
+                            quality_output_tokens=QUALITY_OUTPUT_TOKENS), 200,
                     {'Cache-Control': 'no-store'})
         except RuntimeError as exc:
             return jsonify(error=str(exc)), 502
@@ -2063,12 +2121,33 @@ def create_app(access_token: str | None = None) -> Flask:
         response.headers['X-Content-Type-Options'] = 'nosniff'
         return response
 
+    def launch_benchmark(config, retry_from=None, resume_from=None):
+        with _JOBS_GUARD:
+            if _ACTIVE_JOBS or _TITLE_JOBS or _TELEGRAM_ACTIVE or _CAMERA_ACTIVE:
+                return jsonify({'error': 'Wait for all chat generations and title requests to finish.'}), 409
+            if _MODEL_LOAD_ACTIVE:
+                return jsonify({'error': 'Wait for the model preload to finish.'}), 409
+            if BENCHMARKS.running():
+                return jsonify({'error': 'A benchmark is already running.'}), 409
+            options = {'retry_from': retry_from} if retry_from is not None else {}
+            if resume_from is not None:
+                options['resume_from'] = resume_from
+            return jsonify(BENCHMARKS.start(config, main.OLLAMA_URL, **options)), 202
+
     @app.post('/api/benchmarks')
     @require_token
     def start_benchmark():
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify({'error': 'Expected benchmark settings.'}), 400
+        if 'parallel' in body:
+            from parallel_benchmark import configuration
+            try:
+                return launch_benchmark(configuration(body, main.get_installed_models(), main.get_model_capabilities))
+            except ValueError as exc:
+                return jsonify(error=str(exc)), 400
+            except RuntimeError as exc:
+                return jsonify(error=str(exc)), 502
         suite = 'models' in body
         new_only = body.get('new_only', False)
         if type(new_only) is not bool or (new_only and not suite):
@@ -2095,8 +2174,10 @@ def create_app(access_token: str | None = None) -> Flask:
         if (not isinstance(models, list) or not models or len(models) > 64
                 or any(not isinstance(model, str) or not model or len(model) > 200 for model in models)):
             return jsonify(error='Choose at least one installed model.'), 400
-        if any(benchmark_excluded(model) for model in models):
-            return jsonify(error='An excluded model was selected.'), 400
+        thinking = body.get('thinking', {})
+        if ('thinking' in body and (not suite or not isinstance(thinking, dict)
+                                    or set(thinking) - set(models))):
+            return jsonify(error='Supply thinking settings for the selected suite models.'), 400
         config = {'context_tokens': body.get('context_tokens', 4096),
                   'tokens': body.get('tokens', 64), 'repeats': body.get('repeats', 3)}
         config.update({'models': list(dict.fromkeys(models))} if suite else {'model': models[0]})
@@ -2113,17 +2194,16 @@ def create_app(access_token: str | None = None) -> Flask:
         try:
             if set(models) - set(main.get_installed_models()):
                 return jsonify({'error': 'Choose an installed model.'}), 400
-            with _JOBS_GUARD:
-                if _ACTIVE_JOBS or _TITLE_JOBS or _TELEGRAM_ACTIVE or _CAMERA_ACTIVE:
-                    return jsonify({'error': 'Wait for all chat generations and title requests to finish.'}), 409
-                if _MODEL_LOAD_ACTIVE:
-                    return jsonify({'error': 'Wait for the model preload to finish.'}), 409
-                if BENCHMARKS.running():
-                    return jsonify({'error': 'A benchmark is already running.'}), 409
-                options = {'retry_from': retry_from} if retry_from is not None else {}
-                if resume_from is not None:
-                    options['resume_from'] = resume_from
-                return jsonify(BENCHMARKS.start(config, main.OLLAMA_URL, **options)), 202
+            for model in config.get('models', models):
+                if 'completion' not in main.get_model_capabilities(model):
+                    return jsonify(error=f'{model} does not support text generation.'), 400
+            if thinking:
+                try:
+                    config['thinking'] = {model: validate_thinking(model, value)
+                                          for model, value in thinking.items()}
+                except ValueError as exc:
+                    return jsonify(error=str(exc)), 400
+            return launch_benchmark(config, retry_from, resume_from)
         except RuntimeError as exc:
             return jsonify({'error': str(exc)}), 400
 
@@ -2141,8 +2221,25 @@ def create_app(access_token: str | None = None) -> Flask:
         with _JOBS_GUARD:
             for item in items:
                 item['generating'] = item['id'] in _ACTIVE_JOBS
+                generation = _GENERATIONS.get(item['id'])
+                item['queued'] = bool(item['generating'] and generation and generation.queued)
                 item['title_pending'] = item['id'] in _TITLE_JOBS
         return jsonify({"chats": items}), 200, {'Cache-Control': 'no-store'}
+
+    @app.route('/api/settings/processor', methods=['GET', 'PUT'])
+    @require_token
+    def processor_settings():
+        try:
+            catalog = scheduler.catalog(main.get_model_capabilities)
+        except (RuntimeError, requests.RequestException, KeyError, ValueError, TypeError):
+            return jsonify(error='Unable to read Ollama model information.'), 502
+        if request.method == 'PUT':
+            try:
+                scheduler.save(request.get_json(silent=True), catalog)
+            except ValueError as exc:
+                return jsonify(error=str(exc)), 400
+        return jsonify(settings=scheduler.settings(), models=catalog,
+                       processors=scheduler.snapshot()), 200, {'Cache-Control': 'no-store'}
 
     @app.get('/api/inference/availability')
     @require_token
@@ -2156,7 +2253,7 @@ def create_app(access_token: str | None = None) -> Flask:
         benchmark_running = BENCHMARKS.running()
         available = not (camera_generating or telegram_generating or active_requests
                          or title_jobs or model_loading or benchmark_running)
-        return jsonify(available=available, camera_generating=camera_generating,
+        return jsonify(available=available, processors=scheduler.snapshot(), camera_generating=camera_generating,
                        telegram_generating=telegram_generating, active_requests=active_requests,
                        title_jobs=title_jobs, model_loading=model_loading,
                        benchmark_running=benchmark_running), 200, {'Cache-Control': 'no-store'}
@@ -2423,7 +2520,7 @@ def create_app(access_token: str | None = None) -> Flask:
             generation = ({"id": job.id, **job.request} if job and not finished
                           and len(chat["turns"]) == job.turn_count else None)
         turns = [{key: turn.get(key) for key in (
-            "timestamp", "instruction", "answer", "model", "device", "coding_mode", "router_disabled",
+            "timestamp", "instruction", "answer", "model", "device", "requested_device", "wait_seconds", "coding_mode", "router_disabled",
             "tools_disabled", "raw_mode", "tools_used", "tool_trace",
             "elapsed_seconds", "prompt_tokens", "generated_tokens", "stop_reason", "success", "attachments", "retry_of", "error",
             "selection_options", "wikipedia_selection",
@@ -2729,11 +2826,9 @@ def create_app(access_token: str | None = None) -> Flask:
                 return jsonify({'error': 'Select an article from a saved Wikipedia choice.'}), 400
         if 'think' in body and not isinstance(body['think'], (bool, str)):
             return jsonify({'error': 'think must be a boolean or a supported thinking level'}), 400
-        device = body.get('device', 'cpu')
-        try:
-            gpu_layers(device)
-        except ValueError as exc:
-            return jsonify({'error': str(exc)}), 400
+        device = body.get('device', 'auto')
+        if device not in ('cpu', 'gpu', 'auto'):
+            return jsonify(error='device must be auto, cpu or gpu'), 400
         instruction = str(body.get("message") or "").strip()
         task_text = instruction
         task_command = 'retry_turn' not in body and is_command(task_text)
@@ -2770,10 +2865,6 @@ def create_app(access_token: str | None = None) -> Flask:
                 return jsonify(error='A model is loading. Wait for it to become ready.', code='model_loading'), 409
             if chat_id in _ACTIVE_JOBS:
                 return jsonify(error='this chat is already generating', code='generation_active'), 409
-            if needs_model_slot and _CAMERA_ACTIVE:
-                return jsonify(error='Camera analysis is running. Try again shortly.', code='camera_active'), 409
-            if needs_model_slot and _TELEGRAM_ACTIVE:
-                return jsonify(error='Telegram is generating a reply. Try again shortly.', code='telegram_active'), 409
         is_retry = 'retry_turn' in body
         edited_message = None
         if is_retry:
@@ -2873,10 +2964,6 @@ def create_app(access_token: str | None = None) -> Flask:
                 return jsonify(error='A model is loading. Wait for it to become ready.', code='model_loading'), 409
             if chat_id in _ACTIVE_JOBS:
                 return jsonify(error='this chat is already generating', code='generation_active'), 409
-            if needs_model_slot and _CAMERA_ACTIVE:
-                return jsonify(error='Camera analysis is running. Try again shortly.', code='camera_active'), 409
-            if needs_model_slot and _TELEGRAM_ACTIVE:
-                return jsonify(error='Telegram is generating a reply. Try again shortly.', code='telegram_active'), 409
             if not chat_path(chat_id).exists():
                 return jsonify(error='Chat not found.'), 404
             _ACTIVE_JOBS[chat_id] = cancel_event
@@ -2888,6 +2975,14 @@ def create_app(access_token: str | None = None) -> Flask:
                 data = {**data, 'request_id': request_id}
                 data.setdefault('code', 'generation_cancelled' if kind == 'cancelled' else 'generation_failed')
             job.publish(kind, data)
+
+        def dispatch(model, context, workload):
+            def status(event, info):
+                job.queued = event == 'processor_queued'
+                job.request['processor'] = info
+                publish('status', {'message': event, **info})
+            job.processor = Job('chat', model, context, workload, job.request['device'])
+            return scheduler.acquire(job.processor, cancel_event, status)
 
         def choose_context(information):
             base_limit = int(information['context_tokens'])
@@ -2932,6 +3027,7 @@ def create_app(access_token: str | None = None) -> Flask:
                 publish('context_resolved', {})
 
         def worker():
+            device = job.request['device']
             details = {'request_id': request_id, 'generation_id': job.id}
             pending_index = None
             started = time.monotonic()
@@ -2953,6 +3049,10 @@ def create_app(access_token: str | None = None) -> Flask:
                             }
                             append_turn(chat, command_pending)
                         try:
+                            if task_uses_model:
+                                device = dispatch(selected_model, telegram_context_limit('task'), 'text')
+                            elif not task_command and instruction.strip().lower() == '/compact':
+                                device = dispatch(chat['model'], chat.get('context_tokens', main.DEFAULT_CONTEXT_TOKENS), 'text')
                             if task_command:
                                 answer = tasks.command('web', 'web', task_destination(chat), task_text,
                                                        source=f"{task_destination(chat)}:{key}" if key else job.id,
@@ -3052,6 +3152,13 @@ def create_app(access_token: str | None = None) -> Flask:
                             used, required, requested_context = request_context_budget(
                                 run_instruction, run_attachments, prior, settings, capabilities,
                                 coding_mode, tools_disabled, raw_mode, router_disabled)
+                        media = [a['data'] for a in run_attachments]
+                        media.extend(image for message in prior for image in message.get('images', []))
+                        workload = ('audio' if any(attachment_capability(data) == 'audio' for data in media)
+                                    else 'vision' if media else 'text')
+                        device = dispatch(model, requested_context, workload)
+                        pending.update(device=device, requested_device=job.request['device'],
+                                       wait_seconds=round(job.processor.wait_seconds, 2))
                         memory_check = check_context_memory(model, requested_context, main.OLLAMA_URL)
                         allowed = memory_check['allowed']
                         smaller = memory_check.get('suggested_context_tokens')
@@ -3098,7 +3205,7 @@ def create_app(access_token: str | None = None) -> Flask:
                                                    'router_overridden_for_memory': effective_router_disabled != router_disabled})
                             if not allowed and smaller and smaller >= required:
                                 requested_context, allowed = smaller, True
-                            if allowed:
+                            if allowed and device == 'cpu':
                                 safe_limit = memory_check.get('useful_context_tokens', requested_context)
                                 residents = memory_check.get('resident_contexts', {}).get(device, [])
                                 # Reuse a reasonably sized runner without keeping an oversized pool.
@@ -3122,6 +3229,8 @@ def create_app(access_token: str | None = None) -> Flask:
                             elif smaller:
                                 reason += f' Context reset to {smaller:,} tokens; use Retry to try again.'
                             raise main.OllamaError(reason)
+                        if not scheduler.resize(job.processor, requested_context):
+                            requested_context = job.processor.context
                         chat['context_tokens'] = requested_context
                         if automatic and requested_context != previous_context:
                             publish('context_usage', {'used_tokens': used, 'context_tokens': requested_context,
@@ -3153,6 +3262,8 @@ def create_app(access_token: str | None = None) -> Flask:
                                 publish(channel, exc.partial[channel])
                     except Exception as exc:
                         kind, failure = 'error', str(exc)
+                    if job.processor:
+                        scheduler.release(job.processor)
                     success = bool(details.get('success')) and kind == 'done'
                     record = {**pending, **details, 'success': success}
                     record['run_id'] = job.id
@@ -3198,7 +3309,7 @@ def create_app(access_token: str | None = None) -> Flask:
                             _TITLE_JOBS.add(chat_id)
                         threading.Thread(target=finish_chat_title,
                             args=(chat_id, model, run_instruction, record.get('answer', ''), chat['title'], job.id, device),
-                            kwargs={'context_tokens': details.get('context_tokens'),
+                            kwargs={'scheduler': scheduler, 'context_tokens': details.get('context_tokens'),
                                     'keep_alive': settings['keep_alive'],
                                     'thinking_modes': (thinking_metadata or {}).get('values', ())},
                             daemon=True).start()
@@ -3214,6 +3325,8 @@ def create_app(access_token: str | None = None) -> Flask:
             except Exception as exc:
                 publish('error', {'message': str(exc)})
             finally:
+                if job.processor:
+                    scheduler.release(job.processor)
                 with _JOBS_GUARD:
                     _ACTIVE_JOBS.pop(chat_id, None)
                 with job.condition:
@@ -3294,6 +3407,8 @@ def create_app(access_token: str | None = None) -> Flask:
         with _JOBS_GUARD:
             if _CONTEXT_WAITS.get(chat_id) is not pending or pending['answered']:
                 return jsonify({'error': 'Context decision is no longer pending.'}), 409
+            if job and job.processor and not scheduler.resize(job.processor, limit):
+                return jsonify(error='Insufficient shared memory while another task is running. Try again later.'), 409
             pending['answered'] = True
             pending['queue'].put_nowait(limit)
         return jsonify({'context_tokens': limit})

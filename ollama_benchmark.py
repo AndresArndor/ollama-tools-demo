@@ -82,7 +82,7 @@ def placement(session, base, model, mode, context=None):
             'context_tokens': item.get('context_length'), 'digest': item.get('digest')}
 
 
-def generate(session, url, model, mode, prompt, context, tokens, cancel, *, on_output=None):
+def generate(session, url, model, mode, prompt, context, tokens, cancel, *, on_output=None, images=None):
     if cancel.is_set():
         raise BenchmarkCancelled()
     started_at = datetime.now().astimezone().isoformat()
@@ -92,7 +92,12 @@ def generate(session, url, model, mode, prompt, context, tokens, cancel, *, on_o
     payload = {'model': model, 'raw': True, 'prompt': prompt, 'stream': True, 'think': False, 'keep_alive': '5m',
                'options': {'num_ctx': context, 'num_predict': tokens, 'temperature': 0, 'seed': 42,
                            'num_gpu': 0 if mode == 'cpu' else 999}}
-    with session.post(url.rsplit('/api/', 1)[0] + '/api/generate', json=payload, stream=True, timeout=(3, 90)) as response:
+    endpoint = url.rsplit('/api/', 1)[0] + '/api/generate'
+    if images:
+        endpoint = url
+        payload.pop('raw')
+        payload['messages'] = [{'role': 'user', 'content': payload.pop('prompt'), 'images': images}]
+    with session.post(endpoint, json=payload, stream=True, timeout=(3, 180 if images else 90)) as response:
         response.raise_for_status()
         for line in response.iter_lines(chunk_size=1):
             if cancel.is_set():
@@ -102,6 +107,9 @@ def generate(session, url, model, mode, prompt, context, tokens, cancel, *, on_o
             chunk = json.loads(line)
             if chunk.get('error'):
                 raise RuntimeError(str(chunk['error']))
+            if images:
+                chunk['response'] = chunk.get('message', {}).get('content')
+                chunk['thinking'] = chunk.get('message', {}).get('thinking')
             if on_output:
                 on_output('Thinking', chunk.get('thinking'))
                 on_output('Response', chunk.get('response'))
@@ -134,6 +142,36 @@ def unload_benchmark_model(session, url, model):
         'model': model, 'prompt': '', 'stream': False, 'keep_alive': 0,
     }, timeout=(3, 30))
     response.raise_for_status()
+
+
+def benchmark_memory_check(session, url, model, context, cancel, update):
+    check = check_context_memory(model, context, url)
+    if check['allowed']:
+        return check
+    # The benchmark has reserved Ollama access. A previously cached model
+    # can otherwise prevent a new model from reaching its first request.
+    response = session.get(url.rsplit('/api/', 1)[0] + '/api/ps', timeout=(3, 10))
+    response.raise_for_status()
+    names = {model, model + ':latest'}
+    released = False
+    for entry in response.json().get('models', []):
+        resident = entry.get('name') or entry.get('model')
+        if not resident or resident in names:
+            continue
+        if cancel.is_set():
+            raise BenchmarkCancelled()
+        update(f'Releasing cached benchmark model {resident}…')
+        unload_benchmark_model(session, url, resident)
+        released = True
+    if released:
+        deadline = time.monotonic() + 3
+        while True:
+            check = check_context_memory(model, context, url)
+            if check['allowed'] or time.monotonic() >= deadline:
+                break
+            if cancel.wait(0.2):
+                raise BenchmarkCancelled()
+    return check
 
 
 def restore_automatic(session, url, model, context):
@@ -176,7 +214,7 @@ def run_comparison(config, url, cancel, update, *, on_output=None):
                     if mode in report.get('mode_errors', {}):
                         continue
                     try:
-                        check = check_context_memory(model, context, url)
+                        check = benchmark_memory_check(session, url, model, context, cancel, update)
                         if not check['allowed'] and changed and config.get('suite_owns_model'):
                             unload_benchmark_model(session, url, model)
                             check = check_context_memory(model, context, url)
@@ -230,7 +268,7 @@ class BenchmarkManager:
         self._retained_job = None
         self._retained_results = {}
         # Keep the latest result visible after a restart without restarting inference.
-        for path, report in self._saved_reports(10):
+        for path, report in self._saved_reports():
             self.job = {'id': report['id'], 'state': report['state'],
                         'message': report.get('message', report['state']),
                         'configuration': report['configuration'], 'samples': report.get('samples', []),
@@ -247,10 +285,10 @@ class BenchmarkManager:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
 
-    def _saved_reports(self, limit):
+    def _saved_reports(self):
         try:
             candidates = sorted(self.directory.glob('*.json'),
-                                key=lambda path: path.stat().st_mtime, reverse=True)[:limit]
+                                key=lambda path: path.stat().st_mtime, reverse=True)
         except OSError:
             return
         for path in candidates:
@@ -266,47 +304,51 @@ class BenchmarkManager:
                 continue
             yield path, report
 
-    def _previous_speed_and_voice(self, job):
-        if self._retained_job == job['id']:
-            return self._retained_results
-        from benchmark_suites import excluded
+    def _previous_results(self, job):
+        if self._retained_job != job['id']:
+            retained = {}
+            for _, report in self._saved_reports():
+                if report['id'] == job['id'] or report['state'] != 'complete':
+                    continue
+                rows = report.get('comparisons')
+                if not isinstance(rows, dict):
+                    model, summary = report['configuration'].get('model'), report.get('summary')
+                    if not isinstance(model, str) or not isinstance(summary, dict):
+                        continue
+                    rows = {model: {'speed': {'status': 'complete', 'summary': summary,
+                                             'samples': report.get('samples', []),
+                                             'warmups': report.get('warmups', [])}}}
+                for model, row in rows.items():
+                    if not isinstance(row, dict):
+                        continue
+                    for category, result in row.items():
+                        if category in retained.get(model, {}):
+                            continue
+                        if not isinstance(result, dict) or result.get('status') != 'complete':
+                            continue
+                        if category == 'speed':
+                            if not any(isinstance(measurement, dict) and measurement.get('runs', 0) > 0
+                                       for mode, measurement in (result.get('summary') or {}).items()
+                                       if mode in ('cpu', 'gpu')):
+                                continue
+                        elif not isinstance(result.get('score'), (int, float)):
+                            continue
+                        retained.setdefault(model, {})[category] = {
+                            'result': result, 'report_id': report['id'],
+                            'version': result.get('suite_version') or report.get('suite_version'),
+                            'completed_at': report.get('completed_at'),
+                        }
+            self._retained_job = job['id']
+            self._retained_results = retained
 
-        models = set(job['configuration']['models'])
-        models.update((job.get('report') or {}).get('comparisons') or job.get('comparisons', {}))
-        needed = {(model, category) for model in models if not excluded(model) for category in ('speed', 'audio')}
-        retained = {}
-        for _, report in self._saved_reports(30):
-            if report['id'] == job['id'] or report['state'] != 'complete':
-                continue
-            rows = report.get('comparisons')
-            if not isinstance(rows, dict):
-                model, summary = report['configuration'].get('model'), report.get('summary')
-                if not isinstance(model, str) or not isinstance(summary, dict):
-                    continue
-                rows = {model: {'speed': {'status': 'complete', 'summary': summary,
-                                         'samples': report.get('samples', []),
-                                         'warmups': report.get('warmups', [])}}}
-            for model, category in tuple(needed):
-                row = rows.get(model)
-                result = row.get(category) if isinstance(row, dict) else None
-                if not isinstance(result, dict) or result.get('status') != 'complete':
-                    continue
-                if category == 'speed' and not any(
-                        isinstance(measurement, dict) and measurement.get('runs', 0) > 0
-                        for mode, measurement in (result.get('summary') or {}).items() if mode in ('cpu', 'gpu')):
-                    continue
-                if category == 'audio' and not isinstance(result.get('score'), (int, float)):
-                    continue
-                retained.setdefault(model, {})[category] = {
-                    'result': result, 'report_id': report['id'], 'version': report.get('suite_version'),
-                    'completed_at': report.get('completed_at'),
-                }
-                needed.remove((model, category))
-            if not needed:
-                break
-        self._retained_job = job['id']
-        self._retained_results = retained
-        return retained
+        report = job.get('report') or {}
+        current = report.get('comparisons', job.get('comparisons', {}))
+        if not current and report.get('summary') and job['configuration'].get('model'):
+            current = {job['configuration']['model']: {'speed': {'status': job['state']}}}
+        return {model: missing for model, row in self._retained_results.items()
+                if (missing := {category: source for category, source in row.items()
+                                if current.get(model, {}).get(category, {}).get('status')
+                                in (None, 'skipped')})}
 
     def running(self):
         with self.lock:
@@ -320,11 +362,8 @@ class BenchmarkManager:
                 keys = ('id', 'state', 'message', 'configuration')
                 return {**deepcopy({key: self.job[key] for key in keys}), 'compact': True}
             snapshot = deepcopy(self.job)
-            report = self.job.get('report') or {}
-            if not compact and (self.job['configuration'].get('new_only')
-                                or self.job['configuration'].get('category')
-                                or self.job.get('mixed_coverage') or report.get('mixed_coverage')):
-                snapshot['previous_results'] = deepcopy(self._previous_speed_and_voice(self.job))
+            if not compact:
+                snapshot['previous_results'] = deepcopy(self._previous_results(self.job))
             return snapshot
 
     def start(self, config, url, *, retry_from=None, resume_from=None):
@@ -337,7 +376,7 @@ class BenchmarkManager:
             if config.get('category'):
                 report = (self.job or {}).get('report') or {}
                 if not isinstance(report.get('comparisons'), dict):
-                    report = next((saved for _, saved in self._saved_reports(30)
+                    report = next((saved for _, saved in self._saved_reports()
                                    if isinstance(saved.get('comparisons'), dict)), {})
                 baseline = deepcopy(report.get('comparisons', {}))
                 for row in baseline.values():
@@ -408,7 +447,10 @@ class BenchmarkManager:
             state = 'complete'
             suite = 'models' in config
             try:
-                if suite:
+                if config.get('parallel'):
+                    from parallel_benchmark import run_parallel
+                    report = run_parallel(config, url, cancel, update)
+                elif suite:
                     from benchmark_suites import run_suite
                     options = {'resume': resume} if resume is not None else {}
                     report = run_suite(config, url, cancel, update, baseline=baseline, on_output=append_output, **options)
@@ -420,7 +462,9 @@ class BenchmarkManager:
             except Exception as exc:
                 state, message = 'failed', str(exc)
             if state != 'complete':
-                if suite:
+                if config.get('parallel'):
+                    report = {'samples': job['samples']}
+                elif suite:
                     from benchmark_suites import VERSION
                     report = {'suite_version': VERSION, 'comparisons': job.get('comparisons', {})}
                 else:

@@ -19,26 +19,22 @@ def tool(name, **arguments):
 
 
 class BenchmarkSuiteTests(unittest.TestCase):
-    def test_excluded_models_and_quantized_variants(self):
-        for name in ('gemma3:270m', 'library/gemma3:270m-it-q4', 'all-minilm:latest'):
-            self.assertTrue(suites.excluded(name), name)
-        for name in ('gemma3:4b', 'qwen3.5:2b', 'gpt-oss:20b', 'qwen3.5:0.8b', 'qwen2.5-coder:7b'):
-            self.assertFalse(suites.excluded(name), name)
-
     def test_agent_grade_needs_tools_and_correct_final_answer(self):
         _, prompt, expected, required = suites.AGENTIC[0]
         client = Mock()
         client.chat.side_effect = [
             {'tool_calls': [tool('lookup_fixture', key='notebook')]},
             {'tool_calls': [tool('calculator', expression='7*6*2')]},
-            {'content': '{"answer":"84"}'},
+            {'content': '84'},
+            {'content': '{"answer":84}'},
         ]
         result = suites.agent_case(client, prompt, expected, required)
         self.assertTrue(result['correct'])
         client.chat.side_effect = [
             {'tool_calls': [tool('lookup_fixture', key='notebook')]},
             {'tool_calls': [tool('calculator', expression='1+1')]},
-            {'content': '{"answer":"84"}'},
+            {'content': '84'},
+            {'content': '{"answer":84}'},
         ]
         self.assertFalse(suites.agent_case(client, prompt, expected, required)['correct'])
 
@@ -56,14 +52,18 @@ class BenchmarkSuiteTests(unittest.TestCase):
         client.chat.side_effect = [
             {'content': '{"name":"lookup_fixture","arguments":{"key":"notebook"}}'},
             {'content': f'The price is {case[1]}.'},
-            {'content': json.dumps({'answer': case[1]})},
+            {'content': json.dumps({'answer': int(case[1])})},
         ]
         result = suites.agent_case(client, *case, tool_assistance=True)
         self.assertTrue(result['correct'])
         self.assertEqual(result['recovered_tool_calls'], ['lookup_fixture'])
         self.assertTrue(result['final_format_retry'])
-        self.assertEqual(client.chat.call_args.kwargs, {'schema': suites.answer_schema('answer')})
-        self.assertEqual(client.chat.call_args.args[0][-3]['role'], 'tool')
+        self.assertNotIn('tools', client.chat.call_args.kwargs)
+        self.assertEqual(client.chat.call_args.kwargs['schema']['properties']['answer'],
+                         {'anyOf': [{'type': 'integer'}, {'type': 'null'}]})
+        messages = client.chat.call_args.args[0]
+        self.assertEqual([message['role'] for message in messages], ['system', 'user'])
+        self.assertEqual(json.loads(messages[-1]['content']), {'draft': 'The price is 7.'})
 
     def test_assisted_agent_keeps_invalid_text_call_out_of_tool_trace(self):
         _, *case = next(row for row in suites.AGENTIC if row[0] == 'easy-lookup-price')
@@ -75,6 +75,38 @@ class BenchmarkSuiteTests(unittest.TestCase):
         result = suites.agent_case(client, *case, tool_assistance=True)
         self.assertFalse(result['correct'])
         self.assertEqual(result['tool_trace'], [])
+
+    def test_quality_client_sends_supported_thinking_modes(self):
+        response = {'done': True, 'message': {'content': '{"answer":"5"}'}}
+        for mode in (False, True, 'low', 'medium', 'high', 'auto'):
+            with self.subTest(mode=mode), patch.object(web_app.main, '_ollama_chat_once', return_value=response) as chat:
+                client = suites.QualityClient(Mock(), 'test', mode, 4096, threading.Event())
+                client.chat([{'role': 'user', 'content': '2 + 3'}])
+                payload = chat.call_args.args[1]
+                if mode == 'auto':
+                    self.assertNotIn('think', payload)
+                else:
+                    self.assertEqual(payload['think'], mode)
+
+    def test_suite_uses_per_model_thinking_and_records_it(self):
+        config = {'models': ['boolean', 'effort', 'default'], 'category': 'logic',
+                  'context_tokens': 4096, 'thinking': {'boolean': 'on', 'effort': 'high'}}
+        modes = {}
+
+        def quality(category, client, progress):
+            modes[client.model] = client.thinking
+            return {'status': 'complete', 'score': 100}
+
+        with patch.object(ollama_benchmark, 'restore_automatic'), \
+             patch.object(ollama_benchmark, 'unload_benchmark_model'), \
+             patch.object(ollama_benchmark, 'benchmark_memory_check', return_value={'allowed': True}), \
+             patch.object(suites, 'run_quality', side_effect=quality), \
+             patch.object(web_app.main, 'get_model_thinking', return_value={'values': ['low', 'medium', 'high']}):
+            report = suites.run_suite(config, 'http://local/api/chat', threading.Event(), Mock())
+        self.assertEqual(modes, {'boolean': True, 'effort': 'high', 'default': 'low'})
+        self.assertEqual(report['configuration']['thinking'], config['thinking'])
+        for model, thinking in modes.items():
+            self.assertEqual(report['comparisons'][model]['logic']['thinking'], thinking)
 
     def test_quality_resume_skips_saved_cases_and_checkpoints_new_cases(self):
         client = suites.QualityClient(Mock(), 'test', False, 4096, threading.Event())
@@ -121,12 +153,41 @@ class BenchmarkSuiteTests(unittest.TestCase):
     def test_fact_checking_requires_verdict_and_exact_evidence(self):
         client = Mock()
         _, prompt, expected = next(case for case in suites.FACT_CHECKING if case[0] == 'join-evidence')
-        client.chat.return_value = {'content': '{"verdict":"supported","evidence":"B, A"}'}
-        self.assertTrue(suites.evidence_case(client, prompt, expected)['correct'])
-        client.chat.return_value = {'content': '{"verdict":"supported","evidence":"A,B,C"}'}
+        client.chat.return_value = {'content': '{"verdict":"supported","evidence":["B","A"]}'}
         result = suites.evidence_case(client, prompt, expected)
-        self.assertFalse(result['correct'])
-        self.assertEqual(result['checks'], {'verdict': True, 'evidence': False})
+        self.assertTrue(result['correct'])
+        self.assertTrue(result['format_valid'])
+        fields = client.chat.call_args.kwargs['schema']['properties']
+        self.assertEqual(fields['verdict']['enum'], ['supported', 'contradicted', 'insufficient'])
+        self.assertEqual(fields['evidence']['items']['enum'], ['A', 'B', 'C'])
+        client.chat.return_value = {'content': '{"verdict":"supported","evidence":"B, A"}'}
+        result = suites.evidence_case(client, prompt, expected)
+        self.assertTrue(result['correct'])
+        self.assertFalse(result['format_valid'])
+        for evidence in ('A,B,C', ['A', 'A', 'B'], ['A', 'D'], []):
+            client.chat.return_value = {'content': json.dumps({'verdict': 'supported', 'evidence': evidence})}
+            result = suites.evidence_case(client, prompt, expected)
+            self.assertFalse(result['correct'])
+            self.assertEqual(result['checks'], {'verdict': True, 'evidence': False})
+
+    def test_fact_checking_packets_and_independent_scores(self):
+        import re
+        for identifier, prompt, expected in suites.FACT_CHECKING:
+            with self.subTest(case=identifier):
+                self.assertIn('\n\n', prompt)
+                ids = re.findall(r'^\[([A-Z]+)\]', prompt, re.MULTILINE)
+                self.assertEqual(len(ids), len(set(ids)))
+                self.assertTrue(set(expected['evidence'].split(',')).issubset(ids))
+        case = next(row for row in suites.FACT_CHECKING if row[0] == 'easy-single-source')
+        client = Mock(cancel=threading.Event())
+        client.chat.return_value = {'content': '{"verdict":"supported","evidence":"A"}'}
+        with patch.dict(suites.QUALITY_CASES, fact_checking=(case,)):
+            result = suites.run_quality('fact_checking', client, Mock())
+        self.assertEqual(result['score'], 100)
+        self.assertEqual(result['by_check'], {
+            'verdict': {'passed': 1, 'total': 1}, 'evidence': {'passed': 1, 'total': 1},
+            'format': {'passed': 0, 'total': 1}, 'strict': {'passed': 0, 'total': 1},
+        })
 
     def test_coding_grade_and_catalog_cover_both_tasks_in_each_language(self):
         cases = suites.QUALITY_CASES['coding']
@@ -170,6 +231,80 @@ class BenchmarkSuiteTests(unittest.TestCase):
             self.assertEqual(suites.correction_case(client, *case)['checks'],
                              {'decision': False, 'answer': True})
 
+    def test_correction_uses_typed_schema_and_reports_separate_dimensions(self):
+        case = next(row for row in suites.SELF_CORRECTION if row[0] == 'valid-discount')
+        client = Mock(cancel=threading.Event())
+        client.chat.side_effect = [
+            {'content': '{"decision":"revise","answer":"The correct final price is 99."}'},
+            {'content': '{"answer":99}'},
+        ]
+        with patch.dict(suites.QUALITY_CASES, self_correction=(case,)):
+            result = suites.run_quality('self_correction', client, Mock())
+        first, formatter = client.chat.call_args_list
+        self.assertEqual(first.kwargs['schema']['properties']['answer'], {'type': 'integer'})
+        self.assertEqual(first.kwargs['schema']['properties']['decision']['enum'], ['keep', 'revise'])
+        self.assertEqual(json.loads(formatter.args[0][-1]['content']),
+                         {'draft': 'The correct final price is 99.'})
+        self.assertNotIn('tools', formatter.kwargs)
+        row = result['cases'][0]
+        self.assertTrue(row['correct'])
+        self.assertFalse(row['format_valid'])
+        self.assertEqual(row['formatted_answer'], '99')
+        self.assertEqual(result['by_check'], {
+            'answer': {'passed': 1, 'total': 1}, 'decision': {'passed': 1, 'total': 1},
+            'format': {'passed': 0, 'total': 1}, 'strict': {'passed': 0, 'total': 1},
+        })
+
+    def test_correction_wrong_decision_and_invalid_answer_are_independent(self):
+        _, *case = next(row for row in suites.SELF_CORRECTION if row[0] == 'easy-record-revise')
+        client = Mock()
+        client.chat.return_value = {'content': '{"decision":"keep","answer":"D7"}'}
+        result = suites.correction_case(client, *case)
+        self.assertTrue(result['format_valid'])
+        self.assertEqual(result['checks'], {'decision': False, 'answer': True})
+        self.assertFalse(result['correct'])
+        _, *case = next(row for row in suites.SELF_CORRECTION if row[0] == 'easy-addition-revise')
+        client.chat.return_value = {'content': '{"decision":"revise","answer":true}'}
+        result = suites.correction_case(client, *case)
+        self.assertFalse(result['correct'])
+        self.assertFalse(result['format_valid'])
+        self.assertEqual(result['checks'], {'decision': True, 'answer': False})
+
+    def test_correction_recognizes_only_unambiguous_answer_field_aliases(self):
+        _, *case = next(row for row in suites.SELF_CORRECTION if row[0] == 'easy-subtraction-keep')
+        for answer, passed in [
+                ({'decision': 'keep', 'value': 5}, True),
+                ({'decision': 'keep', 'final_answer': '5'}, True),
+                ({'decision': 'keep', 'confidence': 5}, False),
+                ({'decision': 'keep', 'value': 5, 'result': 4}, False),
+                ({'decision': 'keep', 'answer': 4, 'value': 5}, False)]:
+            with self.subTest(answer=answer):
+                client = Mock()
+                client.chat.return_value = {'content': json.dumps(answer)}
+                result = suites.correction_case(client, *case)
+                self.assertEqual(result['correct'], passed)
+                self.assertFalse(result['format_valid'])
+                self.assertEqual(result['checks']['decision'], True)
+                self.assertEqual(result['checks']['answer'], passed)
+                self.assertEqual(client.chat.call_count, 1)
+
+    def test_native_agent_finalization_cannot_change_a_bare_conclusion(self):
+        _, *case = next(row for row in suites.AGENTIC if row[0] == 'easy-calculator-multiply')
+        client = Mock()
+        client.chat.side_effect = [
+            {'tool_calls': [tool('calculator', expression='4*6')]},
+            {'content': '25'},
+            {'content': '{"answer":24}'},
+        ]
+        result = suites.agent_case(client, *case)
+        self.assertEqual(result['answer'], '25')
+        self.assertFalse(result['correct'])
+        self.assertFalse(result['format_valid'])
+        self.assertTrue(result['checks']['tool calls'])
+        self.assertEqual(result['formatted_answer'], '24')
+        self.assertNotIn('tools', client.chat.call_args.kwargs)
+        self.assertNotIn('4*6', client.chat.call_args.args[0][-1]['content'])
+
     def test_dependent_tool_calls_must_wait_for_the_prior_result(self):
         _, *case = next(row for row in suites.AGENTIC if row[0] == 'tariff-revision')
         client = Mock()
@@ -177,14 +312,16 @@ class BenchmarkSuiteTests(unittest.TestCase):
             {'tool_calls': [tool('lookup_fixture', key='dispatch-policy'),
                             tool('lookup_fixture', key='priority-rate-v2')]},
             {'tool_calls': [tool('calculator', expression='3*9+5')]},
-            {'content': '{"answer":"32"}'},
+            {'content': '32'},
+            {'content': '{"answer":32}'},
         ]
         self.assertFalse(suites.agent_case(client, *case)['correct'])
         client.chat.side_effect = [
             {'tool_calls': [tool('lookup_fixture', key='dispatch-policy')]},
             {'tool_calls': [tool('lookup_fixture', key='priority-rate-v2')]},
             {'tool_calls': [tool('calculator', expression='3.0*9+5')]},
-            {'content': '{"answer":"32"}'},
+            {'content': '32'},
+            {'content': '{"answer":32}'},
         ]
         self.assertTrue(suites.agent_case(client, *case)['correct'])
 
@@ -232,7 +369,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
 
         with patch.object(ollama_benchmark, 'run_comparison', side_effect=speed), \
              patch.object(ollama_benchmark, 'restore_automatic'), \
-             patch.object(ollama_benchmark, 'unload_benchmark_model') as unload,              patch.object(suites, 'run_quality', side_effect=quality),              patch.object(suites, 'check_context_memory', return_value={'allowed': True}),              patch.object(web_app.main, 'get_model_thinking', return_value={}),              patch.object(web_app.main, 'get_model_capabilities',
+             patch.object(ollama_benchmark, 'unload_benchmark_model') as unload,              patch.object(suites, 'run_quality', side_effect=quality),              patch.object(ollama_benchmark, 'benchmark_memory_check', return_value={'allowed': True}),              patch.object(web_app.main, 'get_model_thinking', return_value={}),              patch.object(web_app.main, 'get_model_capabilities',
                           side_effect=lambda model: set() if model == 'text' else {'vision', 'audio', 'tools'}):
             report = suites.run_suite(config, 'http://local/api/chat', threading.Event(), Mock())
         self.assertEqual(calls[:2], [('speed', 'text'), ('speed', 'multimedia')])
@@ -258,7 +395,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
         with patch.object(ollama_benchmark, 'run_comparison') as speed, \
              patch.object(ollama_benchmark, 'restore_automatic'), \
              patch.object(suites, 'run_quality', side_effect=quality), \
-             patch.object(suites, 'check_context_memory', return_value={'allowed': True}), \
+             patch.object(ollama_benchmark, 'benchmark_memory_check', return_value={'allowed': True}), \
              patch.object(web_app.main, 'get_model_thinking', return_value={}), \
              patch.object(web_app.main, 'get_model_capabilities', return_value={'vision', 'audio', 'tools'}):
             report = suites.run_suite(config, 'http://local/api/chat', threading.Event(), Mock())
@@ -267,7 +404,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
         self.assertEqual([v['count'] for v in report['comparisons']['fixture'].values() if 'count' in v],
                          [11, 12, 12, 32, 3, 8, 7, 10, 2])
 
-    def test_new_only_snapshot_retains_past_speed_and_voice_without_rewriting_reports(self):
+    def test_new_only_snapshot_retains_past_scores_without_rewriting_reports(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             previous = {'id': uuid.uuid4().hex, 'state': 'complete', 'suite_version': 'local-v1',
@@ -275,6 +412,9 @@ class BenchmarkSuiteTests(unittest.TestCase):
                             'speed': {'status': 'complete', 'summary': {'cpu': {'runs': 3}}},
                             'audio': {'status': 'complete', 'score': 83},
                             'reasoning': {'status': 'complete', 'score': 100},
+                        }, 'older-model': {
+                            'reasoning': {'status': 'complete', 'score': 75, 'suite_version': 'local-v0'},
+                            'coding': {'status': 'complete', 'score': 0},
                         }}}
             current = {'id': uuid.uuid4().hex, 'state': 'complete', 'suite_version': 'local-v2',
                        'configuration': {'models': ['fixture'], 'new_only': True},
@@ -291,6 +431,11 @@ class BenchmarkSuiteTests(unittest.TestCase):
             self.assertEqual(set(retained), {'speed', 'audio'})
             self.assertEqual(retained['speed']['report_id'], previous['id'])
             self.assertEqual(retained['audio']['result']['score'], 83)
+            older = job['previous_results']['older-model']
+            self.assertEqual(older['reasoning']['result']['score'], 75)
+            self.assertEqual(older['reasoning']['version'], 'local-v0')
+            self.assertEqual(older['coding']['result']['score'], 0)
+            self.assertEqual(json.loads((root / (previous['id'] + '.json')).read_text()), previous)
             self.assertNotIn('previous_results', manager.snapshot(compact=True))
 
     def test_retry_preserves_other_models_in_comparison(self):
@@ -300,7 +445,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
         with patch.object(ollama_benchmark, 'run_comparison', return_value={
                 'summary': {}, 'samples': [], 'warmups': [], 'notes': []}), \
              patch.object(ollama_benchmark, 'restore_automatic'), \
-             patch.object(suites, 'check_context_memory', return_value={'allowed': False}), \
+             patch.object(ollama_benchmark, 'benchmark_memory_check', return_value={'allowed': False}), \
              patch.object(web_app.main, 'get_model_capabilities', return_value=set()):
             report = suites.run_suite(config, 'http://local/api/chat', threading.Event(), Mock(),
                                       baseline=baseline)
@@ -359,7 +504,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
                     'other': {'image': {'score': 50}}}
         with patch.object(ollama_benchmark, 'run_comparison') as speed, \
              patch.object(ollama_benchmark, 'restore_automatic'), \
-             patch.object(suites, 'check_context_memory', return_value={'allowed': True}), \
+             patch.object(ollama_benchmark, 'benchmark_memory_check', return_value={'allowed': True}), \
              patch.object(web_app.main, 'get_model_thinking', return_value={}), \
              patch.object(web_app.main, 'get_model_capabilities', return_value={'vision'}), \
              patch.object(suites, 'run_quality', return_value={'status': 'complete', 'score': 80}) as quality:
@@ -401,18 +546,52 @@ class BenchmarkSuiteApiTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/benchmarks/fixtures/README.md',
                                          headers=self.headers).status_code, 404)
 
-    def test_catalog_and_start_apply_exclusions(self):
+    def test_catalog_and_start_validate_model_specific_thinking(self):
         manager = Mock()
         manager.running.return_value = False
         manager.start.return_value = {'id': 'fake', 'state': 'running'}
-        with patch.object(web_app, 'BENCHMARKS', manager),              patch.object(web_app.main, 'get_installed_models', return_value=['test', 'gemma3:270m', 'all-minilm:latest']):
+        profiles = {
+            'boolean': {'values': [False, True], 'default': True},
+            'effort': {'values': ['low', 'medium', 'high'], 'default': 'medium'},
+        }
+        with patch.object(web_app, 'BENCHMARKS', manager), \
+             patch.object(web_app.main, 'get_installed_models', return_value=list(profiles)), \
+             patch.object(web_app.main, 'get_model_capabilities', return_value={'completion', 'thinking'}), \
+             patch.object(web_app.main, 'get_model_thinking', side_effect=profiles.get):
             catalog = self.client.get('/api/benchmarks/models', headers=self.headers).get_json()
-            self.assertEqual([row['name'] for row in catalog['models']], ['test'])
+            options = {row['name']: row['thinking']['values'] for row in catalog['models']}
+            self.assertEqual(options, {'boolean': ['off', 'on'], 'effort': ['low', 'medium', 'high']})
+            route = '/api/benchmarks'
+            for choice in ({'effort': 'off'}, {'boolean': 'high'}, {'unselected': 'on'}, []):
+                self.assertEqual(self.client.post(route, headers=self.headers,
+                    json={'models': list(profiles), 'thinking': choice}).status_code, 400)
+            self.assertFalse(manager.start.called)
+            response = self.client.post(route, headers=self.headers, json={
+                'models': list(profiles), 'category': 'logic',
+                'thinking': {'boolean': True, 'effort': 'high'},
+            })
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(manager.start.call_args.args[0]['thinking'], {'boolean': 'on', 'effort': 'high'})
+
+    def test_catalog_and_start_use_generation_capability(self):
+        manager = Mock()
+        manager.running.return_value = False
+        manager.start.return_value = {'id': 'fake', 'state': 'running'}
+        models = ['test', 'gemma3:270m', 'library/gemma3:270m-it-q4']
+        capabilities = {model: {'completion'} for model in models}
+        capabilities['embedding-alias'] = {'embedding'}
+        with patch.object(web_app, 'BENCHMARKS', manager), \
+             patch.object(web_app.main, 'get_installed_models', return_value=list(capabilities)), \
+             patch.object(web_app.main, 'get_model_capabilities', side_effect=capabilities.get), \
+             patch.object(web_app.main, 'get_model_thinking', return_value=None):
+            catalog = self.client.get('/api/benchmarks/models', headers=self.headers).get_json()
+            self.assertEqual([row['name'] for row in catalog['models']], models)
+            self.assertEqual(catalog['unsupported_models'], [{'name': 'embedding-alias', 'capabilities': ['embedding']}])
             self.assertEqual(catalog['cases']['image']['table-lookup']['fixture'], 'table-lookup.png')
             denied = self.client.post('/api/benchmarks', headers=self.headers,
-                                      json={'models': ['test', 'all-minilm:latest']})
+                                      json={'models': ['test', 'embedding-alias']})
             self.assertEqual(denied.status_code, 400)
             self.assertEqual(self.client.post('/api/benchmarks', headers=self.headers,
-                                             json={'models': ['test'], 'new_only': True}).status_code, 202)
-        self.assertEqual(manager.start.call_args.args[0]['models'], ['test'])
+                                             json={'models': models, 'new_only': True}).status_code, 202)
+        self.assertEqual(manager.start.call_args.args[0]['models'], models)
         self.assertTrue(manager.start.call_args.args[0]['new_only'])

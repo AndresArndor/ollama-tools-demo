@@ -176,14 +176,14 @@ recordings running concurrently. A failed recording still allows the photo alert
 videos from the camera event history, or switch between photo and video in the
 event viewer. Periodic and manual triggers do not record clips. Motion sampling can miss short visits, and
 recognition depends on the selected model. For legacy prompt-based rules, a
-negative notification decision is checked against the generated description. Camera work reserves Ollama only when
-the existing model jobs are idle. Chat requests received during an active camera
-analysis can retry after completion. The last 100 events per camera include the
+negative notification decision is checked against the generated description. Camera analysis uses the CPU-first
+[processor scheduler](#cpu-and-gpu-selection). Chat requests can join the server
+queue during camera analysis. The last 100 events per camera include the
 rule name, thumbnail, full photograph, saved motion video (when available), result and delivery status. Use Select in
 the event history to delete selected events or clear the saved history. New
 monitoring events can continue to appear after history is cleared.
 
-**Smart Watches** manages saved Bluetooth watches, their pairing key file paths,
+**More → Settings → Smart watches** manages saved Bluetooth watches, their pairing key file paths,
 the default watch for chat tools, and reply completion alerts. Existing Bip service
 settings are imported on first use. The original Amazfit Bip is the supported watch
 adapter. The notification dispatcher supports explicitly selected Telegram private-chat
@@ -465,14 +465,64 @@ full tool arguments/results in diagnostic traces.
 
 ## CPU and GPU selection
 
-Chat inference defaults to CPU, including tool routing and automatic titles.
-Use **Run on → GPU** beside Thinking to request GPU offload for the next message
-or Retry. The choice applies to that request; it does not change the Ollama
-service configuration or interrupt an existing generation. Ollama may reload
-the model when placement changes. GPU requests use the same offload control as
-the benchmark; actual placement depends on Ollama and available hardware.
-The CLI also defaults to CPU; pass `--device gpu` to request GPU inference.
-CLI rolling summaries use CPU. Memory checks still apply in either mode.
+**Run on → Auto (CPU first)** is the default for web messages and retries.
+Explicit CPU and GPU selections pin a request to that processor. An explicit GPU
+request can run alone even with automatic parallel processing off. Auto preloads
+use CPU. The camera uses Auto. Telegram has its own Run on setting and preserves
+existing selections. The CLI still defaults to CPU and supports `--device gpu`.
+The scheduler coordinates the web service and its workers. Separate CLI or
+Ollama clients operate independently.
+
+Under **More → Settings → Processor mode**, select candidate GPU models and
+enable **GPU parallel processing**. Both the switch and model selections start
+off. **Also while a display is on** defaults to off. By default, automatic GPU
+work starts only when Linux DRM reports that all connected host displays,
+including external monitors, are off. An unknown display state blocks new
+parallel jobs. Turn the switch on to allow parallel work regardless of display
+state. Changes affect pending and future requests. Running jobs keep their
+assigned device.
+
+The model list ranks installed models by verified GPU text tokens per second
+from saved speed tests. Untested models appear last. A checkbox alone does
+not qualify a model. Use **Test parallel performance** to test the exact
+CPU model, GPU model and text/vision workloads. Each new model digest or
+Ollama version needs a fresh passing result. Other workloads wait for CPU.
+A GPU model must be selected and fit the combined RAM estimate. Integrated
+graphics shares host memory. The app verifies GPU placement before sending
+an automatic GPU prompt. If verification fails, the job waits for CPU.
+
+Web, Telegram and camera workers share one CPU position and one GPU position.
+Oldest eligible work goes first. A GPU job can pass earlier CPU-only work.
+Requests for the same underlying model wait. One chat keeps a single active
+or queued request. Refresh or navigate away and return to resume the same
+stream. **Stop** cancels queued web work. Server restarts interrupt pending
+web requests. Automatic titles run only when capacity is idle. Dialogue,
+model management and benchmarks still require exclusive access.
+
+The authenticated `GET` and `PUT /api/settings/processor` endpoints read and
+replace server-wide settings in the device database. `GET /api/inference/availability`
+includes the live processor assignments and wait times. Its `available` flag
+means fully idle. Web clients submit normally and follow numbered status
+events `processor_queued`, `processor_loading` and `processor_assigned`.
+
+### Parallel processing benchmark
+
+**Computer load → Benchmarks → Parallel processing** compares sequential
+CPU execution against a CPU job followed by a GPU job starting when the
+first CPU token arrives. Text uses a repeatable raw prompt. Vision uses two
+bundled images, never a live camera or Telegram account. The three paired
+trials alternate order, starting with a cold second model and then two
+warmed runs. Each uses a 4,096-token context and up to 96 generated tokens.
+The app verifies placement, records token overlap, load and response times,
+memory, swap counters and temperatures, and unloads both test models afterward.
+Keep other Ollama clients idle. Results describe the tested workloads only.
+
+To qualify, each pair needs matching token counts, overlapping token streams,
+no suspend interruption, at most 10% extra CPU completion time and shorter
+combined wall time. The report shows median paired differences. A failed or
+inconclusive measurement keeps the pair queued. Reports are saved alongside
+the existing speed and quality results and are available via the same status,
+cancellation and download controls.
 
 ## Tests
 
@@ -1002,6 +1052,13 @@ its denominator. The graphs label older results by version
 or source run, and show pass counts alongside percentages.
 The full suite runs the speed comparison first, then runs each model's quality
 categories together to reuse loaded weights.
+Each model that reports thinking support has a **Thinking** selector for scored
+tests. Benchmark default uses off when supported or the first advertised
+reasoning level. Select On, Off, Auto or a model-specific effort level, such as
+Low, Medium or High for GPT-OSS. Auto lets Ollama use the model default.
+A saved quality result shows the requested thinking setting alongside its
+score. The CPU/GPU speed comparison keeps its fixed raw-text workload.
+
 
 | Test | What it scores |
 | --- | --- |
@@ -1017,12 +1074,14 @@ categories together to reuse loaded weights.
 | Voice recognition | 6 fixed English and Russian synthetic clips, clean and with background noise, scored by word error rate |
 
 The quality tests use CPU and a 4,096-token context by default. The
-`local-v8` suite caps each Ollama call at 1,000 generated tokens, including any
+`local-v11` suite caps each Ollama call at 1,000 generated tokens, including any
 thinking the model emits. A case that makes several calls gets that budget on
 each call. This limit is separate from chat generation settings. The suite runs with
 local fixtures and without saved chat contents. The tool tasks use local
 fixture records and a calculator. Capability checks leave unsupported tests
-blank in the graphs. The suite excludes `gemma3:270m` and `all-minilm`. Image and voice fixtures are under
+blank in the graphs. The suite accepts text generation models, including `gemma3:270m`.
+The model list identifies embedding-only models such as `all-minilm` separately.
+Image and voice fixtures are under
 `benchmark_fixtures/`. These are small repeatable test sets. The synthetic
 speech score covers these clips and does not characterize human accents or
 microphone quality.
@@ -1069,17 +1128,46 @@ provides authenticated `POST /api/benchmarks`, `GET /api/benchmarks/current`,
 and `POST /api/benchmarks/<id>/cancel`. Supply `models` as an array to run the
 full suite, or `model` as a string to run the speed-only comparison used by
 the CLI. Supply `category` with `models` to run one full category and retain
-other scores. Set `retry_from` to the latest completed suite ID and supply the
+other scores. The dashboard also retrieves the latest saved scores for models
+and categories omitted from a new run, including older suite versions. For a
+newly installed model, choose that model and run the full suite. The
+new-cases-only option skips speed and uses a reduced question set. Set
+`retry_from` to the latest completed suite ID and supply the
 selected models and matching context, token, and repeat settings to add models
 or retry a subset while retaining the other scores. A run that only adds new
 models can use different case coverage. Each quality score shows its pass count. Open **Details** and
 select a case to see its prompt, expected result, model response, and grading
 checks. The suite releases its previous model when switching models to
-keep warm model allocations from blocking the next model’s RAM check. `GET /api/benchmarks/models` lists eligible models and capabilities.
+keep warm model allocations from blocking the next model’s RAM check. If a
+benchmark preflight fails, it releases unrelated cached models and repeats the
+RAM check. `GET /api/benchmarks/models` lists eligible models, capabilities and
+thinking options. Supply a `thinking` object keyed by selected model name, for
+example `{"gpt-oss:20b":"high","laguna-xs-2.1:latest":"on"}`, to override quality
+thinking for particular models. Values use the model's advertised options or
+`auto`; omission preserves the benchmark default. The configuration is saved
+and reused on resume.
+The local-v9 and later tool tests request a plain final value while native tools are
+available. When needed, a separate schema-constrained call extracts the final
+value from the draft alone, without tools, the original question or reference
+answer. This avoids the Laguna parser misinterpreting final JSON as a tool call.
+Previously stated bare values cannot be changed by this formatting call.
 For a controlled tool comparison, send `category: "agentic"` and
-`tool_assistance: true`. This variant attempts to recover validated single
-JSON tool calls and retries a plain-text final answer once with a JSON schema.
-It uses the same fixtures and scoring as the default tool category.
+`tool_assistance: true` to additionally recover validated single JSON tool calls
+from ordinary text. The default native tool score still requires the specified
+tool calls and dependency order.
+Self-correction uses typed answer schemas, explicit keep/revise decisions, and
+one tool-free extraction when a model returns an explanatory answer field.
+The local-v10 self-correction grader also recognizes unambiguous answer-field
+aliases while recording the original format failure.
+Local-v11 fact-checking fixtures present the claim, supplied records, and task
+in separate sections. The schema restricts verdicts and source IDs and uses an
+array for citations. Correct comma-separated citations still receive evidence
+credit, with the original schema compliance recorded separately.
+Fact-checking, self-correction and tool tests report their individual checks, format
+compliance, and strict pass counts separately. The main score represents task
+correctness. The format metric for self-correction measures the original
+response, and the tool metric measures the final structured response. Saved
+older scores retain their original suite versions.
 Quality cases are checkpointed on disk. Use **Resume benchmark** to continue the
 latest interrupted or cancelled suite. Completed categories and quality cases
 carry forward, and an interrupted speed category repeats from its first trial.
@@ -1106,6 +1194,25 @@ output tokens, reported 4096 context, and had the expected CPU/GPU placement.
 This is evidence for this model/workload, not a rule for other models or images.
 Automatic GPU selection was restored afterward. The full report is
 `benchmark_results/adbf0225f0c34d0b8aabdf1b92cab2f8.json`.
+
+### Parallel trials on this laptop
+
+On 2026-12-25 with Ollama 0.40.16, 31 GiB usable RAM and Intel UHD 620,
+none of the four combinations met the 10% CPU time and combined completion
+criteria. Each row represents three paired trials. The vision input was
+two synthetic fixtures. These results do not predict every camera image,
+prompt length or model combination.
+
+| CPU | GPU | Observed outcome |
+| --- | --- | --- |
+| GPT-OSS 20B text | Qwen 3.5 0.8B vision | Median CPU time +38.53%, combined time +0.50 s |
+| GPT-OSS 20B text | Qwen 3.5 0.8B text | Median CPU time +33.64%, combined time +0.30 s |
+| Qwen 3.5 0.8B vision | GPT-OSS 20B text | No simultaneous token generation in any trial. Image prompt caching also varied. |
+| Qwen 3.5 0.8B vision | Gemma 3 270M text | No cold overlap. Warm CPU time +10.96% and +15.76%. |
+
+For the text/text pair, median second-request response time fell from 19.08 s
+to 13.81 s. The additional CPU time exceeded the limit in every trial.
+Keep automatic parallel processing off for these combinations.
 
 ## PocketBook Verse Pro 634 client
 

@@ -31,7 +31,7 @@
           <button id="sites-button" type="button">Sites</button>
           <button id="telegram-button" type="button">Telegram bot</button>
           <button id="cameras-button" type="button">Cameras</button>
-          <button id="watches-button" type="button">Smart Watches</button>
+          <button id="settings-button" type="button">Settings</button>
         </div>
       </details>
       <div id="history-selection" class="history-selection hidden">
@@ -117,7 +117,7 @@
         <div id="edit-status" class="edit-status hidden"><span>Editing a previous message · its attachments will be preserved</span><button id="cancel-edit" type="button">Cancel</button></div>
         <textarea id="prompt" rows="2" placeholder="Write a message…" disabled></textarea>
         <div class="composer-actions">
-          <label>Run on <select id="device"><option value="cpu">CPU (default)</option><option value="gpu">GPU</option></select></label>
+          <label>Run on <select id="device"><option value="auto">Auto (CPU first)</option><option value="cpu">CPU</option><option value="gpu">GPU</option></select></label>
           <label>Thinking <select id="think"><option value="auto">Auto</option></select></label>
           <div id="context-meter" class="context-meter" role="progressbar" aria-label="Context tokens used" aria-valuemin="0" aria-valuemax="16384" aria-valuenow="0">
             <div id="context-used" class="context-used"></div>
@@ -212,6 +212,31 @@
       <audio id="full-audio" class="hidden" controls preload="none"></audio>
     </div>
   </div>
+  <dialog id="processor-dialog" class="telegram-dialog device-dialog" aria-labelledby="settings-title">
+    <div class="processor-heading">
+      <h2 id="settings-title">Settings</h2>
+      <button id="processor-close" type="button">Close</button>
+    </div>
+    <button id="watches-button" type="button" aria-haspopup="dialog" aria-controls="watches-dialog">Smart watches</button>
+    <form id="processor-form">
+      <h3>Processor mode</h3>
+      <div id="processor-live" class="processor-live"></div>
+      <fieldset id="processor-controls" disabled>
+        <label class="processor-toggle">GPU parallel processing <input id="processor-enabled" type="checkbox" role="switch"></label>
+        <label class="processor-toggle">Also while a display is on <input id="processor-screen" type="checkbox" role="switch"></label>
+        <p>Leave this switch off to start automatic GPU work only when all connected displays are off.</p>
+        <p>Auto uses the CPU first. While it’s busy, a checked model can use the GPU if the pair passed its workload test and both fit in memory. Explicit CPU and GPU choices stay pinned.</p>
+        <h3>GPU models</h3>
+        <div id="processor-models"></div>
+        <p>Speeds are from separate text tests. Parallel tests check CPU slowdown and total time. Camera analysis uses Vision.</p>
+        <div class="device-actions">
+          <button class="primary" type="submit">Save settings</button>
+          <button type="button" id="processor-test">Test parallel performance</button>
+        </div>
+      </fieldset>
+      <p id="processor-status" role="status"></p>
+    </form>
+  </dialog>
   <dialog id="telegram-dialog" class="telegram-dialog" aria-labelledby="telegram-heading">
     <form id="telegram-form">
       <h2 id="telegram-heading">Telegram bot</h2>
@@ -239,7 +264,7 @@
           <label>Video fallback <select id="telegram-fallback-video"></select></label>
           <label>Task fallback <select id="telegram-fallback-task"></select></label>
         </fieldset>
-        <label>Run on <select id="telegram-device"><option value="auto">Auto (Ollama default)</option><option value="cpu">CPU</option><option value="gpu">GPU</option></select></label>
+        <label>Run on <select id="telegram-device"><option value="auto">Auto (CPU first)</option><option value="cpu">CPU</option><option value="gpu">GPU</option></select></label>
         <label id="telegram-thinking-field">Thinking <select id="telegram-thinking"><option value="auto">Auto</option></select></label>
         <div>
           <div class="temperature-heading"><label for="telegram-temperature">Temperature</label><output id="telegram-temperature-value" for="telegram-temperature">Model default</output></div>
@@ -407,9 +432,9 @@
     </form>
   </dialog>
   <dialog id="watches-dialog" class="telegram-dialog device-dialog" aria-labelledby="watches-heading">
-    <h2 id="watches-heading">Smart Watches</h2>
+    <h2 id="watches-heading">Smart watches</h2>
     <p id="watches-status" role="status"></p>
-    <div class="device-actions"><button id="watch-add" type="button" class="primary">+ Add watch</button><button id="watches-close" type="button">Close</button></div>
+    <div class="device-actions"><button id="watch-add" type="button" class="primary">+ Add watch</button><button id="watches-close" type="button">Back to Settings</button></div>
     <div id="watch-list" class="device-list"></div>
     <form id="watch-form" hidden>
       <h3 id="watch-form-title">Add watch</h3>

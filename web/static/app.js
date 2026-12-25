@@ -25,7 +25,7 @@ document.addEventListener('close',event=>{
 const storedThinking=localStorage.getItem('ollamaLastThinking');
 const defaultGenerationSettings={temperature:0,max_output_tokens:2048,max_tool_iterations:4,timeout:600,keep_alive:'15m',include_previous_thinking:false};
 let storedGenerationSettings={};try{storedGenerationSettings=JSON.parse(localStorage.getItem('ollamaLastGenerationSettings')||'{}');}catch(_error){}
-const state = { token: localStorage.getItem('ollamaToken') || '', lastModel: localStorage.getItem('ollamaLastModel') || '', lastThinking:storedThinking||'auto', thinkingOptions:null, chat: null, busy: false, generating: false, modelPreloading: false, preloadedModel: null, preloadedDevice: null, residentModels: [], lastContextUsage: null, contextLimit: 16384, contextDecision: null, queuedRequest:null, queuePollTimer:null, queuePollBusy:false, attachments: [], capabilities: null, capabilityRequest: 0, historyMedia: [], selectingChats: false, selectedChats: new Set(), historyChats: [], deletingChats: false };
+const state = { token: localStorage.getItem('ollamaToken') || '', lastModel: localStorage.getItem('ollamaLastModel') || '', lastThinking:storedThinking||'auto', thinkingOptions:null, chat: null, busy: false, generating: false, modelPreloading: false, preloadedModel: null, preloadedDevice: null, residentModels: [], lastContextUsage: null, contextLimit: 16384, contextDecision: null, attachments: [], capabilities: null, capabilityRequest: 0, historyMedia: [], selectingChats: false, selectedChats: new Set(), historyChats: [], deletingChats: false };
 state.lastGenerationSettings={...defaultGenerationSettings,...storedGenerationSettings};
 state.editing=null;
 state.toolIterationsExplicit=localStorage.getItem('ollamaToolIterationsExplicit')==='true';
@@ -182,11 +182,9 @@ backgroundGeneration.type='button';backgroundGeneration.className='background-ge
 $('messages').before(backgroundGeneration);
 function updateBackgroundGeneration(){
   const running=state.historyChats.filter(c=>c.generating&&c.id!==state.chat);
-  const queued=state.queuedRequest&&state.queuedRequest.chatId!==state.chat?state.queuedRequest:null;
-  backgroundGeneration.classList.toggle('hidden',!running.length&&!state.benchmarkRunning&&!queued);
+  backgroundGeneration.classList.toggle('hidden',!running.length&&!state.benchmarkRunning);
   if(state.benchmarkRunning){backgroundGeneration.textContent=`Benchmarking ${state.benchmarkModel||'model'} · Open dashboard`;backgroundGeneration.onclick=()=>openSystemDashboard(true);}
-  else if(running.length){backgroundGeneration.textContent=`Generating in ${running[0].title||running[0].id} · Open live chat`;backgroundGeneration.onclick=()=>openChat(running[0].id);}
-  else if(queued){backgroundGeneration.textContent=`Request queued in ${queued.chatId} · Open to cancel`;backgroundGeneration.onclick=()=>openChat(queued.chatId);}
+  else if(running.length){backgroundGeneration.textContent=`${running[0].queued?'Queued':'Generating'} in ${running[0].title||running[0].id} · Open live chat`;backgroundGeneration.onclick=()=>openChat(running[0].id);}
   clearTimeout(state.historyTimer);
   if(running.length||state.historyChats.some(c=>c.title_pending))state.historyTimer=setTimeout(()=>loadChats().catch(()=>updateBackgroundGeneration()),3000);
 }
@@ -243,8 +241,7 @@ $('coding-mode').closest('label').title='Files stay inside coding_workspace. Sta
 $('enable-router').closest('label').title='Use a separate routing pass to select tools before the answer model runs.';
 $('disable-tools').closest('label').title='Answer without model tools, including the router and coding workspace.';
 $('disable-tools').addEventListener('change',updateComposer);
-$('device').options[0].textContent='CPU';
-$('device').title='CPU is the default. GPU requests offload for this generation.';
+$('device').title='Auto prefers the CPU and uses qualified GPU models when the CPU is busy.';
 const meterShell=document.createElement('div');meterShell.className='context-meter-shell';
 const contextMeter=$('context-meter');contextMeter.replaceWith(meterShell);meterShell.append(contextMeter);
 const monitorTrigger=document.createElement('button');monitorTrigger.type='button';monitorTrigger.className='system-monitor-trigger';
@@ -308,9 +305,19 @@ systemPanel.innerHTML=`
     <section class="system-card system-model-card"><h3>Ollama models</h3><div id="system-models">Connecting…</div><p id="system-requests"></p></section>
   </div>
   <section id="benchmark-panel" class="benchmark-panel hidden" aria-label="Benchmarks">
-    <fieldset><legend>Models to compare</legend><div id="benchmark-models">Loading models…</div></fieldset>
-    <p>Speed runs first on CPU and GPU. All scored question and fixture tests run on CPU.</p>
-    <label><input id="benchmark-new-only" type="checkbox"> Run only the new cases</label>
+    <details id="parallel-panel">
+      <summary>Parallel processing</summary>
+      <p>Compare sequential CPU execution with simultaneous CPU and GPU jobs. Choose different models. Vision uses two bundled images.</p>
+      <label>CPU <select id="parallel-cpu" aria-label="CPU model"></select>
+        <select id="parallel-cpu-workload" aria-label="CPU workload"><option value="text">Text</option><option value="vision">Vision</option></select></label>
+      <label>GPU <select id="parallel-gpu" aria-label="GPU model"></select>
+        <select id="parallel-gpu-workload" aria-label="GPU workload"><option value="text">Text</option><option value="vision" selected>Vision</option></select></label>
+      <button id="parallel-start" type="button" disabled>Run parallel test</button>
+      <p>All three pairs must overlap, finish sooner and keep CPU time within 10% of baseline.</p>
+    </details>
+    <fieldset><legend>Models to test</legend><div id="benchmark-models">Loading models…</div></fieldset>
+    <p>Select the models you want to test. Saved results for other models stay in the comparison. The full suite starts with CPU and GPU speed tests, followed by scored tests on CPU. <span id="benchmark-thinking-note">Thinking settings apply to scored tests.</span></p>
+    <label><input id="benchmark-new-only" type="checkbox"> Run only the added question cases (skips generation speed)</label>
     <div class="benchmark-actions">
       <button id="benchmark-start" type="button" disabled>Run benchmark suite</button>
       <button id="benchmark-resume" type="button" class="hidden">Resume benchmark</button>
@@ -420,7 +427,7 @@ function systemGauge(id,used,total=100){
   $(id).style.width=`${value}%`;$(id).style.background=value>90?'#e98786':value>70?'#d7bd73':'#87cbb2';
 }
 function renderSystemMetrics(data){
-  benchmarkView.activeRequests=(data.active_requests||0)+(data.telegram_generating?1:0);
+  benchmarkView.activeRequests=(data.active_requests||0)+(data.telegram_generating?1:0)+(data.camera_generating?1:0);
   if(data.benchmark?.compact){
     updateBenchmarkControls();
     if(data.benchmark.id!==benchmarkView.job.id||data.benchmark.state!==benchmarkView.job.state)refreshBenchmark();
@@ -450,7 +457,7 @@ function renderSystemMetrics(data){
     const approximate=token.output_tokens_estimated?'~':'';
     const usage=token.context_usage||{},used=usage.used_tokens,limit=usage.context_tokens;
     systemText('system-token-rate',rate);
-    systemText('system-token-detail',`${token.active?(token.phase==='processing_prompt'?'Processing prompt':'Generating'):'Last generation'} · ${token.model||'model'}\n${approximate}${token.output_tokens||0} output tokens${token.prompt_tokens!=null?` · ${token.prompt_tokens} prompt tokens`:''} · ${token.elapsed_seconds.toFixed(1)}s${used!=null&&limit?`\nContext ${Number(used).toLocaleString()} / ${Number(limit).toLocaleString()} tokens`:''}`);
+    systemText('system-token-detail',`${token.active?(token.phase==='queued'?'Queued':token.phase==='processing_prompt'?'Processing prompt':'Generating'):'Last generation'} · ${token.model||'model'}\n${approximate}${token.output_tokens||0} output tokens${token.prompt_tokens!=null?` · ${token.prompt_tokens} prompt tokens`:''} · ${token.elapsed_seconds.toFixed(1)}s${used!=null&&limit?`\nContext ${Number(used).toLocaleString()} / ${Number(limit).toLocaleString()} tokens`:''}`);
     systemGauge('system-token-fill',used??0,limit||1);
   }
   const sensors=data.temperatures||[],hot=sensors.length?Math.max(...sensors.map(sensor=>sensor.celsius)):null;
@@ -478,13 +485,13 @@ function renderSystemMetrics(data){
     detail.textContent=`Reported allocation ${systemBytes(model.memory_bytes)} · VRAM ${systemBytes(model.vram_bytes)} · Context ${model.context_tokens?.toLocaleString()||'—'}${model.quantization?' · '+model.quantization:''}`;
     row.append(detail);$('system-models').append(row);
   }
-  systemText('system-requests',`Active requests ${data.active_requests??'—'} · Waiting for context ${data.waiting_for_context??'—'} · Model allocation is not GPU utilization.`);
+  systemText('system-requests',(data.processors?processorSummary(data.processors).join(' · ')+'\n':'')+`Active requests ${data.active_requests??'—'} · Waiting for context ${data.waiting_for_context??'—'} · Model allocation is not GPU utilization.`);
   renderTelegramUsage(data.telegram_usage);
   systemMonitor.updated=data.timestamp;
   systemText('system-status',`Live · updated ${new Date(data.timestamp).toLocaleTimeString()}${cpu.busy_percent==null?' · CPU rate needs a second sample':''}`);
   systemPanel.classList.remove('stale');
 }
-const benchmarkView={open:false,models:[],choices:new Map(),version:null,job:{state:'idle'},
+const benchmarkView={open:false,models:[],choices:new Map(),thinkingChoices:new Map(),version:null,job:{state:'idle'},
   activeRequests:0,starting:false,loading:false,graphKey:null,cases:{},activity:null,
   outputJob:null,outputFollow:true};
 const benchmarkGraphs=[
@@ -503,7 +510,48 @@ const benchmarkCapabilities={agentic:'tools',image:'vision',audio:'audio'};
 function chosenBenchmarkModels(){
   return benchmarkView.models.filter(model=>benchmarkView.choices.get(model.name)).map(model=>model.name);
 }
+function populateParallelModels(models){
+  for(const device of ['cpu','gpu']){
+    const select=$('parallel-'+device),workload=$('parallel-'+device+'-workload');
+    const saved=select.value;
+    const names=models.filter(m=>m.capabilities?.includes('completion')).map(m=>m.name);
+    select.replaceChildren(...names.map(name=>new Option(name,name)));
+    const preferred=device==='cpu'?'gpt-oss:20b':'qwen3.5:0.8b';
+    select.value=names.includes(saved)?saved:names.includes(preferred)?preferred:names[device==='cpu'?0:1]||'';
+    select.onchange=()=>{
+      const vision=models.find(m=>m.name===select.value)?.capabilities?.includes('vision');
+      workload.options[1].disabled=!vision;
+      if(!vision)workload.value='text';
+      updateBenchmarkControls();
+    };
+    select.onchange();
+  }
+}
+$('parallel-start').onclick=async()=>{
+  if(benchmarkView.starting||state.benchmarkRunning)return;
+  benchmarkView.starting=true;updateBenchmarkControls();
+  const body={parallel:true,cpu_model:$('parallel-cpu').value,gpu_model:$('parallel-gpu').value,
+    cpu_workload:$('parallel-cpu-workload').value,gpu_workload:$('parallel-gpu-workload').value};
+  try{renderBenchmark(await api('/api/benchmarks',{method:'POST',body:JSON.stringify(body)}));}
+  catch(err){systemText('benchmark-status',err.message);}
+  finally{benchmarkView.starting=false;updateBenchmarkControls();}
+};
+function parallelReport(job){
+  const c=job.configuration,result=job.report?.parallel_result;
+  const lines=['CPU · '+c.cpu_model+' ('+c.cpu_workload+')','GPU · '+c.gpu_model+' ('+c.gpu_workload+')'];
+  if(result)lines.push((result.passed?'Passed':result.verified?'Keep queued':'Inconclusive')+' · '+parallelOutcome(result));
+  for(const leg of job.report?.samples||job.samples||[]){
+    const timing=sample=>sample.wall_seconds.toFixed(2)+'s at '+sample.generation_tokens_per_second.toFixed(2)+' tok/s';
+    lines.push('Trial '+leg.trial+(leg.cold?' · Cold':' · Warm')+(leg.parallel?' · Parallel':' · Sequential')+
+      ' · '+leg.seconds.toFixed(2)+'s total\nFirst '+timing(leg.first)+' · Second '+timing(leg.second)+
+      (leg.parallel?' · '+leg.overlap_seconds.toFixed(2)+'s overlap':''));
+  }
+  return lines.join('\n\n');
+}
 function updateBenchmarkControls(){
+  $('parallel-start').disabled=state.benchmarkRunning||benchmarkView.starting||state.busy||
+    benchmarkView.activeRequests>0||!$('parallel-cpu').value||!$('parallel-gpu').value||
+    $('parallel-cpu').value===$('parallel-gpu').value;
   $('benchmark-start').disabled=state.benchmarkRunning||benchmarkView.starting||state.busy||
     benchmarkView.activeRequests>0||!chosenBenchmarkModels().length;
   $('benchmark-results').querySelectorAll('button[data-category]').forEach(button=>{
@@ -517,23 +565,56 @@ function updateBenchmarkControls(){
   resume.classList.toggle('hidden',!canResume);
   resume.disabled=benchmarkView.starting||state.busy||benchmarkView.activeRequests>0;
   $('benchmark-download').classList.toggle('hidden',!benchmarkView.job.report);
-  $('benchmark-models').querySelectorAll('input').forEach(input=>{input.disabled=state.benchmarkRunning||benchmarkView.starting;});
+  $('benchmark-models').querySelectorAll('input, select').forEach(control=>{
+    control.disabled=state.benchmarkRunning||benchmarkView.starting||
+      (control.tagName==='SELECT'&&!benchmarkView.choices.get(control.dataset.model));
+  });
 }
 async function loadBenchmarkModels(){
   if(benchmarkView.loading)return;
   benchmarkView.loading=true;
   try{
-    const {models,version,cases}=await api('/api/benchmarks/models');
+    const {models,parallel_models,unsupported_models=[],version,cases,quality_output_tokens}=await api('/api/benchmarks/models');
+    const thinkingNote=Number.isFinite(quality_output_tokens)
+      ?'Thinking counts toward the '+quality_output_tokens.toLocaleString()+'-token limit per scored call.'
+      :'Thinking settings apply to scored tests.';
+    systemText('benchmark-thinking-note',thinkingNote);
+    populateParallelModels(parallel_models||models);
     benchmarkView.models=models;benchmarkView.version=version;benchmarkView.cases=cases||{};
     benchmarkView.graphKey=null;
     $('benchmark-models').replaceChildren(...models.map(model=>{
       if(!benchmarkView.choices.has(model.name))benchmarkView.choices.set(model.name,true);
+      const item=document.createElement('div');item.className='benchmark-model-choice';
       const label=document.createElement('label'),input=document.createElement('input');
       input.type='checkbox';input.checked=benchmarkView.choices.get(model.name);
       input.onchange=()=>{benchmarkView.choices.set(model.name,input.checked);updateBenchmarkControls();};
-      label.append(input,document.createTextNode(model.name));return label;
+      label.append(input,document.createTextNode(model.name));item.append(label);
+      if(model.thinking?.values?.length){
+        const thinking=document.createElement('select');
+        thinking.dataset.model=model.name;
+        thinking.setAttribute('aria-label',model.name+' quality thinking');
+        thinking.title=thinkingNote;
+        const values=model.thinking.values;
+        const preferred=benchmarkView.thinkingChoices.get(model.name)||
+          benchmarkView.job.configuration?.thinking?.[model.name]||'benchmark-default';
+        showThinkingOptions(thinking,model.thinking,preferred);
+        const minimum=values.includes('off')?'off':values[0];
+        thinking.prepend(new Option('Benchmark default ('+minimum+')','benchmark-default'));
+        if(!['auto',...values].includes(preferred))thinking.value='benchmark-default';
+        benchmarkView.thinkingChoices.set(model.name,thinking.value);
+        thinking.onchange=()=>benchmarkView.thinkingChoices.set(model.name,thinking.value);
+        const thinkingLabel=document.createElement('label');
+        thinkingLabel.append(document.createTextNode('Thinking'),thinking);item.append(thinkingLabel);
+      }else benchmarkView.thinkingChoices.delete(model.name);
+      return item;
     }));
     if(!models.length)systemText('benchmark-models','No eligible installed models.');
+    for(const model of unsupported_models){
+      const note=document.createElement('small');
+      note.textContent=model.name+' · '+(model.capabilities.includes('embedding')
+        ?'Embeddings only. These tests require text generation.':'Text generation unavailable.');
+      $('benchmark-models').append(note);
+    }
     renderBenchmarkActivity(benchmarkView.job);
     renderBenchmarkGraphs();
   }catch(err){systemText('benchmark-models',err.message);}
@@ -573,6 +654,9 @@ function renderBenchmarkOutput(job){
   if(job.model_output===undefined){
     text=recordedBenchmarkOutput(job);
     if(text)title='Recorded model responses';
+  }
+  if(job.configuration?.parallel){
+    title='Parallel performance';text=parallelReport(job);
   }
   if(!text)text=job.state==='running'?'Waiting for model output…':'No model output was recorded.';
   systemText('benchmark-output-title',title);
@@ -642,7 +726,7 @@ function renderBenchmarkActivity(job){
     }
   }
   let unit='sections';
-  if(config.model){
+  if(config.model||config.parallel){
     unit='measurements';
     total=2*(config.repeats||0);
     done=(job.report?.samples||job.samples||[]).length;
@@ -652,7 +736,7 @@ function renderBenchmarkActivity(job){
     activity.phase=last;
     entries.push(last);
   }
-  const known=total>0&&(config.category||config.model||savedCategories||Object.keys(benchmarkView.cases).length);
+  const known=total>0&&(config.parallel||config.category||config.model||savedCategories||Object.keys(benchmarkView.cases).length);
   if(known){
     progress.max=total;
     progress.value=Math.min(total,done+fraction);
@@ -720,7 +804,9 @@ function benchmarkCaseWhy(test,definition){
     return [test.word_errors===0?'The transcript matched every reference word.':
       test.word_errors+' word edits were needed to match '+test.reference_words+' reference words.'];
   }
-  if(test.correct)return ['The response passed every required check.'];
+  if(test.correct)return [test.format_valid===false
+    ?'The answer and required checks passed. The response format failed.'
+    :'The response passed every required check.'];
   const reasons=[];
   if(test.reason==='tool_round_limit')reasons.push('The model reached the tool-call limit without completing the task.');
   if(test.answer===null&&!test.reason)reasons.push(test.recorded_output
@@ -745,6 +831,8 @@ function benchmarkCaseWhy(test,definition){
     else if(!reasons.length&&definition.dependencies?.length)
       reasons.push('The saved trace does not show the separate rounds needed to verify tool order.');
   }
+  if(test.format_valid===false&&test.answer!==null)
+    reasons.push('The response did not meet the required answer format.');
   if(!reasons.length)reasons.push(definition.task==='write'
     ?'The snippet did not match any accepted reference form.'
     :'The recorded answer did not match the reference answer.');
@@ -778,7 +866,8 @@ function benchmarkCase(test,key){
   const box=document.createElement('details');box.className='benchmark-case';
   const title=document.createElement('summary');
   const outcome=test.error_code==='token_limit'?'Output limit':test.error_code==='timeout'?'Request timeout':
-    test.error?'Request error':test.format_valid===false?'Invalid answer format':
+    test.error?'Request error':test.format_valid===false
+      ?(test.correct?'Pass · format miss':'Miss · format miss'):
       typeof test.correct==='boolean'?(test.correct?'Pass':'Miss'):
     test.word_errors===0?'Exact transcript':Number.isInteger(test.word_errors)?test.word_errors+' word errors':'No result';
   const name=String(test.id).replaceAll('-',' ');
@@ -800,7 +889,12 @@ function benchmarkCase(test,key){
     benchmarkCaseField(prompt,'Required dependency order',definition.dependencies?.map(pair=>pair.join(' → ')).join(', '));
   }
   benchmarkCaseField(result,'Recorded answer',test.answer);
+  benchmarkCaseField(result,'Answer field used',test.answer_field);
+  benchmarkCaseField(result,'Native final response',test.native_answer);
   benchmarkCaseField(result,'Recorded output',test.recorded_output);
+  benchmarkCaseField(result,'Formatted output',test.formatted_output);
+  benchmarkCaseField(result,'Extracted value',test.formatted_answer);
+  benchmarkCaseField(result,'Formatting error',test.formatting_error);
   if(Array.isArray(test.tool_trace))benchmarkCaseField(result,'Tool calls made',test.tool_trace.join(' → ')||'None');
   benchmarkCaseField(result,'Recoverable text tool call',test.recoverable_text_tool_call);
   benchmarkCaseField(result,'Why it scored this way',benchmarkCaseWhy(test,definition).join('\n'));
@@ -839,6 +933,15 @@ function benchmarkDetails(details,unit,key){
       const line=document.createElement('p');line.textContent=reason;box.append(line);
     }
   }else{
+    const labels={'answer':'Answer accuracy','decision':'Keep/revise accuracy','tool calls':'Required tool calls',
+      'tool order':'Tool-call order','verdict':'Verdict accuracy','evidence':'Source accuracy',
+      'format':'Format compliance','strict':'All checks including format'};
+    for(const [check,counts] of Object.entries(details.by_check||{})){
+      const line=document.createElement('p');
+      line.textContent=labels[check]+': '+counts.passed+'/'+counts.total+
+        ' ('+(100*counts.passed/counts.total).toFixed(1)+'%)';
+      box.append(line);
+    }
     for(const [task,label] of [['read','Read code'],['write','Write code']]){
       const counts=details.by_task?.[task];
       if(!counts)continue;
@@ -910,7 +1013,16 @@ function renderBenchmarkGraphs(){
       const label=document.createElement('b');label.textContent=name;row.append(label);
       const details=Object.hasOwn(comparisons,name)?comparisons[name][key]:undefined;
       const model=benchmarkView.models.find(candidate=>candidate.name===name);
+      if(availableVersion&&!model){
+        row.classList.add('benchmark-model-absent');
+        label.title='Model is no longer installed';
+      }
       const required=benchmarkCapabilities[key];
+      if(details&&Object.hasOwn(details,'thinking')){
+        const mode=details.thinking===true?'on':details.thinking===false?'off':details.thinking;
+        const setting=document.createElement('small');setting.className='benchmark-thinking-result';
+        setting.textContent='Thinking '+mode;row.append(setting);
+      }
       if(details?.previousSource){
         const source=details.previousSource,label=document.createElement('p');
         const date=source.completed_at?new Date(source.completed_at).toLocaleDateString():null;
@@ -926,6 +1038,15 @@ function renderBenchmarkGraphs(){
         row.append(benchmarkDetails(details,unit,key));
       }else if(Number.isFinite(details?.score)){
         row.append(benchmarkBar('Score',details.score,scale,unit,null,details,key));
+        if(details.by_check){
+          const breakdown=document.createElement('p');
+          const labels={answer:'Answer',decision:'Decision',verdict:'Verdict',evidence:'Sources',format:'Format'};
+          breakdown.textContent=Object.entries(labels).flatMap(([check,label])=>{
+            const count=details.by_check[check];
+            return count?[label+' '+count.passed+'/'+count.total]:[];
+          }).join(' · ');
+          row.append(breakdown);
+        }
         row.append(benchmarkDetails(details,unit,key));
       }else{
         const status=document.createElement('p');
@@ -945,9 +1066,9 @@ function renderBenchmarkGraphs(){
 }
 function renderBenchmark(job){
   benchmarkView.job=job;
-  state.benchmarkRunning=job.state==='running';state.benchmarkId=job.id||null;state.benchmarkModel=job.configuration?.model||(job.configuration?.models?job.configuration.models.length+' models':null);
+  state.benchmarkRunning=job.state==='running';state.benchmarkId=job.id||null;state.benchmarkModel=job.configuration?.parallel?'parallel processing':job.configuration?.model||(job.configuration?.models?job.configuration.models.length+' models':null);
   updateBackgroundGeneration();updateBenchmarkControls();
-  const model=job.configuration?.model;
+  const model=job.configuration?.parallel?'Parallel processing':job.configuration?.model;
   systemText('benchmark-status',job.state==='idle'?'Not running.':
     [model,job.message||job.state,job.checkpoint_warning].filter(Boolean).join(' · '));
   renderBenchmarkActivity(job);
@@ -984,6 +1105,13 @@ async function startBenchmark(category){
   if(!models.length||benchmarkView.starting||state.benchmarkRunning)return;
   benchmarkView.starting=true;updateBenchmarkControls();
   const options=category?{category}:{new_only:$('benchmark-new-only').checked};
+  if(category!=='speed'){
+    const thinking=Object.fromEntries(models.flatMap(model=>{
+      const mode=benchmarkView.thinkingChoices.get(model);
+      return mode&&mode!=='benchmark-default'?[[model,mode]]:[];
+    }));
+    if(Object.keys(thinking).length)options.thinking=thinking;
+  }
   try{renderBenchmark(await api('/api/benchmarks',{method:'POST',body:JSON.stringify({models,...options})}));}
   catch(err){systemText('benchmark-status',err.message);}
   finally{benchmarkView.starting=false;updateBenchmarkControls();}
@@ -1057,13 +1185,9 @@ document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!event.targ
 document.addEventListener('visibilitychange',()=>{if(document.hidden){stopSystemPolling();}else if(systemMonitor.open)resumeSystemPolling();});
 
 function renderGenerationControls() {
-  const running=state.generating,queued=state.queuedRequest?.chatId===state.chat,meter=$('context-meter');
-  $('device').disabled=state.busy||running||queued;
+  const running=state.generating,meter=$('context-meter');
+  $('device').disabled=state.busy||running;
   $('send').classList.toggle('hidden',running);
-  $('send').textContent=queued?'Queued':'Send';
-  $('send').classList.toggle('queued',queued);
-  $('send').setAttribute('aria-label',queued?'Remove request from queue':'Send message');
-  $('send').title=queued?'Click to remove this request from the queue':'Send message';
   $('stop').classList.toggle('hidden',!running);
   meter.classList.toggle('generating',running);
   meter.setAttribute('aria-busy',String(running));
@@ -1078,42 +1202,6 @@ function renderGenerationControls() {
     meter.setAttribute('aria-valuetext',`${usage.estimated?'Estimated ':''}${used} used, ${Math.max(0,limit-used)} free of ${limit} tokens`);
     meter.title=`${usage.estimated?'Estimated usage. ':''}${Math.max(0,limit-used).toLocaleString()} tokens free`;
   }
-}
-
-function queueRequestForCapacity(chatId,options) {
-  state.queuedRequest={chatId,options};
-  if(!state.queuePollTimer)state.queuePollTimer=setInterval(pollQueuedRequest,1500);
-  updateBackgroundGeneration();
-}
-function clearQueuedRequest(restoreDraft=false) {
-  const queued=state.queuedRequest;
-  state.queuedRequest=null;
-  if(state.queuePollTimer){clearInterval(state.queuePollTimer);state.queuePollTimer=null;}
-  if(restoreDraft&&queued?.chatId===state.chat){
-    if(queued.options.consumeDraft)$('prompt').value=queued.options.queuedDraft??'';
-    if(!state.attachments.length&&queued.options.previews?.length){state.attachments=[...queued.options.previews];renderAttachments();}
-  }
-  updateComposer();
-  updateBackgroundGeneration();
-}
-async function pollQueuedRequest() {
-  const queued=state.queuedRequest;
-  if(!queued||state.queuePollBusy||state.busy)return;
-  state.queuePollBusy=true;
-  try{
-    const status=await api('/api/inference/availability');
-    if(state.queuedRequest!==queued||!status.available)return;
-    if(queued.chatId!==state.chat){
-      if($('prompt').value.trim()||state.attachments.length)return;
-      await openChat(queued.chatId);
-      if(state.queuedRequest!==queued||state.chat!==queued.chatId||state.busy)return;
-      if(queued.options.consumeDraft)$('prompt').value=queued.options.queuedDraft??'';
-      if(queued.options.previews?.length){state.attachments=[...queued.options.previews];renderAttachments();}
-    }
-    clearQueuedRequest();
-    generateTurn(queued.options);
-  }catch(_error){/* Keep the request queued and retry when the status API is available. */}
-  finally{state.queuePollBusy=false;}
 }
 
 function imageError(text) {
@@ -1155,9 +1243,7 @@ function renderRecordingControls(supportsAudio,blocked) {
 function updateComposer() {
   renderGenerationControls();
   renderLoadModelState();
-  const queuedHere=state.queuedRequest?.chatId===state.chat;
-  const queuedElsewhere=!!state.queuedRequest&&!queuedHere;
-  const blocked=state.busy||queuedHere||state.benchmarkRunning||state.modelSaving||state.modelPreloading||state.modelUnloading;
+  const blocked=state.busy||state.benchmarkRunning||state.modelSaving||state.modelPreloading||state.modelUnloading;
   const toolsDisabled=$('disable-tools').checked;
   rawMode.disabled=blocked||!state.rawModeAvailable;
   $('disable-tools').disabled=blocked||rawMode.checked||!state.toolsDisableAvailable;
@@ -1179,8 +1265,7 @@ function updateComposer() {
   $('image-capability').classList.toggle('hidden',!supportsImages);
   if(!supportsImages)$('image-link-row').classList.add('hidden');
   const unsupported=unsupportedMedia([...state.historyMedia,...state.attachments,...(state.editing?.attachments||[])]);
-  $('send').disabled=!state.chat||(!queuedHere&&(blocked||state.deletingChats||pending||!!unsupported||queuedElsewhere));
-  $('prompt').readOnly=queuedHere;
+  $('send').disabled=!state.chat||blocked||state.deletingChats||pending||!!unsupported;
   for(const id of ['attach-images','show-image-link','add-image-link','attach-audio','attach-video']) $(id).disabled=!state.chat||blocked||state.deletingChats||!!state.editing||!!audioRecording;
   $('image-url').disabled=blocked;
   $('think').disabled=blocked||!state.capabilities?.includes('thinking');
@@ -1506,7 +1591,7 @@ async function changeModel(){
 $('model').addEventListener('change',changeModel);
 loadModel.onclick=async()=>{
   if(state.modelPreloading||state.busy||state.benchmarkRunning)return;
-  const model=$('model').value,device=$('device').value;
+  const model=$('model').value,device=$('device').value==='gpu'?'gpu':'cpu';
   state.modelPreloading=true;modelStatus.textContent='';preloadStatus.textContent=`Loading ${model} into RAM…`;updateComposer();
   try{
     const result=await api('/api/models/preload',{method:'POST',body:JSON.stringify({model,device})});
@@ -2321,7 +2406,7 @@ function renderStoredAttempt(group,selected,chat,id,host) {
     message('tool',summary+(result.diff?'\n'+result.diff:'')+(result.diff_truncated?'\nDiff preview truncated.':''),'Workspace',host);
   }
   if(turn.success===false)message('tool',`${turn.error||'This run was interrupted or unsuccessful.'} Retry is available.${diagnosticReference(turn.diagnostic_id)}`,'Attempt did not finish',host);
-  else message('metrics',`${turn.model||chat.model} · ${turn.elapsed_seconds||0}s · input ${turn.prompt_tokens||0} · generated ${turn.generated_tokens||0}${workspaceMetric(turn)}`,'Metrics',host);
+  else message('metrics',`${turn.model||chat.model}${processorMetric(turn)} · ${turn.elapsed_seconds||0}s · input ${turn.prompt_tokens||0} · generated ${turn.generated_tokens||0}${workspaceMetric(turn)}`,'Metrics',host);
   if(group.length>1){
     const nav=document.createElement('div');nav.className='attempt-nav';nav.setAttribute('aria-label','Answer attempts');
     const previous=document.createElement('button');previous.type='button';previous.textContent='‹';previous.title='Previous attempt';previous.disabled=selected===0;
@@ -2356,6 +2441,11 @@ function renderStoredAttempt(group,selected,chat,id,host) {
 
 async function connect() {
   const config = await api('/api/config');
+  $('processor-form').hidden=!config.processor_mode;
+  if(!config.processor_mode){
+    $('device').value='cpu';
+    $('device').querySelector('[value="auto"]').disabled=true;
+  }
   $('compare-faces').classList.toggle('hidden',config.face_compare_available!==true);
   const voiceSelect=$('setting-speech-voice');
   const voices=Object.entries(config.speech_voices||{});
@@ -2415,7 +2505,7 @@ function renderChatList() {
     const content=document.createElement('span');content.className='chat-item-content';content.textContent=chat.title||chat.id;
     const small=document.createElement('small');
     const updated=chat.updated_at&&chat.updated_at!=='?'?new Date(chat.updated_at).toLocaleString():'';
-    small.textContent=`${chat.generating?'Generating · ':''}${chat.turns} turns · ${chat.model}${updated?` · ${updated}`:''}`;
+    small.textContent=`${chat.queued?'Queued · ':chat.generating?'Generating · ':''}${chat.turns} turns · ${chat.model}${updated?` · ${updated}`:''}`;
     content.append(small);row.append(content);$('chat-list').append(row);
   });
   updateHistorySelection();updateBackgroundGeneration();
@@ -2763,16 +2853,8 @@ $('stop').onclick=async()=>{
 async function generateTurn(options) {
   if(audioRecording||!state.chat||state.busy||state.modelSaving||state.benchmarkRunning||state.deletingChats)return;
   const {text,images=[],previews=[],retry=null,consumeDraft=false,resume=null}=options;
-  if(options.queuedSettings){
-    const saved=options.queuedSettings;
-    $('model').value=saved.model;$('device').value=saved.device;
-    $('coding-mode').checked=saved.coding_mode;$('enable-router').checked=!saved.router_disabled;
-    $('disable-tools').checked=saved.tools_disabled;rawMode.checked=saved.raw_mode;
-    $('think').value=saved.think;state.toolIterationsExplicit=saved.tool_iterations_explicit;
-    showGenerationSettings(saved.generation_settings);
-  }
   if(resume)$('device').value=options.device||'cpu';
-  if((resume||retry||options.isRetry)&&!options.queuedSettings){
+  if(resume||retry||options.isRetry){
     $('coding-mode').checked=!!options.coding_mode;
     // Retry uses the control's current value so the user can compare an answer
     // with and without the router. A resumed in-flight request restores the
@@ -2794,7 +2876,7 @@ async function generateTurn(options) {
   const imageLoader=options.imageLoader|| (async index=>{
     const response=await fetch(`data:${previews[index].mime_type||'image/jpeg'};base64,${previews[index].data}`);return response.blob();
   });
-  let saved=false,completedSuccessfully=false,savedReference=null,thought=null,answer=null,actions=null,queuedForCapacity=false;
+  let saved=false,completedSuccessfully=false,savedReference=null,thought=null,answer=null,actions=null,processor=null;
   let selectionOptionsToShow=null;
   let generationId=resume,lastEvent=0,terminal=false,streamTimer=null,completionChimed=false;
   let submission=options.submission, submissionUnconfirmed=false;
@@ -2822,7 +2904,7 @@ async function generateTurn(options) {
     const waiting=statusPhase.promptWait&&now-statusPhase.started>=15000
       ?'No output tokens yet; Ollama is still processing the input, not running a workspace tool.' : '';
     updateMessages(()=>{
-      streamStatus.textContent=statusPhase.title+'\n'+[statusPhase.detail,kvCacheDetail,waiting,timing].filter(Boolean).join(' · ');
+      streamStatus.textContent=statusPhase.title+'\n'+[statusPhase.detail,processor?processorMetric(processor).slice(3):'',statusPhase.key==='queued'?'':kvCacheDetail,waiting,timing].filter(Boolean).join(' · ');
     });
   };
   const setStreamStatus=(title,detail='',key=title,promptWait=false)=>{
@@ -2896,15 +2978,6 @@ async function generateTurn(options) {
         await openChat(chatId,false);
         return;
       }
-      if(!resume&&['camera_active','telegram_active'].includes(error.code)){
-        queuedForCapacity=true;
-        queueRequestForCapacity(chatId,{...options,text,images,previews,consumeDraft,queuedDraft:draft,
-          queuedSettings:{model:payload.model,device:payload.device,coding_mode:payload.coding_mode,
-            router_disabled:payload.router_disabled,tools_disabled:payload.tools_disabled,raw_mode:payload.raw_mode,
-            think:payload.think,generation_settings:requestGenerationSettings,
-            tool_iterations_explicit:payload.tool_iterations_explicit}});
-        return;
-      }
       submissionUnconfirmed=response.status>=500;
       throw new Error(error.error||`HTTP ${response.status}`);
     }
@@ -2917,7 +2990,16 @@ async function generateTurn(options) {
       if(['done','cancelled','error'].includes(ev.type)&&ev.data.persisted){
         saved=true;savedReference=ev.data;
       }
-      if(ev.type==='status'&&ev.data.message==='coding_recovery'){
+      if(ev.type==='status'&&ev.data.message==='processor_queued'){
+        setStreamStatus('Queued for a processor',ev.data.model+' · Stop cancels this request','queued');
+      }
+      else if(ev.type==='status'&&ev.data.message==='processor_loading'){
+        setStreamStatus('Checking GPU placement',ev.data.model,'processor-loading');
+      }
+      else if(ev.type==='status'&&ev.data.message==='processor_assigned'){
+        processor=ev.data;setStreamStatus('Preparing model',processor.model,'assigned');
+      }
+      else if(ev.type==='status'&&ev.data.message==='coding_recovery'){
         const reasons={empty_response:'The model returned no usable file action.',workspace_write_failed:'The attempted file change was rejected; current files remain safe.',workspace_write_required:'The model answered without making the requested file change.',workspace_not_used:'The model did not inspect or modify the workspace.'};
         setStreamStatus('Retrying with a stricter workspace instruction',`${reasons[ev.data.reason]||'The coding task is not yet complete.'} Next is round ${ev.data.next_round||'?'} of ${ev.data.max_rounds||'?'}.`,'coding-recovery');
       }
@@ -2977,7 +3059,7 @@ async function generateTurn(options) {
       else if(ev.type==='status'&&ev.data.message==='context_increase_unavailable')setStreamStatus('No RAM-safe context increase available',`Current context: ${Number(ev.data.context_tokens).toLocaleString()} tokens · RAM-safe limit: ${Number(ev.data.safe_context_tokens).toLocaleString()} tokens.`,'context-increase-unavailable');
       else if(ev.type==='status'&&ev.data.message==='output_budget_reduced')setStreamStatus(`Output limit reduced to ${Number(ev.data.effective_tokens).toLocaleString()} tokens`,`${ev.data.router_overridden_for_memory?'Compact tool routing was enabled for this request. ':''}Available RAM supports a smaller response than the configured maximum of ${Number(ev.data.requested_tokens).toLocaleString()} tokens. Saved settings are unchanged.`,'output-budget-reduced');
       else if(ev.type==='heartbeat'&&ev.data.active&&Number(ev.data.silent_seconds)>=30
-              &&!['stopping','tool-result'].some(prefix=>statusPhase.key.startsWith(prefix))){
+              &&!['queued','processor-loading','stopping','tool-result'].some(prefix=>statusPhase.key.startsWith(prefix))){
         const silent=Math.round(Number(ev.data.silent_seconds));
         const runner=ev.data.runner;
         const observed=runner?.phase==='prompt_processing'&&Number.isFinite(Number(runner.prompt_percent))
@@ -2997,7 +3079,7 @@ async function generateTurn(options) {
       else if(ev.type==='thinking'){setStreamStatus('Model is reasoning',currentRound?`Model call round ${currentRound}.`:'Waiting for a usable answer or tool action.','thinking');if(!thought)thought=thinkingMessage();updateMessages(()=>{thought.content.textContent+=ev.data;});}
       else if(ev.type==='content'){setStreamStatus('Receiving the answer',currentRound?`Model call round ${currentRound}.`:'The model is streaming text.','content');const content=ensureAnswer();updateMessages(()=>{content.textContent+=ev.data;});}
       else if(ev.type==='tool'){setStreamStatus(`${toolLabel(ev.data.name)} finished`,`Result received from round ${ev.data.round}; preparing the next step.`,`tool-result-${ev.data.round}-${ev.data.name}`);message('tool',ev.data.preview,'Tool');}
-      else if(ev.type==='metrics')message('metrics',`${ev.data.model} · ${ev.data.elapsed_seconds}s · input ${ev.data.prompt_tokens} · generated ${ev.data.generated_tokens}${workspaceMetric(ev.data)}`,'Metrics');
+      else if(ev.type==='metrics')message('metrics',`${ev.data.model}${processorMetric(processor)} · ${ev.data.elapsed_seconds}s · input ${ev.data.prompt_tokens} · generated ${ev.data.generated_tokens}${workspaceMetric(ev.data)}`,'Metrics');
       else if(ev.type==='done'){
         saved=ev.data.persisted;completedSuccessfully=ev.data.success===true;
         if(saved&&Number.isInteger(ev.data.turn_index)&&ev.data.retry_key)savedReference=ev.data;
@@ -3040,7 +3122,6 @@ async function generateTurn(options) {
   finally{
     clearTimeout(streamTimer);clearInterval(statusTimer);
     if(epoch!==state.viewEpoch)return;
-    if(queuedForCapacity)updateMessages(()=>user.parentElement?.remove());
     const follow=followsLatest();
     const viewport=follow?null:messageViewport(streamStatus.parentElement);
     streamStatus.parentElement.remove();
@@ -3048,7 +3129,7 @@ async function generateTurn(options) {
     if(state.stopGeneration===requestStreamStop)state.stopGeneration=null;
     if(thought){thought.details.open=false;thought.details.dataset.live='false';}
     // A stopped or failed request still has a retry action, even before any answer text.
-    if(!queuedForCapacity){ensureAnswer();actions.copy.disabled=!answer.textContent;actions.speak.disabled=!answer.textContent.trim();}
+    ensureAnswer();actions.copy.disabled=!answer.textContent;actions.speak.disabled=!answer.textContent.trim();
     state.contextDecision=null;$('context-dialog').classList.add('hidden');state.busy=false;state.generating=false;$('model').disabled=false;
     if(selectionOptionsToShow&&savedReference){
       wikipediaSelectionActions(answer.parentElement,selectionOptionsToShow,option=>{
@@ -3084,7 +3165,6 @@ async function generateTurn(options) {
 }
 $('prompt-form').onsubmit=e=>{
   e.preventDefault();
-  if(state.queuedRequest?.chatId===state.chat){clearQueuedRequest(true);return;}
   const draft=$('prompt').value.trim();
   if((!draft&&!state.attachments.length)||!state.chat||state.busy||$('send').disabled)return;
   if(state.editing){
@@ -3118,6 +3198,94 @@ promptInput.onkeydown=e=>{
   }
 };
 connect().catch(e=>{$('auth-error').textContent=e.message;});
+
+function processorMetric(info){
+  return info?.device?' · '+info.device.toUpperCase()+(info.wait_seconds>=1?' · waited '+Math.round(info.wait_seconds)+'s':''):'';
+}
+const processorDialog=$('processor-dialog');
+function processorSummary({screen,active,waiting}){
+  const running=['cpu','gpu'].map(device=>{
+    const job=active[device];
+    return device.toUpperCase()+' · '+(job?job.model+' ('+job.source+')':'Free');
+  });
+  return [...running,'Display · '+screen,'Waiting · '+waiting.length,
+    ...waiting.map(job=>job.source+' · '+job.model+' · '+Math.floor(job.wait_seconds)+'s')];
+}
+function renderProcessors(processors){
+  $('processor-live').replaceChildren(...processorSummary(processors).map(text=>{
+    const line=document.createElement('div');line.textContent=text;return line;
+  }));
+}
+let processorTimer;
+async function pollProcessors(){
+  if(!processorDialog.open||watchDialog.open||document.hidden)return;
+  try{renderProcessors((await api('/api/inference/availability')).processors);}
+  catch(_err){systemText('processor-live','Processor status unavailable');}
+}
+function parallelOutcome(test){
+  if(!Number.isFinite(test.cpu_slowdown_percent))return 'No usable measurement';
+  if(test.verified===false)return 'Comparable simultaneous generation was not verified';
+  return 'CPU time '+(test.cpu_slowdown_percent>0?'+':'')+test.cpu_slowdown_percent.toFixed(1)+'% · '+
+    Math.abs(test.total_saved_seconds).toFixed(2)+'s '+(test.total_saved_seconds>0?'faster':'slower')+' overall';
+}
+function renderProcessorSettings({settings,models,processors}){
+  renderProcessors(processors);
+  $('processor-enabled').checked=settings.enabled;
+  $('processor-screen').checked=settings.allow_screen_on;
+  $('processor-models').replaceChildren(...models.map(model=>{
+    const row=document.createElement('div'),label=document.createElement('label'),box=document.createElement('input');
+    box.type='checkbox';box.value=model.name;box.disabled=!model.compatible;
+    box.checked=model.compatible&&settings.models.includes(model.name);
+    const name=document.createElement('span');name.textContent=model.name;
+    const size=document.createElement('small');size.textContent=systemBytes(model.size);
+    const speed=document.createElement('strong');
+    speed.textContent=Number.isFinite(model.gpu_tps)?model.gpu_tps.toFixed(2)+' tok/s':'Untested';
+    label.append(box,name,size,speed);row.append(label);
+    const descriptions=model.tests.map(test=>{
+      const pass=test.current&&test.passed;
+      const note=document.createElement('small');
+      if(pass)note.className='processor-pass';
+      note.textContent=(pass?'Passed':test.current?'Queued':'Retest needed')+' · '+test.cpu_model+' ('+
+        test.cpu_workload+') + '+test.gpu_workload+' · '+parallelOutcome(test);
+      return note;
+    });
+    if(!descriptions.length){
+      const note=document.createElement('small');
+      note.textContent=model.compatible?'No parallel test yet':'Generation unavailable';
+      descriptions.push(note);
+    }
+    row.append(...descriptions);return row;
+  }));
+  $('processor-controls').disabled=false;
+}
+$('settings-button').onclick=async()=>{
+  setHistoryMenu(false);processorDialog.showModal();
+  if($('processor-form').hidden)return;
+  $('processor-controls').disabled=true;
+  systemText('processor-status','Loading settings…');
+  try{
+    renderProcessorSettings(await api('/api/settings/processor'));
+    systemText('processor-status','');
+    if(processorDialog.open)processorTimer=setInterval(pollProcessors,2500);
+  }catch(err){systemText('processor-status',err.message);}
+};
+$('processor-close').onclick=()=>processorDialog.close();
+processorDialog.onclose=()=>clearInterval(processorTimer);
+$('processor-form').onsubmit=async event=>{
+  event.preventDefault();
+  const settings={enabled:$('processor-enabled').checked,allow_screen_on:$('processor-screen').checked,
+    models:[...$('processor-models').querySelectorAll('input:checked')].map(box=>box.value)};
+  $('processor-controls').disabled=true;
+  try{
+    renderProcessorSettings(await api('/api/settings/processor',{method:'PUT',body:JSON.stringify(settings)}));
+    systemText('processor-status','Saved. Running tasks will finish on their current processor.');
+  }catch(err){systemText('processor-status',err.message);}
+  finally{$('processor-controls').disabled=false;}
+};
+$('processor-test').onclick=()=>{
+  processorDialog.close();openSystemDashboard(true);
+  $('parallel-panel').open=true;$('parallel-panel').scrollIntoView({block:'nearest'});
+};
 
 const moreMenu=$('more-menu');
 const sitesButton=$('sites-button');
@@ -3616,7 +3784,7 @@ function renderCameraRecipients(destinations){
       'Users must first message the bot in a private chat. Refresh recipients afterwards.');
   appendGroup('Smart watches',(cameraTargets.watches||[]).map(watch=>({
     channel:'watch',recipient:watch.id,label:watch.name})),
-    cameraTargets.watches?.length?'':'Add a watch in Smart Watches to receive alerts.');
+    cameraTargets.watches?.length?'':'Add a watch in More → Settings → Smart watches to receive alerts.');
 }
 function selectedCameraRecipients(){
   return Array.from($('camera-recipients').querySelectorAll('input:checked'),input=>({
@@ -4043,7 +4211,7 @@ function renderCameraEvents(){
   cameraThumbnailObserver.disconnect();
   const id=inspectedCamera,events=cameraEvents;
   const rows=events.map(event=>{
-    const title=`${new Date((event.captured_at||event.created)*1000).toLocaleString()} · ${event.rule_name?`${event.rule_name} · `:''}${event.retest_of?'Retest · ':event.test?'Test · ':''}${cameraEventOutcome(event)}`;
+    const title=`${new Date((event.captured_at||event.created)*1000).toLocaleString()} · ${event.rule_name?`${event.rule_name} · `:''}${event.retest_of?'Retest · ':event.test?'Test · ':''}${cameraEventOutcome(event)}${processorMetric(event)}`;
     const open=()=>showCameraEventPhoto(id,event,events);
     const detail=[cameraEventDescription(event), ...cameraConditionResults(event), ...cameraEventDeliveries(event)].filter(Boolean).join('\n');
     const actions=[];
@@ -4177,5 +4345,5 @@ $('watch-form').onsubmit=event=>{event.preventDefault();watchAction(async()=>{
     name:$('watch-name').value,type:$('watch-type').value,address:$('watch-address').value,key_path:$('watch-key').value,default:$('watch-default').checked,completion_alerts:$('watch-completion').checked});
   leaveDialogView(watchDialog);$('watch-form').hidden=true;$('watch-key').value='';editingWatch='';await refreshWatches();
 });};
-$('watches-button').onclick=()=>{setHistoryMenu(false);watchDialog.showModal();watchAction(refreshWatches);};
+$('watches-button').onclick=()=>{watchDialog.showModal();watchAction(refreshWatches);};
 $('watches-close').onclick=()=>watchDialog.close();watchDialog.addEventListener('close',()=>{$('watch-form').hidden=true;$('watch-key').value='';editingWatch='';});

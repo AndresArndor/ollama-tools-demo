@@ -48,6 +48,21 @@ class BenchmarkTests(unittest.TestCase):
             result=manager.snapshot();self.assertEqual(result['state'],'complete');self.assertTrue((Path(directory)/result['report_file']).exists())
             self.assertNotIn('model_output', result['report'])
             restored=bench.BenchmarkManager(Path(directory));self.assertFalse(restored.running());self.assertEqual(restored.snapshot()['id'],job['id'])
+    def test_memory_preflight_releases_unrelated_cached_model(self):
+        session = Mock()
+        session.get.return_value.json.return_value = {'models': [
+            {'name': 'laguna:latest'}, {'name': 'qwen:latest'},
+        ]}
+        with patch.object(bench, 'check_context_memory', side_effect=[
+                {'allowed': False}, {'allowed': True}]) as check, \
+             patch.object(bench, 'unload_benchmark_model') as unload:
+            result = bench.benchmark_memory_check(
+                session, 'http://local/api/chat', 'qwen:latest', 4096,
+                threading.Event(), Mock())
+        self.assertTrue(result['allowed'])
+        unload.assert_called_once_with(session, 'http://local/api/chat', 'laguna:latest')
+        self.assertEqual(check.call_count, 2)
+
     def test_wrong_context_is_rejected(self):
         session=Mock();session.get.return_value.json.return_value={'models':[{'name':'test','size':100,'size_vram':0,'context_length':16384}]}
         with self.assertRaisesRegex(RuntimeError,'requested context'):
@@ -75,7 +90,8 @@ class BenchmarkApiTests(unittest.TestCase):
             response=self.client.post('/api/chats/bench-chat/messages',headers=self.headers,json={'message':'hello'})
             self.assertEqual(response.status_code,409);self.assertIn('benchmark',response.get_json()['error'])
     def test_start_rejects_chat_activity_and_invalid_sizes(self):
-        with patch.object(web_app.main,'get_installed_models',return_value=['test']):
+        with patch.object(web_app.main,'get_installed_models',return_value=['test']), \
+             patch.object(web_app.main,'get_model_capabilities',return_value={'completion'}):
             self.assertEqual(self.client.post('/api/benchmarks',headers=self.headers,json={'model':'test','tokens':999}).status_code,400)
             web_app._ACTIVE_JOBS['active-test']=threading.Event()
             try:self.assertEqual(self.client.post('/api/benchmarks',headers=self.headers,json={'model':'test'}).status_code,409)
