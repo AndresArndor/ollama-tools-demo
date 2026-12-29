@@ -217,7 +217,7 @@
       <h2 id="settings-title">Settings</h2>
       <button id="processor-close" type="button">Close</button>
     </div>
-    <button id="watches-button" type="button" aria-haspopup="dialog" aria-controls="watches-dialog">Smart watches</button>
+    <button id="notifications-button" type="button" aria-haspopup="dialog" aria-controls="notifications-dialog">Notifications</button>
     <form id="processor-form">
       <h3>Processor mode</h3>
       <div id="processor-live" class="processor-live"></div>
@@ -235,6 +235,49 @@
         </div>
       </fieldset>
       <p id="processor-status" role="status"></p>
+    </form>
+  </dialog>
+  <dialog id="notifications-dialog" class="telegram-dialog device-dialog" aria-labelledby="notifications-title">
+    <div class="processor-heading">
+      <h2 id="notifications-title">Notifications</h2>
+      <button id="notifications-close" type="button">Back to Settings</button>
+    </div>
+    <section class="device-row">
+      <strong>Sound</strong>
+      <label class="processor-toggle">Play sound when a reply finishes <input id="completion-sound" type="checkbox" role="switch" checked></label>
+      <div class="device-actions">
+        <button id="completion-sound-test" type="button">Test sound</button>
+        <small id="completion-sound-status" role="status">Applies to this browser only.</small>
+      </div>
+    </section>
+    <div class="device-grid">
+      <button id="watches-button" type="button" aria-haspopup="dialog" aria-controls="watches-dialog">
+        <strong>Smart watches</strong><small id="notification-watches"></small>
+      </button>
+      <button id="pagers-button" type="button" aria-haspopup="dialog" aria-controls="pagers-dialog">
+        <strong>Pagers (POCSAG)</strong><small id="notification-pagers"></small>
+      </button>
+    </div>
+    <div class="processor-heading">
+      <h3>Camera alerts</h3>
+      <button id="notifications-refresh" type="button">Refresh</button>
+    </div>
+    <div id="notification-cameras" class="device-list"></div>
+    <div class="device-row">
+      <strong>Telegram</strong>
+      <small id="notification-telegram"></small>
+      <button id="notification-bot" type="button" aria-haspopup="dialog" aria-controls="telegram-dialog">Configure Telegram bot</button>
+    </div>
+  </dialog>
+  <dialog id="notification-rules" class="telegram-dialog device-dialog" aria-labelledby="notification-rules-title">
+    <div class="processor-heading">
+      <h2 id="notification-rules-title"></h2>
+      <button id="notification-rules-back" type="button">Back to Notifications</button>
+    </div>
+    <form id="notification-rules-form">
+      <fieldset id="notification-rule-fields"></fieldset>
+      <p id="notification-rules-status" role="status"></p>
+      <button class="primary" type="submit">Save rules</button>
     </form>
   </dialog>
   <dialog id="telegram-dialog" class="telegram-dialog" aria-labelledby="telegram-heading">
@@ -352,7 +395,11 @@
           <small>Checks small local changes within each motion zone, or across the whole frame when no zones are set. Higher values can also react to lighting and image noise.</small>
         </label>
         <label class="telegram-enabled"><input id="camera-motion-ignore-timestamp" type="checkbox" checked> Ignore the changing timestamp in the top-left corner for motion detection</label>
-        <fieldset><legend>Notification recipients</legend><div id="camera-recipients" class="device-recipients"></div><button id="camera-recipients-refresh" type="button">Refresh recipients</button></fieldset>
+        <fieldset>
+          <legend>Notification recipients</legend>
+          <small id="camera-recipient-summary"></small>
+          <button id="camera-notifications" type="button" aria-haspopup="dialog" aria-controls="notifications-dialog">Manage notifications</button>
+        </fieldset>
       </fieldset>
       <div class="device-actions"><button type="submit" class="primary">Save camera</button><button id="camera-cancel" type="button">Cancel</button></div>
     </form>
@@ -431,10 +478,80 @@
       <div class="device-actions"><button class="primary" type="submit">Save prompt</button><button id="camera-prompt-cancel" type="button">Cancel</button></div>
     </form>
   </dialog>
+  <dialog id="pagers-dialog" class="telegram-dialog device-dialog" aria-labelledby="pagers-heading">
+    <div class="processor-heading">
+      <h2 id="pagers-heading">Pagers (POCSAG)</h2>
+      <button id="pagers-close" type="button">Back to Notifications</button>
+    </div>
+    <p id="pagers-status" role="status"></p>
+    <div id="pager-controls" hidden>
+      <div class="device-row">
+        <strong id="tx-title"></strong>
+        <small id="tx-details"></small>
+        <div id="tx-connection"></div>
+        <div class="device-actions">
+          <button id="tx-edit" type="button">Edit transmitter</button>
+          <button id="tx-toggle" type="button"></button>
+          <button id="tx-check" type="button">Check connection</button>
+        </div>
+        <form id="tx-form" hidden>
+          <div class="pager-fields">
+            <label>Name <input id="tx-name" maxlength="100" required></label>
+            <label>Callsign <input id="tx-callsign" maxlength="20" required></label>
+            <label>Host <input id="tx-host" required></label>
+            <label>SSH port <input id="tx-port" type="number" min="1" max="65535" required></label>
+            <label>SSH username <input id="tx-username" required></label>
+            <label>Expected MHz <input id="tx-frequency" type="number" step="0.000001" min="0.000001" required></label>
+          </div>
+          <small>Change the operating frequency in Pi-Star. Connection checks never transmit.</small>
+          <div id="tx-pin"></div>
+          <div class="device-actions">
+            <button type="button" id="tx-scan">Verify host key</button>
+            <button type="submit" class="primary">Save transmitter</button>
+            <button type="button" id="tx-cancel">Cancel</button>
+          </div>
+        </form>
+        <details id="tx-keys">
+          <summary>Dedicated SSH key</summary>
+          <p>Add the public key in Pi-Star → Admin → Security → SSH → Add Key.</p>
+          <button type="button" id="tx-generate">Generate key</button>
+          <textarea id="tx-public" aria-label="Public key" readonly rows="3" hidden></textarea>
+        </details>
+      </div>
+      <div class="processor-heading">
+        <h3>Receivers</h3>
+        <button class="primary" id="pager-add" type="button">+ Add pager</button>
+      </div>
+      <form class="device-row" id="pager-form" hidden>
+        <strong id="pager-heading"></strong>
+        <div class="pager-fields">
+          <label>Name <input id="pager-name" maxlength="100" required></label>
+          <label>RIC / CapCode <input id="pager-ric" type="number" min="1" max="2097151" required></label>
+        </div>
+        <label class="telegram-enabled"><input id="pager-enabled" type="checkbox"> Enabled · Alphanumeric</label>
+        <label class="telegram-enabled"><input id="pager-completion" type="checkbox"> Notify when chats, Telegram replies and dialogues finish</label>
+        <div id="pager-completion-options" hidden>
+          <label>Completion message
+            <select id="pager-completion-mode" aria-describedby="pager-completion-note">
+              <option value="notice">Notification only</option>
+              <option value="reply">Reply text (truncated)</option>
+            </select>
+          </label>
+          <small id="pager-completion-note"></small>
+        </div>
+        <div class="device-actions">
+          <button class="primary" type="submit">Save pager</button>
+          <button id="pager-cancel" type="button">Cancel</button>
+        </div>
+      </form>
+      <div id="pager-list" class="device-list"></div>
+      <small>Public, unencrypted RF · 160 ASCII characters including callsign. Acceptance by MMDVM-Host does not confirm reception.</small>
+    </div>
+  </dialog>
   <dialog id="watches-dialog" class="telegram-dialog device-dialog" aria-labelledby="watches-heading">
     <h2 id="watches-heading">Smart watches</h2>
     <p id="watches-status" role="status"></p>
-    <div class="device-actions"><button id="watch-add" type="button" class="primary">+ Add watch</button><button id="watches-close" type="button">Back to Settings</button></div>
+    <div class="device-actions"><button id="watch-add" type="button" class="primary">+ Add watch</button><button id="watches-close" type="button">Back to Notifications</button></div>
     <div id="watch-list" class="device-list"></div>
     <form id="watch-form" hidden>
       <h3 id="watch-form-title">Add watch</h3>

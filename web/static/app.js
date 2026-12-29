@@ -32,6 +32,21 @@ state.toolIterationsExplicit=localStorage.getItem('ollamaToolIterationsExplicit'
 
 // Browsers and Android WebView require audio to be unlocked by a user gesture.
 // Synthesizing the short chime keeps it local and avoids loading an audio asset.
+const completionSound=$('completion-sound');
+const soundPreference='ollamaCompletionSound';
+try{completionSound.checked=localStorage.getItem(soundPreference)!=='false';}catch{ /* Default to enabled. */ }
+completionSound.onchange=()=>{
+  try{
+    localStorage.setItem(soundPreference,String(completionSound.checked));
+    $('completion-sound-status').textContent='Saved for this browser.';
+  }catch{
+    $('completion-sound-status').textContent='Storage unavailable. Applies until you reload.';
+  }
+};
+window.addEventListener('storage',event=>{
+  if(event.key===soundPreference||event.key===null)completionSound.checked=event.newValue!=='false';
+});
+$('completion-sound-test').onclick=()=>playCompletionChime(true);
 let completionAudioContext=null;
 function unlockCompletionAudio(){
   const AudioContext=window.AudioContext||window.webkitAudioContext;
@@ -41,12 +56,14 @@ function unlockCompletionAudio(){
     if(completionAudioContext.state==='suspended')completionAudioContext.resume().catch(()=>{});
   }catch(_error){/* Completion sound is optional; chat must keep working. */}
 }
-function playCompletionChime(){
+function playCompletionChime(preview=false){
+  if(!preview&&!completionSound.checked)return;
+  const unavailable=()=>{if(preview)$('completion-sound-status').textContent='Audio unavailable in this browser.';};
   unlockCompletionAudio();
   const context=completionAudioContext;
-  if(!context)return;
+  if(!context)return unavailable();
   const ring=()=>{
-    if(context.state!=='running')return;
+    if(context.state!=='running')return unavailable();
     const start=context.currentTime+0.015;
     const tone=(frequency,offset,duration,volume,type='sine')=>{
       const oscillator=context.createOscillator(),gain=context.createGain();
@@ -63,7 +80,7 @@ function playCompletionChime(){
     tone(880,0.16,0.30,0.04);
     tone(1760,0.16,0.18,0.008);
   };
-  if(context.state==='running')ring();else context.resume().then(ring).catch(()=>{});
+  if(context.state==='running')ring();else context.resume().then(ring).catch(unavailable);
 }
 document.addEventListener('pointerdown',unlockCompletionAudio,{passive:true});
 document.addEventListener('keydown',unlockCompletionAudio,{passive:true});
@@ -3212,7 +3229,7 @@ async function generateTurn(options) {
         if(typeof ev.data.answer==='string')updateMessages(()=>{ensureAnswer().textContent=ev.data.answer;});
         if(ev.data.stop_reason==='selection_required')selectionOptionsToShow=ev.data.selection_options;
         if(ev.data.success===false)message('tool',`${ev.data.message||'The attempt did not finish.'} Retry is available.${diagnosticReference(ev.data.diagnostic_id)}`,'Attempt did not finish');
-        else if(!completionChimed){completionChimed=true;playCompletionChime();}
+        else if(completedSuccessfully&&!completionChimed){completionChimed=true;playCompletionChime();}
       }
       else if(ev.type==='cancelled')message('tool',ev.data.message,'Stopped');
       else if(ev.type==='error')throw new Error(ev.data.message+diagnosticReference(ev.data.diagnostic_id));
@@ -3345,7 +3362,7 @@ function renderProcessors(processors){
 }
 let processorTimer;
 async function pollProcessors(){
-  if(!processorDialog.open||watchDialog.open||document.hidden)return;
+  if(!processorDialog.open||notificationsDialog.open||document.hidden)return;
   try{renderProcessors((await api('/api/inference/availability')).processors);}
   catch(_err){systemText('processor-live','Processor status unavailable');}
 }
@@ -3652,7 +3669,7 @@ $('telegram-remove').onclick=()=>{
 // Camera and watch management. All credentials stay write-only in the browser.
 const cameraDialog = $('cameras-dialog');
 const watchDialog = $('watches-dialog');
-let cameraRecords = [], watchRecords = [], cameraTargets = {}, editingCamera = '', editingWatch = '', inspectedCamera = '';
+let cameraRecords = [], watchRecords = [], editingCamera = '', editingWatch = '', inspectedCamera = '';
 let cameraHistoryTimer = null, cameraHistoryRequest=0;
 let cameraEvents=[], selectingCameraEvents=false, selectedCameraEvents=new Set(), deletingCameraEvents=false;
 const cameraThumbnailCache=new Map();
@@ -3718,7 +3735,7 @@ async function refreshSavedPrompts(){
   $('camera-prompts-status').textContent=cameraPrompts.length?`${cameraPrompts.length} saved prompt${cameraPrompts.length===1?'':'s'}`:'No saved prompts yet.';
   $('camera-prompts-list').replaceChildren(...cameraPrompts.map(prompt=>{
     const buttons=[];
-    if(!$('camera-form').hidden)buttons.push(deviceButton('Use prompt',()=>{useCameraPrompt(prompt);cameraPromptsDialog.close();}));
+    if(!$('camera-form').hidden||rulesDialog.open)buttons.push(deviceButton('Use prompt',()=>{useCameraPrompt(prompt);cameraPromptsDialog.close();}));
     buttons.push(deviceButton('Edit / rename',()=>editSavedPrompt(prompt)),deviceButton('Delete',()=>promptAction(async()=>{
       if(!confirm(`Delete saved prompt ${prompt.name}?`))return;
       await deviceRequest(`/api/camera-prompts/${prompt.id}`,'DELETE');
@@ -3751,7 +3768,7 @@ $('camera-prompt-form').onsubmit=event=>{
   });
 };
 async function refreshCameras() {
-  const data=await api('/api/cameras'); cameraRecords=data.cameras; cameraTargets=data.targets;
+  const data=await api('/api/cameras'); cameraRecords=data.cameras;
   $('cameras-status').textContent=data.generating?'Camera analysis is running.':`${cameraRecords.length} camera${cameraRecords.length===1?'':'s'}`;
   $('camera-list').replaceChildren(...cameraRecords.map(camera=>{
     const row=deviceRow(camera.name,
@@ -3884,43 +3901,195 @@ $('camera-rule-add').onclick=()=>{
 $('camera-rule-remove').onclick=()=>{
   if(cameraRuleDrafts.length<=1)return;cameraRuleDrafts.splice(editingRuleIndex,1);showRuleDraft(Math.min(editingRuleIndex,cameraRuleDrafts.length-1));
 };
-function renderCameraRecipients(destinations){
-  const targets=$('camera-recipients');targets.replaceChildren();
-  const appendGroup=(heading,choices,emptyMessage)=>{
-    const group=document.createElement('div');group.className='camera-recipient-group';
-    const title=document.createElement('strong');title.textContent=heading;group.append(title);
-    if(emptyMessage){
-      const note=document.createElement('small');note.textContent=emptyMessage;group.append(note);
-    }
-    for(const target of choices){
-      const label=document.createElement('label'),input=document.createElement('input');
-      input.type='checkbox';input.dataset.channel=target.channel;input.dataset.recipient=target.recipient;
-      input.checked=destinations.some(item=>item.channel===target.channel&&item.recipient===target.recipient);
-      label.append(input,document.createTextNode(target.label));group.append(label);
-    }
-    targets.append(group);
-  };
-  const telegram=(cameraTargets.telegram||[]).map(id=>{
-    const contact=(cameraTargets.telegram_contacts||[]).find(item=>item.id===id);
-    const name=[contact?.name,contact?.username?`@${contact.username}`:''].filter(Boolean).join(' · ');
-    return {channel:'telegram',recipient:id,label:`${name?name+' · ':''}${id}`};
+// Keep drafts scoped to this visit. Opening a device dialog or editing a rule
+// must not commit or discard a different camera's recipient choices.
+const notificationsDialog=$('notifications-dialog'), rulesDialog=$('notification-rules');
+const recipientDrafts=new Map(), ruleDrafts=new Map();
+let notificationRequest=0;
+const countLabel=(n,label,plural=label+'s')=>n+' '+(n===1?label:plural);
+function cameraRecipientSummary(camera){
+  const counts={telegram:0,watch:0,pager:0};
+  for(const item of camera.destinations||[])counts[item.channel]++;
+  const summary=[
+    counts.telegram&&counts.telegram+' Telegram',
+    counts.watch&&countLabel(counts.watch,'watch','watches'),
+    counts.pager&&countLabel(counts.pager,'pager')
+  ].filter(Boolean).join(' · ');
+  $('camera-recipient-summary').textContent=camera.id?(summary||'No recipients selected.'):'Save the camera first to choose recipients.';
+  $('camera-notifications').disabled=!camera.id;
+}
+function recipientGroups(targets,watches,pagers){
+  const contacts=new Map(targets.telegram_contacts?.map(contact=>[contact.id,contact]));
+  const telegram=targets.telegram.map(id=>{
+    const contact=contacts.get(id);
+    const name=[contact?.name,contact?.username?'@'+contact.username:'',id].filter(Boolean).join(' · ');
+    return {id,label:name+(contact?.known===false?' · No private chat yet':'')};
   });
-  appendGroup('Telegram bot',telegram,!cameraTargets.telegram_enabled?
-    'Enable the bot in Telegram settings to deliver alerts.':
-    telegram.length?'Select the specific users who should receive camera alerts.':
-      'Users must first message the bot in a private chat. Refresh recipients afterwards.');
-  appendGroup('Smart watches',(cameraTargets.watches||[]).map(watch=>({
-    channel:'watch',recipient:watch.id,label:watch.name})),
-    cameraTargets.watches?.length?'':'Add a watch in More → Settings → Smart watches to receive alerts.');
+  return [
+    {channel:'telegram',title:'Telegram',choices:telegram,
+      note:!targets.telegram_enabled?'Bot disabled. Enable it to deliver alerts.':
+        telegram.length?'':'Ask a contact to message the bot privately, then refresh.'},
+    {channel:'watch',title:'Smart watches',choices:targets.watches.map(watch=>({
+      id:watch.id,label:watch.name+(watches?.find(item=>item.id===watch.id)?.connected===false?' · Disconnected':'')
+    })),note:targets.watches.length?'':'Add a smart watch to receive alerts.'},
+    {channel:'pager',title:'Pagers',locked:!pagers,choices:targets.pagers.map(pager=>({
+      id:pager.id,label:pager.name+(pager.enabled?'':' · Disabled')
+    })),note:'Public radio broadcasts the camera name. '+(!pagers?'Manage pagers on localhost.':
+      !pagers.transmitter?.enabled?'Transmitter disabled.':!targets.pagers.length?'Add a pager to receive alerts.':'')}
+  ];
 }
-function selectedCameraRecipients(){
-  return Array.from($('camera-recipients').querySelectorAll('input:checked'),input=>({
-    channel:input.dataset.channel,recipient:input.dataset.channel==='telegram'?Number(input.dataset.recipient):input.dataset.recipient}));
+function cameraAlertRow(camera,groups,open){
+  const row=document.createElement('details'),summary=document.createElement('summary'),detail=document.createElement('small');
+  row.className='device-row';row.dataset.camera=camera.id;row.open=open;
+  summary.append(camera.name,detail);
+  const fields=document.createElement('fieldset'),status=document.createElement('small');
+  fields.className='device-recipients';status.setAttribute('role','status');
+  const selected=[...(recipientDrafts.get(camera.id)||camera.destinations||[])];
+  function updateSummary(){
+    const active=cameraRules(camera).filter(rule=>rule.enabled).length;
+    detail.textContent=[countLabel(active,'enabled rule'),countLabel(selected.length,'recipient'),
+      camera.enabled?'':'Monitoring off',recipientDrafts.has(camera.id)?'Unsaved recipients':'',
+      ruleDrafts.has(camera.id)?'Unsaved rules':''].filter(Boolean).join(' · ');
+  }
+  updateSummary();
+  for(const {channel,title,choices,note,locked} of groups){
+    const group=document.createElement('div'),heading=document.createElement('strong');
+    group.className='camera-recipient-group';heading.textContent=title;group.append(heading);
+    if(note){
+      const hint=document.createElement('small');hint.textContent=note;group.append(hint);
+    }
+    const missing=selected.filter(item=>item.channel===channel&&!choices.some(choice=>choice.id===item.recipient));
+    if(missing.length){
+      const hint=document.createElement('small');
+      hint.textContent='Deselect unavailable recipients before saving.';group.append(hint);
+    }
+    const unavailable=missing.map(({recipient})=>({id:recipient,label:recipient+' · Unavailable',unavailable:true}));
+    for(const choice of [...choices,...unavailable]){
+      const label=document.createElement('label'),input=document.createElement('input'),text=document.createElement('span');
+      const matches=item=>item.channel===channel&&item.recipient===choice.id;
+      input.type='checkbox';input.checked=selected.some(matches);input.disabled=!!locked;
+      text.textContent=choice.label;
+      input.onchange=()=>{
+        if(input.checked)selected.push({channel,recipient:choice.id});
+        else selected.splice(selected.findIndex(matches),1);
+        if(choice.unavailable)input.disabled=true;
+        const changed=selected.length!==camera.destinations.length||selected.some(item=>
+          !camera.destinations.some(saved=>saved.channel===item.channel&&saved.recipient===item.recipient));
+        if(changed)recipientDrafts.set(camera.id,selected);
+        else recipientDrafts.delete(camera.id);
+        status.textContent='';updateSummary();
+      };
+      label.append(input,text);group.append(label);
+    }
+    fields.append(group);
+  }
+  const actions=document.createElement('div');actions.className='device-actions';
+  const edit=deviceButton('Edit notification rules',()=>{
+    if(cameraDialog.open){
+      notificationsDialog.close();
+      $('camera-rule-select').focus();
+    }else openNotificationRules(camera,updateSummary);
+  });
+  const save=deviceButton('Save recipients',async()=>{
+    fields.disabled=edit.disabled=true;status.textContent='Saving…';
+    try{
+      const saved=await deviceRequest('/api/cameras/'+camera.id,'PUT',{destinations:selected});
+      Object.assign(camera,saved);recipientDrafts.delete(camera.id);updateSummary();
+      if(editingCamera===camera.id)cameraRecipientSummary(saved);
+      status.textContent='Recipients saved.';
+    }catch(error){status.textContent=error.message;}
+    finally{fields.disabled=edit.disabled=false;}
+  },'primary');
+  actions.append(edit,save);row.append(summary,fields,actions,status);
+  return row;
 }
-$('camera-recipients-refresh').onclick=()=>cameraAction(async()=>{
-  const selected=selectedCameraRecipients(),data=await api('/api/cameras');
-  cameraTargets=data.targets;renderCameraRecipients(selected);
+async function refreshNotifications(focusCamera=''){
+  const request=++notificationRequest;
+  const list=$('notification-cameras');
+  const expanded=new Set(Array.from(list.querySelectorAll('details[open]'),row=>row.dataset.camera));
+  list.textContent='Loading cameras…';
+  $('notification-telegram').textContent=$('notification-watches').textContent=$('notification-pagers').textContent='Loading…';
+  const [data,watches,pagers]=await Promise.all([
+    api('/api/cameras').catch(error=>({error:error.message})),
+    api('/api/watches').then(data=>data.watches).catch(()=>null),
+    api('/api/pagers').catch(()=>null)
+  ]);
+  if(request!==notificationRequest||!notificationsDialog.open)return;
+  $('notification-watches').textContent=watches?
+    watches.length+' saved · '+watches.filter(w=>w.completion_alerts).length+' with completion alerts':'Status unavailable';
+  $('notification-pagers').textContent=pagers?
+    pagers.pagers.filter(p=>p.enabled).length+' enabled · '+pagers.pagers.filter(p=>p.enabled&&p.completion_alerts).length+' with completion alerts'+
+      (pagers.transmitter?.enabled?'':' · Transmitter off'):'Manage on localhost';
+  if(data.error){list.textContent=data.error;$('notification-telegram').textContent='Status unavailable';return;}
+  const {targets,cameras}=data;
+  $('notification-telegram').textContent=(targets.telegram_enabled?'Bot enabled':'Bot disabled')+' · '+countLabel(targets.telegram.length,'eligible contact');
+  const groups=recipientGroups(targets,watches,pagers);
+  const visible=cameraDialog.open?cameras.filter(camera=>camera.id===editingCamera):cameras;
+  list.replaceChildren(...visible.map(camera=>cameraAlertRow(camera,groups,expanded.has(camera.id)||focusCamera===camera.id)));
+  if(!visible.length)list.textContent=cameraDialog.open?'Camera unavailable.':'Add a camera under More → Cameras.';
+  if(cameraDialog.open&&visible.length)cameraRecipientSummary(visible[0]);
+  if(focusCamera)list.scrollIntoView({block:'start'});
+}
+function openNotifications(cameraId=''){
+  $('notifications-close').textContent=cameraId?'Back to camera':'Back to Settings';
+  $('notification-cameras').replaceChildren();
+  notificationsDialog.showModal();notificationsDialog.scrollTop=0;
+  refreshNotifications(cameraId);
+}
+$('notifications-button').onclick=()=>openNotifications();
+$('camera-notifications').onclick=()=>openNotifications(editingCamera);
+$('notifications-close').onclick=()=>notificationsDialog.close();
+$('notifications-refresh').onclick=()=>refreshNotifications();
+$('notification-bot').onclick=()=>$('telegram-button').click();
+for(const dialog of [watchDialog,$('pagers-dialog'),telegramDialog]){
+  dialog.addEventListener('close',()=>{if(notificationsDialog.open)refreshNotifications();});
+}
+notificationsDialog.addEventListener('close',()=>{
+  ruleDrafts.clear();
+  if(cameraDialog.open)cameraAction(refreshCameras);
+  else recipientDrafts.clear();
 });
+cameraDialog.addEventListener('close',()=>recipientDrafts.clear());
+
+// Reuse the camera editor's controls and validation. When the camera form is
+// already open we return to it instead, leaving even write-only fields intact.
+function openNotificationRules(camera,updateSummary){
+  const editor=document.querySelector('.camera-rule-editor'),form=$('notification-rules-form');
+  const draft=ruleDrafts.get(camera.id),status=$('notification-rules-status');
+  $('notification-rules-title').textContent=camera.name;
+  const fields=$('notification-rule-fields'),home=editor.parentElement,next=editor.nextSibling;
+  fields.append(editor);
+  cameraRuleDrafts=draft?.rules||cameraRules(camera).map(rule=>({...rule}));
+  showRuleDraft(draft?.index||0);
+  status.textContent='';
+  rulesDialog.showModal();rulesDialog.scrollTop=0;
+  loadCameraPrompts().catch(error=>{status.textContent=error.message;});
+  let saved=false;
+  rulesDialog.onclose=()=>{
+    home.insertBefore(editor,next);
+    ruleDrafts.delete(camera.id);
+    if(!saved){
+      saveRuleDraft();
+      if(JSON.stringify(cameraRuleDrafts)!==JSON.stringify(cameraRules(camera))){
+        ruleDrafts.set(camera.id,{rules:cameraRuleDrafts,index:editingRuleIndex});
+      }
+    }
+    updateSummary();
+  };
+  form.onsubmit=async function submitRules(event){
+    event.preventDefault();saveRuleDraft();
+    const button=form.querySelector('button[type=submit]');
+    button.disabled=fields.disabled=true;status.textContent='Saving…';
+    try{
+      const result=await deviceRequest('/api/cameras/'+camera.id,'PUT',{rules:cameraRuleDrafts});
+      Object.assign(camera,result);saved=true;
+      if(rulesDialog.open&&form.onsubmit===submitRules)rulesDialog.close();
+      else {ruleDrafts.delete(camera.id);updateSummary();}
+    }catch(error){status.textContent=error.message;}
+    finally{button.disabled=fields.disabled=false;}
+  };
+}
+$('notification-rules-back').onclick=()=>rulesDialog.close();
 async function editCamera(camera={}) {
   pushDialogBack(cameraDialog,()=>{
     $('camera-form').hidden=true;$('camera-inspect').hidden=true;editingCamera='';inspectedCamera='';
@@ -3937,6 +4106,7 @@ async function editCamera(camera={}) {
   $('camera-motion-ignore-timestamp').checked=camera.motion_ignore_timestamp??true;
   $('camera-model').replaceChildren(new Option('Choose a vision model',''));
   cameraRuleDrafts=cameraRules(camera).map(rule=>({...rule,conditions:(rule.conditions||[]).map(condition=>({...condition}))}));showRuleDraft(0);
+  cameraRecipientSummary(camera);
   await loadCameraPrompts();
   const names=Array.from($('model').options, option=>option.value).filter(Boolean);
   const vision=await Promise.all(names.map(async name=>{
@@ -3945,7 +4115,6 @@ async function editCamera(camera={}) {
   const models=vision.filter(Boolean);if(camera.model&&!models.includes(camera.model))models.push(camera.model);
   $('camera-model').append(...models.map(name=>new Option(name,name)));$('camera-model').value=camera.model||'';
   $('camera-zones').replaceChildren();(camera.zones||[]).forEach(addCameraZone);
-  renderCameraRecipients(camera.destinations||[]);
   $('camera-form').scrollIntoView({block:'nearest'});
 }
 $('camera-type').onchange=()=>{const rtsp=$('camera-type').value==='rtsp';$('camera-path-field').hidden=!rtsp;$('camera-port').value=rtsp?554:8000;};
@@ -3961,7 +4130,6 @@ $('camera-form').onsubmit=event=>{
     body.motion_sensitivity=Number($('camera-motion-sensitivity').value);
     body.motion_ignore_timestamp=$('camera-motion-ignore-timestamp').checked;
     body.zones=Array.from($('camera-zones').children,row=>{const values=Array.from(row.querySelectorAll('input'),input=>input.value);return {name:values[0],rect:values.slice(1).map(Number)};});
-    body.destinations=selectedCameraRecipients();
     const saved=await deviceRequest(editingCamera?`/api/cameras/${editingCamera}`:'/api/cameras',editingCamera?'PUT':'POST',body);
     $('camera-password').value='';editingCamera='';await refreshCameras();await inspectCamera(saved.id);
   });
@@ -4474,3 +4642,166 @@ $('watch-form').onsubmit=event=>{event.preventDefault();watchAction(async()=>{
 });};
 $('watches-button').onclick=()=>{watchDialog.showModal();watchAction(refreshWatches);};
 $('watches-close').onclick=()=>watchDialog.close();watchDialog.addEventListener('close',()=>{$('watch-form').hidden=true;$('watch-key').value='';editingWatch='';});
+
+// POCSAG management stays local. Never submit a test from a form's Enter key.
+{
+  const dialog=$('pagers-dialog'), root='/api/pagers', txPath=root+'/transmitter';
+  const status=text=>{$('pagers-status').textContent=text;};
+  let saved, hostKey, editingId, timer;
+  const mhz=hz=>hz/1e6+' MHz';
+  function action(button,run){
+    return async event=>{
+      event?.preventDefault();
+      button.disabled=true;
+      status('');
+      try{await run();}catch(error){status(error.message);}
+      finally{button.disabled=false;}
+    };
+  }
+  function connection(info){
+    const parts=[info.connected?'Connected':info.error?'Disconnected':'Not checked'];
+    if(info.modem)parts.push(info.modem);
+    if(info.pocsag!=null)parts.push('POCSAG '+(info.pocsag?'available':'unavailable'));
+    if(info.frequency_hz)parts.push(mhz(info.frequency_hz));
+    if(info.error)parts.push(info.error);
+    $('tx-connection').textContent=parts.join(' · ');
+  }
+  function showKey(key){
+    $('tx-generate').hidden=!!key;
+    $('tx-public').hidden=!key;
+    $('tx-public').value=key;
+  }
+  function pin(key,hash){
+    hostKey=key||'';
+    $('tx-pin').textContent=key?'Host fingerprint · '+hash:'Host key unverified. Transmission blocked.';
+  }
+  function editTransmitter(){
+    const tx=saved.transmitter||{port:22};
+    for(const key of ['name','host','port','username','callsign'])$('tx-'+key).value=tx[key]??'';
+    $('tx-frequency').value=tx.frequency_hz?tx.frequency_hz/1e6:'';
+    pin(tx.host_key,saved.fingerprint);
+    $('tx-form').hidden=false;
+  }
+  function showCompletionOptions(){
+    $('pager-completion-options').hidden=!$('pager-completion').checked;
+    $('pager-completion-note').textContent=$('pager-completion-mode').value==='reply'
+      ?'Public radio · Anyone in range can read web and Telegram replies and the last dialogue answer. Long replies end in ... within 160 ASCII characters including the callsign.'
+      :'Sends a short status such as OLLAMA REPLY READY. Reply text stays off the air.';
+  }
+  $('pager-completion').onchange=showCompletionOptions;
+  $('pager-completion-mode').onchange=showCompletionOptions;
+  function editPager(pager={}){
+    editingId=pager.id;
+    $('pager-heading').textContent=editingId?'Edit pager':'New pager';
+    $('pager-form').hidden=false;
+    $('pager-name').value=pager.name||'';
+    $('pager-ric').value=pager.ric||'';
+    $('pager-enabled').checked=pager.enabled??true;
+    $('pager-completion').checked=!!pager.completion_alerts;
+    $('pager-completion-mode').value=pager.completion_mode||'notice';
+    showCompletionOptions();
+    $('pager-name').focus();
+  }
+  function receiptText(result){
+    return result?'Last page · '+result.status+(result.error?' · '+result.error:''):'';
+  }
+  function renderPager(pager){
+    const path=root+'/'+pager.id,tx=saved.transmitter;
+    const receipt=document.createElement('small');
+    receipt.textContent=receiptText(saved.deliveries.find(item=>item.recipient===pager.id));
+    const row=deviceRow(pager.name,'RIC '+pager.ric+' · Alphanumeric · '+(pager.enabled?'Enabled':'Disabled')+
+      (pager.completion_alerts?(pager.completion_mode==='reply'?' · Reply text':' · Notification only'):''),[
+      deviceButton('Edit',()=>editPager(pager)),
+      deviceButton(pager.enabled?'Disable':'Enable',()=>change(path,'PUT',{enabled:!pager.enabled})),
+      deviceButton('Delete',async()=>{
+        if(confirm('Delete '+pager.name+' and remove it from camera destinations?'))await change(path,'DELETE');
+      },'danger')]);
+    const label=document.createElement('label'),message=document.createElement('input');
+    message.value='OLLAMA TEST';message.maxLength=160;
+    label.append('Test message',message);
+    const send=deviceButton('Send test page',async()=>{
+      if(!message.value.trim()){status('Enter a test message.');return;}
+      if(!confirm('Transmit publicly on '+mhz(tx.frequency_hz)+' to '+pager.name+' (RIC '+pager.ric+')?\n'+
+          tx.callsign+' '+message.value+'\nASCII, shortened to 160 characters.'))return;
+      try{
+        const result=await deviceRequest(path+'/test','POST',{confirm:true,message:message.value,ric:pager.ric});
+        receipt.textContent=receiptText(result);
+        const poll=async()=>{
+          if(!dialog.open||!row.isConnected)return;
+          try{
+            const data=await api(root),delivery=data.deliveries.find(item=>item.id===result.ticket);
+            receipt.textContent=receiptText(delivery)||'Result unavailable. Check the receiver.';
+            connection(data.connection);
+            if(delivery?.status==='queued')timer=setTimeout(poll,1200);
+          }catch(error){status(error.message);}
+        };
+        timer=setTimeout(poll,800);
+      }catch(error){receipt.textContent=error.message;}
+    });
+    send.disabled=!pager.enabled||!tx?.enabled||!tx.host_key||!saved.public_key;
+    const controls=document.createElement('div');controls.className='device-actions';controls.append(send,receipt);
+    row.append(label,controls);
+    return row;
+  }
+  async function refresh(){
+    saved=await api(root);
+    const tx=saved.transmitter;
+    $('pager-controls').hidden=false;
+    $('tx-title').textContent=tx?tx.name+' · '+(tx.enabled?'Enabled':'Disabled'):'Set up a transmitter';
+    $('tx-details').textContent=tx?[tx.callsign,tx.host,mhz(tx.frequency_hz),'SSH · Local RF via MMDVM-Host',
+      tx.host_key?'Host pinned':'Host verification required'].join(' · '):'';
+    $('tx-toggle').hidden=$('tx-check').hidden=!tx;
+    $('tx-toggle').textContent=tx?.enabled?'Disable':'Enable';
+    $('tx-form').hidden=true;
+    if(!tx)editTransmitter();
+    connection(saved.connection);showKey(saved.public_key);
+    $('pager-list').replaceChildren(...saved.pagers.map(renderPager));
+    if(!saved.pagers.length)$('pager-list').textContent='No receivers yet.';
+  }
+  async function change(path,method,body){
+    try{
+      await deviceRequest(path,method,body);
+      $('pager-form').hidden=true;
+      await refresh();status(method==='DELETE'?'Pager deleted.':'Saved.');
+    }catch(error){status(error.message);}
+  }
+  $('pagers-button').onclick=action($('pagers-button'),async()=>{
+    $('pager-controls').hidden=true;
+    $('pager-form').hidden=true;
+    dialog.showModal();status('Loading…');await refresh();status('');
+  });
+  $('pagers-close').onclick=()=>dialog.close();
+  dialog.onclose=()=>clearTimeout(timer);
+  $('tx-edit').onclick=editTransmitter;
+  $('tx-cancel').onclick=()=>{$('tx-form').hidden=true;};
+  $('tx-toggle').onclick=action($('tx-toggle'),()=>change(txPath,'PUT',{enabled:!saved.transmitter.enabled}));
+  $('tx-check').onclick=action($('tx-check'),async()=>{
+    status('Checking saved settings without transmitting…');
+    connection(await deviceRequest(txPath+'/check','POST'));status('');
+  });
+  $('tx-host').oninput=$('tx-port').oninput=()=>pin('');
+  $('tx-scan').onclick=action($('tx-scan'),async()=>{
+    const host=$('tx-host').value.trim(),port=Number($('tx-port').value);
+    const found=await deviceRequest(txPath+'/scan','POST',{host,port});
+    if(host!==$('tx-host').value.trim()||port!==Number($('tx-port').value))return;
+    if(confirm('Compare this fingerprint with the Pi console or another trusted source.\n'+found.fingerprint+
+        '\nDoes it match '+host+'? Save the transmitter to pin it.'))pin(found.host_key,found.fingerprint);
+  });
+  $('tx-generate').onclick=action($('tx-generate'),async()=>{
+    saved.public_key=(await deviceRequest(txPath+'/key','POST')).public_key;
+    showKey(saved.public_key);
+    if(saved.pagers.length)$('pager-list').replaceChildren(...saved.pagers.map(renderPager));
+  });
+  $('tx-form').onsubmit=action($('tx-form').querySelector('[type=submit]'),()=>change(txPath,'PUT',{
+    name:$('tx-name').value,host:$('tx-host').value.trim(),port:Number($('tx-port').value),
+    username:$('tx-username').value,callsign:$('tx-callsign').value,host_key:hostKey,
+    frequency_hz:Math.round(Number($('tx-frequency').value)*1e6),enabled:saved.transmitter?.enabled??false
+  }));
+  $('pager-add').onclick=()=>editPager();
+  $('pager-cancel').onclick=()=>{$('pager-form').hidden=true;};
+  $('pager-form').onsubmit=action($('pager-form').querySelector('[type=submit]'),()=>change(
+    editingId?root+'/'+editingId:root,editingId?'PUT':'POST',{
+      name:$('pager-name').value,ric:Number($('pager-ric').value),enabled:$('pager-enabled').checked,
+      completion_alerts:$('pager-completion').checked,completion_mode:$('pager-completion-mode').value
+    }));
+}

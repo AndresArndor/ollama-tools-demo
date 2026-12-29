@@ -422,11 +422,13 @@ class WebApiTests(unittest.TestCase):
             callback("metrics", details.copy())
             return "four"
 
-        with patch.object(web_app.main, "run", side_effect=fake_run):
+        with patch.object(web_app.main, "run", side_effect=fake_run), \
+             patch.object(self.app.extensions['pager_notifications'], 'completion') as complete:
             response = self.client.post("/api/chats/stream-test/messages", headers=self.headers,
                                         json={"message": "2+2", "think": True})
             events = [json.loads(line) for line in response.get_data(as_text=True).splitlines()]
         self.assertEqual(response.status_code, 200)
+        complete.assert_called_once_with('web', 'four')
         self.assertIn("thinking", [event["type"] for event in events])
         self.assertIn("done", [event["type"] for event in events])
         stored = chat_store.load_chat("stream-test", "unused")

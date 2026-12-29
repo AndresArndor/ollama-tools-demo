@@ -261,6 +261,8 @@ class TelegramBot:
                                            *(known if settings['allow_all'] else [])]))
             contacts = []
             for identifier in eligible:
+                if not self.allowed(settings, identifier):
+                    continue
                 row = known.get(identifier)
                 contacts.append({'id': identifier, 'name': (row['name'] or '') if row else '',
                                  'username': (row['username'] or '') if row else '',
@@ -684,7 +686,7 @@ class TelegramBot:
             db.execute("UPDATE inbox SET state='reply', reply=?, text='', arrived=?, media=NULL, reply_context=NULL WHERE id=?",
                        (reply, time.time(), item['id']))
         if success and self.on_generated:
-            self.on_generated()
+            self.on_generated(reply)
         if reset:
             log_telegram('conversation_reset', update_id=item['id'])
         elif requested_mode is not None:

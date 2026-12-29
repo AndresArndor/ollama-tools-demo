@@ -651,8 +651,28 @@ dialog::backdrop {background:rgba(0,0,0,.5);}
 }
 
 /* Settings */
-#watches-button { width:100%; text-align:left; }
-.processor-heading, #processor-dialog .processor-toggle { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+#notifications-button { width:100%; text-align:left; }
+#notifications-dialog, #notification-rules { overflow-wrap:anywhere; max-width:calc(100vw - 24px); }
+#notifications-dialog .device-grid button { display:grid; text-align:left; gap:4px; align-content:start; }
+#notifications-dialog .processor-heading, #notification-rules .processor-heading { flex-wrap:wrap; }
+#notifications-dialog > :first-child, #notification-rules > :first-child {
+  position:sticky; top:-20px; z-index:1; background:var(--panel); padding:10px 0; margin-top:-10px;
+}
+#notification-cameras { scroll-margin-top:80px; }
+@media(max-width:500px) {
+  #notifications-dialog, #notification-rules { padding:12px; }
+  #notifications-dialog > :first-child, #notification-rules > :first-child { top:-12px; gap:6px; }
+  #notifications-dialog h2, #notification-rules h2 { font-size:1.12rem; }
+  #notifications-close, #notification-rules-back { padding:.6rem; font-size:.9rem; }
+}
+#notifications-dialog h3 { margin:0; }
+#notifications-dialog summary { cursor:pointer; font-weight:600; }
+#notifications-dialog summary small { display:block; font-weight:400; margin-left:1.2em; }
+#notifications-dialog details > * + * { margin-top:12px; }
+#notifications-dialog .device-recipients label { min-height:32px; cursor:pointer; }
+#notifications-dialog input[type=checkbox]:disabled + span { color:var(--muted); }
+#notifications-dialog .device-row, #notification-rules .camera-rule-editor { min-width:0; }
+.processor-heading, .device-dialog .processor-toggle { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .processor-toggle input { appearance:none; width:42px; height:24px; border-radius:20px; padding:3px; background:#555c68; flex:none; cursor:pointer; }
 .processor-toggle input::before { content:""; display:block; width:18px; height:18px; border-radius:50%; background:white; }
 .processor-toggle input:checked { background:#315fba; }
@@ -682,3 +702,14 @@ dialog::backdrop {background:rgba(0,0,0,.5);}
 .remote-output .stdout::before,.remote-output .stderr::before { display:block; content:'stdout'; color:var(--muted); }
 .remote-output .stderr::before { content:'stderr'; color:var(--danger); }
 .remote-output pre:empty { display:none; }
+
+#pagers-dialog { overflow-wrap: anywhere; max-width: calc(100vw - 24px); }
+#pager-controls, .pager-fields { display: grid; gap: 12px; }
+#pager-controls[hidden] { display: none; }
+#pager-controls :is(.device-row, label, form, details) { min-width: 0; }
+#pagers-status:not(:empty) { position: sticky; top: 0; background: var(--panel); padding: 8px 0; }
+#tx-keys summary { cursor: pointer; }
+#tx-keys > * + * { margin-top: 8px; }
+#tx-public { resize: vertical; font-family: monospace; }
+.pager-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); }
+#pager-controls small { color: var(--muted); }

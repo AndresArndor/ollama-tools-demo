@@ -1,4 +1,4 @@
-"""Persistent camera and watch settings, and bounded camera event history."""
+"""Persistent device settings, and bounded camera event history."""
 import json
 import os
 import re
@@ -36,6 +36,8 @@ class DeviceRegistry:
                 db.executescript('''CREATE TABLE IF NOT EXISTS devices (
                     id TEXT PRIMARY KEY, kind TEXT NOT NULL, settings TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT);
+                    CREATE TABLE IF NOT EXISTS pager_results (
+                    id TEXT PRIMARY KEY, recipient TEXT NOT NULL, status TEXT NOT NULL, error TEXT);
                     CREATE TABLE IF NOT EXISTS camera_events (
                     id INTEGER PRIMARY KEY, camera TEXT NOT NULL, created REAL NOT NULL,
                     result TEXT NOT NULL, image BLOB, video BLOB);''')
@@ -82,6 +84,19 @@ class DeviceRegistry:
                     raise KeyError(identifier)
                 if expected is not None and self.decode(row) != expected:
                     raise DeviceSettingsChanged('Device settings changed. Refresh and try again.')
+            if kind == 'pager':
+                if db.execute("SELECT 1 FROM devices WHERE kind='pager' AND id!=? AND json_extract(settings,'$.ric')=?",
+                              (identifier or '', settings['ric'])).fetchone():
+                    raise ValueError('This RIC is already registered.')
+            if kind == 'transmitter' and not identifier:
+                existing = db.execute("SELECT id FROM devices WHERE kind='transmitter'").fetchone()
+                if existing:
+                    identifier = existing['id']
+            if kind == 'camera':
+                for target in settings.get('destinations', []):
+                    if target['channel'] == 'pager' and not db.execute(
+                            "SELECT 1 FROM devices WHERE kind='pager' AND id=?", (target['recipient'],)).fetchone():
+                        raise DeviceSettingsChanged('Pager removed. Refresh and try again.')
             if kind == 'watch':
                 db.execute("INSERT OR IGNORE INTO metadata VALUES ('watch_migrated', '1')")
             if kind == 'watch' and settings.get('default'):
@@ -97,14 +112,58 @@ class DeviceRegistry:
     def delete(self, kind, identifier):
         with self.database() as db:
             removed = db.execute('DELETE FROM devices WHERE kind=? AND id=?', (kind, identifier)).rowcount
+            if removed and kind == 'pager':
+                for row in db.execute("SELECT * FROM devices WHERE kind='camera'").fetchall():
+                    settings = json.loads(row['settings'])
+                    destinations = settings.get('destinations', [])
+                    kept = [item for item in destinations if not (
+                        item['channel'] == 'pager' and item['recipient'] == identifier)]
+                    if kept != destinations:
+                        settings['destinations'] = kept
+                        db.execute('UPDATE devices SET settings=? WHERE id=?', (json.dumps(settings), row['id']))
             if removed and kind == 'camera':
                 db.execute('DELETE FROM camera_events WHERE camera=?', (identifier,))
             return bool(removed)
+
+    def provision_pagers(self, transmitter, pager):
+        """Explicit one-time import into an empty pager installation."""
+        with self.database() as db:
+            if not db.execute("INSERT OR IGNORE INTO metadata VALUES ('pager_provisioned','1')").rowcount:
+                return False
+            if db.execute("SELECT 1 FROM devices WHERE kind IN ('pager','transmitter')").fetchone():
+                return False
+            for kind, settings in (('transmitter', transmitter), ('pager', pager)):
+                db.execute('INSERT INTO devices VALUES (?,?,?)', (uuid.uuid4().hex, kind, json.dumps(settings)))
+            return True
+
+    def page_result(self, ticket, recipient, status, error=None):
+        with self.database() as db:
+            db.execute('INSERT INTO pager_results VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE '
+                       'SET status=excluded.status,error=excluded.error', (ticket, recipient, status, error))
+            if status != 'queued':
+                # Keep camera history useful even when a newer page replaces this receipt.
+                for row in db.execute("SELECT id,result FROM camera_events WHERE instr(result,?)", (ticket,)).fetchall():
+                    result = json.loads(row['result'])
+                    for item in result.get('delivery', []):
+                        if item.get('ticket') == ticket:
+                            item['status'] = status
+                    db.execute('UPDATE camera_events SET result=? WHERE id=?', (json.dumps(result), row['id']))
+                db.execute('DELETE FROM pager_results WHERE rowid <= (SELECT max(rowid)-256 FROM pager_results) '
+                           "AND status!='queued'")
+
+    def recent_pages(self):
+        with self.database() as db:
+            return [dict(row) for row in db.execute('SELECT * FROM pager_results ORDER BY rowid DESC LIMIT 256')]
 
     def add_event(self, camera, result, image=None, *, video=None, motion_samples=None):
         with self.database() as db:
             if not db.execute("SELECT 1 FROM devices WHERE kind='camera' AND id=?", (camera,)).fetchone():
                 return None
+            # A quick page can finish while Telegram is still sending the same event.
+            for item in result.get('delivery', []):
+                if item.get('ticket'):
+                    receipt = db.execute('SELECT status FROM pager_results WHERE id=?', (item['ticket'],)).fetchone()
+                    item['status'] = receipt['status'] if receipt else 'unconfirmed'
             db.execute("UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='camera_event_sequence'")
             identifier = int(db.execute("SELECT value FROM metadata WHERE key='camera_event_sequence'").fetchone()[0])
             db.execute('INSERT INTO camera_events(id,camera,created,result,image,video,motion_samples) VALUES (?,?,?,?,?,?,?)',

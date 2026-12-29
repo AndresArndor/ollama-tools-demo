@@ -128,12 +128,12 @@ including today. Chat still gets the report if Bluetooth delivery fails.
 
 ## Cameras and smart watches
 
-Open **Cameras** in the chat sidebar to add a local ONVIF or RTSP camera. Enter
+Open **More → Cameras** in the chat sidebar to add a local ONVIF or RTSP camera. Enter
 its private IPv4 address, port and camera credentials. ONVIF discovers the media
 stream automatically; RTSP accepts the configured stream path. Use the snapshot
 button to check the connection and camera placement. The monitoring toggle on
 each camera card starts or pauses automatic monitoring. Choose an installed vision
-model, prompt, and notification recipients for analysis. **Saved prompts** manages
+model and a prompt for analysis. **Saved prompts** manages
 named reusable prompts. Load a saved prompt into a camera, edit its copy, or save
 the camera text as a new prompt. Editing a saved prompt affects future selections;
 existing cameras keep their configured text. Add up to sixteen named analysis
@@ -183,18 +183,43 @@ rule name, thumbnail, full photograph, saved motion video (when available), resu
 the event history to delete selected events or clear the saved history. New
 monitoring events can continue to appear after history is cleared.
 
-**More → Settings → Smart watches** manages saved Bluetooth watches, their pairing key file paths,
+## Notifications
+
+Open **More → Settings → Notifications** in the sidebar or mobile history drawer.
+
+- **Sound** plays a chime after a successful chat reply. It starts on. The switch
+  is saved separately in each browser or Android WebView. **Test sound** works
+  even when muted and leaves the switch unchanged.
+- **Camera alerts** lists saved cameras. Expand a camera, choose any combination
+  of Telegram contacts, watches and pagers, then select **Save recipients**.
+  You can also open that camera’s list from **Manage notifications** in its editor.
+  Save a new camera before choosing recipients. Pager changes require localhost.
+- **Edit notification rules** opens the camera’s analysis rules, including
+  conditions and cooldowns. Save rule changes and recipient changes separately.
+  Back preserves drafts while moving between the two editors.
+- **Telegram** shows bot availability and the eligible contact count. Use
+  **Configure Telegram bot** or **More → Telegram bot** to manage bot access.
+
+**More → Settings → Notifications → Smart watches** manages saved Bluetooth watches, their pairing key file paths,
 the default watch for chat tools, and reply completion alerts. Existing Bip service
 settings are imported on first use. The original Amazfit Bip is the supported watch
 adapter. The notification dispatcher supports explicitly selected Telegram private-chat
-recipients and saved watches. For a public-access bot, the camera editor lists
-users who have contacted it; for restricted access, it lists allowed users.
+recipients, saved watches and POCSAG pagers. For a public-access bot, **Camera alerts**
+lists users who have contacted it. For restricted access, it lists allowed users.
+Blocked users are excluded.
 Recipients must be selected individually for each camera. Telegram sends a photo
 and caption, or a photo-and-video album for a recorded event. The Bip sends short text.
-Camera and watch settings and camera history are stored locally in
+Camera, watch and pager settings and camera history are stored locally in
 `.telegram/devices.sqlite3` (override with `OLLAMA_DEVICE_DB`). The camera password
 and stream credentials are kept out of settings responses. Device management follows the app’s configured access-token policy, including on
 LAN clients and the Android app. Camera connections keep Tuya pairing intact.
+
+**More → Settings → Notifications → Pagers (POCSAG)** connects one Pi-Star transmitter to multiple
+alphanumeric receivers. Manage pagers on localhost. Each camera can alert several
+pagers with its public name. Each receiver can send a short completion alert
+or the first part of the generated reply. Reply text is opt-in and broadcast
+publicly, including replies to Telegram users.
+Read [Set up local POCSAG paging](POCSAG.md) before enabling radio transmissions.
 
 ## Persistent chats
 

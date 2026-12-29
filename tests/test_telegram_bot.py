@@ -59,6 +59,13 @@ class TelegramBotTests(unittest.TestCase):
                       capabilities=lambda _: {'completion', 'vision', 'audio'})
         return models
 
+    def test_completion_receives_only_successful_generated_answer(self):
+        self.bot.on_generated = Mock()
+        self.generate.side_effect = ['Visible answer', RuntimeError('failed')]
+        self.receive(self.update(10, 1, 'Question'), self.update(11, 1, 'Another'), self.update(12, 1, '/help'))
+        self.drain(3)
+        self.bot.on_generated.assert_called_once_with('Visible answer')
+
     def test_text_reply_supplies_context_without_saved_history(self):
         original = self.update(9, 1, 'Salve! Quid agis?')['message']
         reply = self.update(10, 1, 'Translate this')
@@ -101,6 +108,7 @@ class TelegramBotTests(unittest.TestCase):
                       validate_thinking=web_app.validate_thinking)
         settings = self.bot.settings()
         self.assertFalse(self.bot.allowed(settings, 3))
+        self.assertNotIn(3, [contact['id'] for contact in self.bot.notification_targets()[1]])
         self.assertTrue(self.bot.allowed(settings, 1))
 
     def test_dynamic_routes_media_and_replies_but_shares_text_history(self):

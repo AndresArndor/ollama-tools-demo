@@ -10,6 +10,155 @@ security:
   - EncodedToken: []
   - {}
 paths:
+  /api/pagers:
+    description: Pager management requires a direct localhost connection and the configured app token. Mutations require JSON.
+    get:
+      summary: List receivers, station, public key, last check and recent delivery receipts
+      responses:
+        '200':
+          description: Local settings and status. No private key or message bodies.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transmitter:
+                    description: Null until configured
+                    nullable: true
+                    allOf: [{ $ref: '#/components/schemas/PagerStation' }]
+                  connection: { $ref: '#/components/schemas/PagerCheck' }
+                  public_key: { type: string }
+                  fingerprint: { type: string, nullable: true }
+                  pagers: { type: array, items: { $ref: '#/components/schemas/Pager' } }
+                  deliveries:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, description: Matches the queued ticket }
+                        recipient: { type: string, description: Stable pager ID }
+                        status: { type: string, enum: [queued, accepted, failed, unconfirmed] }
+                        error: { type: string, nullable: true }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      summary: Add a local alphanumeric receiver with a unique RIC
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/Pager' }
+                - { type: object, required: [name, ric] }
+      responses:
+        '201': { $ref: '#/components/responses/SavedPager' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/pagers/transmitter:
+    put:
+      summary: Save or update the single local transmitter
+      description: Supply name, host, username, callsign and frequency_hz on first save. Only pin an independently verified host_key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PagerStation' }
+      responses:
+        '200':
+          description: Saved transmitter
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PagerStation' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/pagers/transmitter/key:
+    post:
+      summary: Generate or retrieve the dedicated public key on localhost
+      requestBody: { $ref: '#/components/requestBodies/PagerAction' }
+      responses:
+        '200':
+          description: OpenSSH Ed25519 public key
+          content:
+            application/json:
+              schema: { type: object, properties: { public_key: { type: string } } }
+        default: { $ref: '#/components/responses/Error' }
+  /api/pagers/transmitter/scan:
+    post:
+      summary: Discover the SSH host identity from localhost without saving or transmitting
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [host]
+              properties:
+                host: { type: string }
+                port: { type: integer, minimum: 1, maximum: 65535, default: 22 }
+      responses:
+        '200':
+          description: Candidate host key and SHA256 fingerprint for independent verification
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  host_key: { type: string }
+                  fingerprint: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+  /api/pagers/transmitter/check:
+    post:
+      summary: Check the saved transmitter from localhost without sending a page
+      requestBody: { $ref: '#/components/requestBodies/PagerAction' }
+      responses:
+        '200':
+          description: Inspect error for a failed preflight, including a frequency mismatch
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PagerCheck' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/pagers/{identifier}:
+    parameters: [{ $ref: '#/components/parameters/PagerId' }]
+    put:
+      summary: Update a receiver on localhost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Pager' }
+      responses:
+        '200': { $ref: '#/components/responses/SavedPager' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Remove a local pager and its saved camera selections
+      requestBody: { $ref: '#/components/requestBodies/PagerAction' }
+      responses:
+        '200': { description: Pager removed }
+        default: { $ref: '#/components/responses/Error' }
+  /api/pagers/{identifier}/test:
+    parameters: [{ $ref: '#/components/parameters/PagerId' }]
+    post:
+      summary: Queue one explicitly confirmed public RF test from localhost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message, confirm]
+              properties:
+                message: { type: string, maxLength: 1000, description: ASCII output capped at 160 characters including callsign }
+                confirm: { type: boolean, enum: [true] }
+                ric: { type: integer, description: If supplied must still match the saved address }
+      responses:
+        '202':
+          description: Poll deliveries in GET /api/pagers by ticket. Acceptance does not establish reception.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [queued] }
+                  ticket: { type: string }
+        default: { $ref: '#/components/responses/Error' }
   /health:
     get:
       summary: Check web and Ollama readiness
@@ -746,10 +895,6 @@ paths:
                         result: {type: string}
         default: {$ref: '#/components/responses/Error'}
   /api/telegram:
-    security:
-      - BearerToken: []
-      - EncodedToken: []
-      - {}
     get:
       summary: Read Telegram settings and worker status
       responses:
@@ -774,10 +919,6 @@ paths:
               schema: { $ref: '#/components/schemas/TelegramSettings' }
         default: { $ref: '#/components/responses/Error' }
   /api/telegram/test:
-    security:
-      - BearerToken: []
-      - EncodedToken: []
-      - {}
     post:
       summary: Test the supplied or saved Telegram bot token
       requestBody:
@@ -809,13 +950,29 @@ components:
       in: header
       name: X-Ollama-Token
       description: Base64 encoding of the UTF-8 token. Takes precedence over Authorization.
+  requestBodies:
+    PagerAction:
+      required: true
+      content:
+        application/json:
+          schema: { type: object, example: {} }
   parameters:
+    PagerId:
+      in: path
+      name: identifier
+      required: true
+      schema: { type: string }
     ChatId:
       in: path
       name: chat_id
       required: true
       schema: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' }
   responses:
+    SavedPager:
+      description: Saved receiver
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Pager' }
     Error:
       description: API error
       headers:
@@ -835,6 +992,40 @@ components:
         application/x-ndjson:
           schema: { type: string }
   schemas:
+    Pager:
+      type: object
+      properties:
+        id: { type: string, readOnly: true }
+        name: { type: string, minLength: 1, maxLength: 100 }
+        ric: { type: integer, minimum: 1, maximum: 2097151 }
+        type: { type: string, enum: [alphanumeric] }
+        enabled: { type: boolean, default: false }
+        completion_alerts: { type: boolean, default: false }
+        completion_mode:
+          type: string
+          enum: [notice, reply]
+          default: notice
+          description: Reply mode publicly broadcasts a shortened final web or Telegram answer or the last dialogue answer. The callsign counts toward the 160-character limit.
+    PagerStation:
+      type: object
+      properties:
+        id: { type: string, readOnly: true }
+        name: { type: string, minLength: 1, maxLength: 100 }
+        host: { type: string, description: DNS name or IPv4 address }
+        port: { type: integer, minimum: 1, maximum: 65535, default: 22 }
+        username: { type: string }
+        callsign: { type: string }
+        frequency_hz: { type: integer, minimum: 1, maximum: 9999999999 }
+        host_key: { type: string, description: Verified Ed25519 public host key. Empty blocks transmission. }
+        enabled: { type: boolean, default: false }
+    PagerCheck:
+      type: object
+      properties:
+        connected: { type: boolean }
+        modem: { type: string, nullable: true }
+        pocsag: { type: boolean, nullable: true }
+        frequency_hz: { type: integer, nullable: true }
+        error: { type: string, nullable: true }
     ProcessorSettings:
       type: object
       required: [enabled, allow_screen_on, models]

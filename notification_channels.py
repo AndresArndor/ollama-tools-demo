@@ -6,14 +6,16 @@ from watch_notifications import deliver_watch_notification
 
 
 class NotificationChannels:
-    def __init__(self, registry, bot):
+    def __init__(self, registry, bot, pages=None):
+        self.pages = pages
         self.registry = registry
         self.bot = bot
-        self.handlers = {'telegram': self.telegram, 'watch': self.watch}
+        self.handlers = {'telegram': self.telegram, 'watch': self.watch, 'pager': self.pager}
 
     def targets(self):
         settings, contacts = self.bot.notification_targets()
-        return {'telegram': [contact['id'] for contact in contacts], 'telegram_contacts': contacts,
+        return {'pagers': [{key: p[key] for key in ('id', 'name', 'enabled')} for p in self.registry.list('pager')],
+                'telegram': [contact['id'] for contact in contacts], 'telegram_contacts': contacts,
                 'telegram_enabled': settings['enabled'], 'watches': [
             {'id': watch['id'], 'name': watch['name']} for watch in self.registry.list('watch')]}
 
@@ -30,24 +32,36 @@ class NotificationChannels:
                 pass
             elif channel == 'watch' and recipient in [watch['id'] for watch in targets['watches']]:
                 pass
+            elif channel == 'pager' and recipient in [pager['id'] for pager in targets['pagers']]:
+                pass
             else:
-                raise ValueError('Choose an allowed recipient or a saved watch.')
+                raise ValueError('Choose an allowed recipient or a saved watch or pager.')
             item = {'channel': channel, 'recipient': recipient}
             if item not in result:
                 result.append(item)
         return result
 
-    def send(self, destinations, text, image=None, *, video=None):
+    def send(self, destinations, text, image=None, *, video=None, camera_name=None):
         results = []
         for target in destinations:
             try:
                 handler = self.handlers[target['channel']]
+                if target['channel'] == 'pager':
+                    results.append({**target, **handler(target['recipient'], camera_name)})
+                    continue
                 status = (handler(target['recipient'], text, image, video=video) if video
                           else handler(target['recipient'], text, image)) or 'sent'
-            except (ValueError, RuntimeError, OSError, KeyError, TelegramError):
+            except Exception:  # Isolate each destination, including driver and registry failures.
                 status = 'failed or unavailable'
             results.append({**target, 'status': status})
         return results
+
+    def pager(self, recipient, camera_name):
+        # Never pass analysis, media, credentials or prompts to the RF adapter.
+        label = 'CAMERA ALERT'
+        if camera_name:
+            label += ' - ' + camera_name
+        return self.pages.enqueue(recipient, label)
 
     def telegram(self, recipient, text, image, video=None):
         settings, contacts = self.bot.notification_targets()

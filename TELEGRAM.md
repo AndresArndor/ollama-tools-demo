@@ -1,16 +1,32 @@
 # Telegram bot
 
-The local Ollama web service runs one Telegram bot. Configure it in the desktop sidebar or the mobile history drawer under **Telegram bot**. The bot handles text, photos, audio, and short videos in private Telegram conversations and uses its own model, instructions, access policy, and conversation memory.
+The local Ollama web service runs one Telegram bot. Configure it in the desktop sidebar or the mobile history drawer under **More → Telegram bot**. The bot handles text, photos, audio, and short videos in private Telegram conversations and uses its own model, instructions, access policy, and conversation memory.
 
 ## Set up the bot
 
 1. Create a bot with Telegram’s BotFather and copy its token.
 2. On the server PC, open `http://localhost:8080`. From another device, sign in with the web app token. If web authentication is off, set `OLLAMA_WEB_TOKEN` in the web service environment and restart the service when it is idle. The web token controls access to the app. The BotFather token connects the app to Telegram.
-3. Open **Telegram bot**, paste the BotFather token, and select **Test connection**. Confirm the displayed username. If the test reports an existing webhook, remove it before using polling. Testing leaves the token in the form until you save it.
+3. Open **More → Telegram bot**, paste the BotFather token, and select **Test connection**. Confirm the displayed username. If the test reports an existing webhook, remove it before using polling. Testing leaves the token in the form until you save it.
 4. Under **Model static/dynamic**, choose **Static** for one model and a model-specific Thinking setting, or **Dynamic** to assign installed models to text, images, voice and audio, video, and task commands. You can reuse a model across routes. Dynamic uses automatic thinking. **Run on** applies to all routes. Auto prefers CPU and allows tested GPU combinations in **More → Settings → Processor mode**. Existing CPU and GPU selections stay pinned. Optionally add bot instructions. Under **Access**, enter numeric Telegram user IDs for **Allowed users only**, or choose **Anyone in a private chat** to accept messages from anyone who finds the bot.
 5. Set the inactivity timeout and reply limit. Check **Enable bot**, select **Save**, and send the bot a private text message.
 
 The worker polls Telegram over outbound HTTPS. The web app can stay on the local network.
+
+## Camera alerts
+
+Open **More → Settings → Notifications** to check whether the bot is enabled
+and how many contacts are eligible. **Configure Telegram bot** opens the same
+settings as **More → Telegram bot**.
+
+Under **Camera alerts**, expand a saved camera, select individual Telegram
+contacts and choose **Save recipients**. Each camera has its own list. For a
+public bot, ask contacts to message the bot privately, then select **Refresh**.
+For restricted access, check the allowed user IDs. Blocked users are excluded.
+Use **Edit notification rules** to set conditions and cooldowns. Camera tests
+and retests stay silent.
+
+Thinking and transcription progress messages remain automatic. Reminders and
+task results still go to the originating conversation.
 
 ## Conversations and replies
 

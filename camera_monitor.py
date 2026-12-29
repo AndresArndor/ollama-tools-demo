@@ -932,8 +932,9 @@ class CameraMonitor:
                                 result['video_error'] = str(exc)
                         if self.current_settings(key) == settings:
                             text = f"{settings['name']} · {settings['rule_name']}: {result['message']}"
-                            deliveries = (self.channels.send(settings['destinations'], text, jpeg, video=video)
-                                          if video else self.channels.send(settings['destinations'], text, jpeg))
+                            deliveries = self.channels.send(settings['destinations'], text, jpeg,
+                                                            camera_name=settings['name'],
+                                                            **({'video': video} if video else {}))
                         else:
                             video = None
                             self.record_error(key, settings, RuntimeError('Analysis rule settings changed.'), jpeg,

@@ -39,6 +39,8 @@ import remote_ssh
 from watch_notifications import WatchNotifications, deliver_watch_notification, WATCH_DRIVERS
 from device_registry import DeviceRegistry, DeviceSettingsChanged, registry_path, MAX_CAMERA_EVENTS
 from notification_channels import NotificationChannels
+from pager_notifications import PagerNotifications
+from pager_api import register_pager_routes, local_request
 from camera_monitor import (CameraMonitor, CameraBusy, CameraAnalysisError, capture, public_camera,
                             validate_camera, camera_rules, analysis_settings, DEFAULT_OUTPUT_TOKENS)
 from llm_dialogue import dialogue_payload, dialogue_settings
@@ -1353,6 +1355,14 @@ def create_app(access_token: str | None = None) -> Flask:
     tasks = TaskScheduler(Path(os.getenv('OLLAMA_TASK_DB', bot_db.with_name('tasks.sqlite3'))))
     registry = DeviceRegistry(registry_path())
     watch = WatchNotifications(app.logger, registry)
+    pages = PagerNotifications(registry)
+    app.extensions['pager_notifications'] = pages
+
+    def completed(event, reply):
+        watch.send({'web': 'Ollama reply ready', 'telegram': 'Telegram reply ready',
+                    'dialogue': 'Dialogue finished'}[event])
+        pages.completion(event, reply)
+
     scheduler = ProcessorScheduler(registry, BENCHMARKS, main.OLLAMA_URL)
     app.extensions['processor_scheduler'] = scheduler
 
@@ -1366,10 +1376,10 @@ def create_app(access_token: str | None = None) -> Flask:
     bot = TelegramBot(bot_db, partial(telegram_answer, scheduler=scheduler),
                       partial(reserve_telegram, scheduled=True), release_telegram, tasks=tasks,
                       task_interpreter=telegram_task,
-                      on_generated=lambda: watch.send('Telegram reply ready'))
+                      on_generated=lambda reply: completed('telegram', reply))
     app.extensions['telegram_bot'] = bot
     app.extensions['task_scheduler'] = tasks
-    channels = NotificationChannels(registry, bot)
+    channels = NotificationChannels(registry, bot, pages)
     cameras = CameraMonitor(registry, channels, partial(analyze_camera, scheduler=scheduler), app.logger)
     app.extensions['camera_monitor'] = cameras
 
@@ -1501,6 +1511,8 @@ def create_app(access_token: str | None = None) -> Flask:
             return view(*args, **kwargs)
         return wrapped
 
+    register_pager_routes(app, device_admin, pages)
+
     def save_camera_prompt(identifier=None):
         previous = registry.get('camera_prompt', identifier) if identifier else {}
         if previous is None:
@@ -1557,8 +1569,18 @@ def create_app(access_token: str | None = None) -> Flask:
                 # Pausing must work even if a recipient or model has since been removed.
                 settings = {key: value for key, value in previous.items() if key != 'id'}
                 settings['enabled'] = False
+            elif identifier and isinstance(body, dict) and set(body) == {'destinations'}:
+                # Recipient edits must leave even legacy camera and rule settings intact.
+                settings = {key: value for key, value in previous.items() if key != 'id'}
+                settings['destinations'] = channels.validate(body['destinations'])
             else:
                 settings = validate_camera(body, previous, channels)
+            if not local_request():
+                def radio_targets(camera):
+                    return [item for item in camera.get('destinations', []) if item['channel'] == 'pager']
+                if (radio_targets(settings) != radio_targets(previous)
+                        or (radio_targets(settings) and settings['name'] != previous.get('name'))):
+                    return jsonify(error='Change pager destinations and on-air camera names on localhost.'), 403
             if (settings['model'] and (settings['model'] != previous.get('model')
                     or (settings['enabled'] and not previous.get('enabled')))
                     and 'vision' not in main.get_model_capabilities(settings['model'])):
@@ -1860,10 +1882,7 @@ def create_app(access_token: str | None = None) -> Flask:
         return jsonify(username=identity.get('username'), webhook_configured=bool(webhook.get('url')))
 
     def local_agent_access():
-        return (bool(token) and request.remote_addr in ('127.0.0.1', '::1')
-                and re.fullmatch(r'(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?', request.host)
-                and not any(h.lower().startswith(('x-forwarded-', 'forwarded')) for h in request.headers.keys())
-                and request.headers.get('Origin', request.host_url.rstrip('/')) == request.host_url.rstrip('/'))
+        return bool(token) and local_request()
 
     @app.post('/api/remote/<operation>')
     @require_token
@@ -2427,7 +2446,7 @@ def create_app(access_token: str | None = None) -> Flask:
                     _ACTIVE_JOBS.pop(chat_id, None)
                     job.publish('dialogue_done', {'status': status, 'error': error})
                 if status == 'complete':
-                    watch.send('Dialogue finished')
+                    completed('dialogue', chat['turns'][-1]['answer'])
 
         try:
             threading.Thread(target=worker, daemon=True).start()
@@ -3367,7 +3386,7 @@ def create_app(access_token: str | None = None) -> Flask:
                         chat.setdefault('attempt_selections', {})[str(root)] = pending_index
                     append_turn(chat, record)
                     if success:
-                        watch.send('Ollama reply ready')
+                        completed('web', record.get('answer', ''))
                     if first_title and not target and not raw_mode and settings['keep_alive'] != '0':
                         with _JOBS_GUARD:
                             _TITLE_JOBS.add(chat_id)
@@ -3526,10 +3545,13 @@ def cli(argv=None) -> int:
     from site_preview import start_preview
     start_preview(args.host, args.port)
     from waitress import serve
+    app.extensions['pager_notifications'].recover()
     app.extensions['telegram_bot'].start()
     app.extensions['start_tasks']()
     app.extensions['camera_monitor'].start()
-    serve(app, host=args.host, port=args.port, threads=8)
+    # Keep the actual socket peer. Local-only routes reject forwarded requests
+    # by header presence, so Waitress must leave those untrusted headers visible.
+    serve(app, host=args.host, port=args.port, threads=8, clear_untrusted_proxy_headers=False)
     return 0
 
 

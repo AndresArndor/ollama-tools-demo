@@ -280,6 +280,49 @@ class CameraModuleTests(unittest.TestCase):
             self.assertFalse(disabled.json['enabled'])
             self.assertEqual(disabled.json['rules'], camera['rules'])
 
+    def test_recipient_only_update_preserves_camera_and_device_settings(self):
+        watch = self.registry.save('watch', dict(name='Bip', key_path='private.key', completion_alerts=True))
+        pager = self.registry.save('pager', dict(name='Desk', ric=123456, enabled=True,
+                                                 completion_alerts=True, completion_mode='reply'))
+        radio = {'channel': 'pager', 'recipient': pager['id']}
+        targets = [radio, {'channel': 'watch', 'recipient': watch['id']},
+                   {'channel': 'telegram', 'recipient': 23}, {'channel': 'telegram', 'recipient': 24}]
+        with patch.object(web_app.main, 'get_model_capabilities', return_value={'vision'}):
+            camera = self.client.post('/api/cameras', headers=self.auth, json={
+                'name': 'Door', 'host': '192.168.0.155', 'type': 'rtsp', 'stream_path': '/private',
+                'password': 'test-secret', 'enabled': True, 'model': 'vision', 'motion_sensitivity': 3,
+                'zones': [{'name': 'Entry', 'rect': [1, 2, 30, 40]}],
+                'rules': [{'name': 'Arrival', 'prompt': 'Observe', 'cooldown': 345, 'record_video': True,
+                           'notification_mode': 'conditions', 'conditions': [{'operator': 'present', 'prompt': 'Person'}]},
+                          {'name': 'Other', 'prompt': 'Check', 'enabled': False}]}).json
+        other = self.client.post('/api/cameras', headers=self.auth, json={
+            'name': 'Yard', 'host': '192.168.0.156'}).json
+        identifier = camera['id']
+        path = '/api/cameras/' + identifier
+        previous = self.registry.get('camera', identifier)
+        remote = {'environ_overrides': {'REMOTE_ADDR': '192.168.0.100'}}
+        bot = self.app.extensions['telegram_bot']
+        with patch.object(bot, 'notification_targets', return_value=({'enabled': True}, [{'id': 23}, {'id': 24}])):
+            self.assertEqual(self.client.put(path, json={'destinations': targets}).status_code, 401)
+            self.assertEqual(self.client.put(path, headers=self.auth, json={'destinations': targets},
+                                             **remote).status_code, 403)
+            response = self.client.put(path, headers=self.auth, json={'destinations': targets})
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn('password', response.json)
+            self.assertEqual(self.registry.get('camera', identifier), {**previous, 'destinations': targets})
+            self.assertEqual(self.registry.get('camera', other['id'])['destinations'], [])
+            self.assertEqual(self.registry.get('watch', watch['id']), watch)
+            self.assertEqual(self.registry.get('pager', pager['id']), pager)
+            self.assertEqual(self.client.put(path, headers=self.auth, json={'destinations': []},
+                                             **remote).status_code, 403)
+            self.assertEqual(self.client.put(path, headers=self.auth, json={'destinations': targets[:-1]},
+                                             **remote).status_code, 200)
+            saved = self.client.put(path, headers=self.auth, json={'rules': camera['rules']})
+            self.assertEqual(saved.json['destinations'], targets[:-1])
+            self.assertEqual(self.client.put(path, headers=self.auth, json={
+                'destinations': [{'channel': 'telegram', 'recipient': 99}]}).status_code, 400)
+            self.assertEqual(self.registry.get('camera', identifier)['destinations'], targets[:-1])
+
     def test_device_management_uses_web_access_policy_on_lan(self):
         with patch.dict(os.environ, {'OLLAMA_WEB_TOKEN': ''}):
             client = web_app.create_app().test_client()
