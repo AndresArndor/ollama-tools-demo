@@ -34,6 +34,8 @@ from image_inputs import (ImageInputError, MAX_IMAGES, MAX_IMAGE_BYTES, prepare_
 from face_compare import FaceCompareError, FaceComparison
 
 import main
+import remote_agent
+import remote_ssh
 from watch_notifications import WatchNotifications, deliver_watch_notification, WATCH_DRIVERS
 from device_registry import DeviceRegistry, DeviceSettingsChanged, registry_path, MAX_CAMERA_EVENTS
 from notification_channels import NotificationChannels
@@ -164,12 +166,16 @@ def _unload_model(endpoint, model):
 
 
 def request_context_budget(instruction, attachments, prior, settings, capabilities,
-                           coding_mode, tools_disabled, raw_mode, router_disabled=False):
+                           coding_mode, tools_disabled, raw_mode, router_disabled=False, remote=False):
     message = {'role': 'user', 'content': instruction}
     if attachments:
         message['images'] = [attachment['data'] for attachment in attachments]
     payload = {'messages': [*prior, message]}
-    if not raw_mode:
+    if remote:
+        payload['tools'] = remote_agent.TOOLS
+        payload['messages'].insert(0, {'role': 'system', 'content': remote_agent.PROMPT})
+        used = main.estimated_input_tokens(payload)
+    elif not raw_mode:
         schemas = []
         if not tools_disabled and 'tools' in capabilities:
             schemas, _ = main.load_tools(diagnostics=False, coding_mode=coding_mode)
@@ -375,6 +381,8 @@ class Generation:
                 self._partial[kind].append(str(data))
                 now = time.monotonic()
                 self.token_times.append(now)
+            elif kind == 'remote_clear_content':
+                self._partial['content'].clear()
             elif kind == 'generation_restart':
                 self._partial = {"thinking": [], "content": []}
                 self.token_times.clear()
@@ -1851,6 +1859,34 @@ def create_app(access_token: str | None = None) -> Flask:
             return jsonify(error=str(exc), code='telegram_unavailable'), 502
         return jsonify(username=identity.get('username'), webhook_configured=bool(webhook.get('url')))
 
+    def local_agent_access():
+        return (bool(token) and request.remote_addr in ('127.0.0.1', '::1')
+                and re.fullmatch(r'(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?', request.host)
+                and not any(h.lower().startswith(('x-forwarded-', 'forwarded')) for h in request.headers.keys())
+                and request.headers.get('Origin', request.host_url.rstrip('/')) == request.host_url.rstrip('/'))
+
+    @app.post('/api/remote/<operation>')
+    @require_token
+    def remote_operation(operation):
+        target = remote_ssh.profile() if local_agent_access() else None
+        body = request.get_json(silent=True)
+        if not target or not isinstance(body, dict) or body.get('host') != target.alias:
+            return jsonify(error='Remote Agent requires an authenticated local connection and configured host.'), 403
+        snapshot = body.get('snapshot')
+        if operation == 'restore':
+            if (body.get('approved') is not True or not isinstance(snapshot, str)
+                    or not re.fullmatch('[0-9]{20}', snapshot)):
+                return jsonify(error='Select and approve a snapshot to restore.'), 400
+        elif operation != 'check':
+            return jsonify(error='Unknown remote operation.'), 404
+        else:
+            snapshot = None
+        try:
+            with remote_ssh.Session(target, threading.Event(), None, operation, snapshot) as remote:
+                return jsonify(remote.ready)
+        except remote_ssh.RemoteError as exc:
+            return jsonify(error=str(exc)), 502
+
     @app.get("/api/config")
     @require_token
     def config():
@@ -1858,7 +1894,9 @@ def create_app(access_token: str | None = None) -> Flask:
             models = main.get_installed_models()
         except RuntimeError:
             models = []
+        target = remote_ssh.profile() if local_agent_access() else None
         return jsonify({"models": models, "default_model": main.MODEL_NAME,
+                        "remote_host": target.alias if target else None,
                         "auth_required": bool(token), "coding_workspace": True, "tools_disable_available": True,
                         "raw_mode_available": True, "processor_mode": True,
                         "face_compare_available": face_comparison.available(),
@@ -2521,7 +2559,7 @@ def create_app(access_token: str | None = None) -> Flask:
                           and len(chat["turns"]) == job.turn_count else None)
         turns = [{key: turn.get(key) for key in (
             "timestamp", "instruction", "answer", "model", "device", "requested_device", "wait_seconds", "coding_mode", "router_disabled",
-            "tools_disabled", "raw_mode", "tools_used", "tool_trace",
+            "tools_disabled", "raw_mode", "tools_used", "tool_trace", "remote_host", "remote_snapshot",
             "elapsed_seconds", "prompt_tokens", "generated_tokens", "stop_reason", "success", "attachments", "retry_of", "error",
             "selection_options", "wikipedia_selection",
             "diagnostic_id", "repetition_channel",
@@ -2783,6 +2821,8 @@ def create_app(access_token: str | None = None) -> Flask:
         if previous['digest'] != submission['digest']:
             return jsonify(error='This key was already used with a different request.',
                            code='idempotency_conflict'), 409
+        if job and job.request.get('remote_host') and not local_agent_access():
+            return jsonify(error='Remote Agent replay requires local access.'), 403
         if job and job.id == generation_id and (not job.finished or time.monotonic() - job.updated <= 3600):
             return generation_stream(job)
         return jsonify(error='The submission is already saved. Reopen the chat to recover it.',
@@ -2830,6 +2870,15 @@ def create_app(access_token: str | None = None) -> Flask:
         if device not in ('cpu', 'gpu', 'auto'):
             return jsonify(error='device must be auto, cpu or gpu'), 400
         instruction = str(body.get("message") or "").strip()
+        target = None
+        if 'remote_host' in body or 'remote_approved' in body:
+            target = remote_ssh.profile() if local_agent_access() else None
+            if (not target or body.get('remote_host') != target.alias or body.get('remote_approved') is not True
+                    or not submission):
+                return jsonify(error='Remote Agent requires fresh local approval and an Idempotency-Key.'), 403
+            if (body.get('images') or selection or instruction.startswith('/') or body.get('coding_mode')
+                    or body.get('raw_mode') or body.get('tools_disabled')):
+                return jsonify(error='Use a text task with Remote Agent alone.'), 400
         task_text = instruction
         task_command = 'retry_turn' not in body and is_command(task_text)
         try:
@@ -2839,7 +2888,7 @@ def create_app(access_token: str | None = None) -> Flask:
             return jsonify({'error': str(exc)}), 400
         trigger_text = task_text[5:].strip() if task_command else task_text
         continuing = False
-        if 'retry_turn' not in body and not body.get('images') and standalone_trigger(trigger_text):
+        if not target and 'retry_turn' not in body and not body.get('images') and standalone_trigger(trigger_text):
             task_chat = load_chat(chat_id, main.MODEL_NAME)
             continuing = tasks.continuation('web', 'web', task_destination(task_chat), trigger_text)
             if continuing and not task_command:
@@ -2932,10 +2981,14 @@ def create_app(access_token: str | None = None) -> Flask:
                 bool(source_chat['turns'][body['retry_turn']].get('router_disabled', False)))
             tools_disabled = body.get('tools_disabled',
                 source_chat['turns'][body['retry_turn']].get('tools_disabled', tools_disabled))
+        if is_retry and source_chat['turns'][body['retry_turn']].get('remote_host') != (target.alias if target else None):
+            return jsonify(error='Retry requires the original remote host and fresh approval.'), 403
+        if target and (coding_mode or raw_mode or tools_disabled or attachments or instruction.startswith('/') or task_command):
+            return jsonify(error='Remote Agent requires a standalone text task with tools enabled.'), 400
         if not raw_mode and not instruction and attachments:
             instruction = attachment_prompt(attachments)
         tools_disabled = bool(tools_disabled or raw_mode)
-        if (coding_mode and not tools_disabled and settings['max_tool_iterations'] == 4
+        if ((coding_mode or target) and not tools_disabled and settings['max_tool_iterations'] == 4
                 and ('generation_settings' not in body or body.get('tool_iterations_explicit') is False)):
             settings['max_tool_iterations'] = 12
         job = Generation(instruction, attachments,
@@ -2943,6 +2996,9 @@ def create_app(access_token: str | None = None) -> Flask:
                          len(source_chat['turns']))
         job.submission = submission
         job.request['device'] = device
+        if target:
+            job.request['remote_host'] = target.alias
+            job.events.threshold = None  # Terminal output stays in the bounded in-memory replay.
         job.request['coding_mode'] = coding_mode
         job.request['router_disabled'] = router_disabled
         job.request['tools_disabled'] = tools_disabled
@@ -3123,6 +3179,9 @@ def create_app(access_token: str | None = None) -> Flask:
                                       **({'images': [a['data'] for a in run_attachments]} if run_attachments else {})}],
                         'success': False, 'stop_reason': 'generating',
                     }
+                    if target:
+                        pending['remote_host'] = target.alias
+                        prior = []  # Never import unrelated prompts, files, or tool capabilities.
                     if is_retry:
                         pending['retry_of'] = {'turn_index': body['retry_turn'], 'retry_key': body['retry_key']}
                     if selection is not None:
@@ -3132,7 +3191,7 @@ def create_app(access_token: str | None = None) -> Flask:
                     pending['request_id'] = request_id
                     pending_index = len(chat['turns'])
                     append_turn(chat, pending)  # Durable request/images before contacting the model.
-                    if not is_retry and not instruction.startswith('/'):
+                    if not target and not is_retry and not instruction.startswith('/'):
                         tasks.on_message('web', 'web', task_destination(chat), received_at)
                     kind, failure = 'done', None
                     error_code = None
@@ -3151,7 +3210,7 @@ def create_app(access_token: str | None = None) -> Flask:
                         if automatic:
                             used, required, requested_context = request_context_budget(
                                 run_instruction, run_attachments, prior, settings, capabilities,
-                                coding_mode, tools_disabled, raw_mode, router_disabled)
+                                coding_mode, tools_disabled, raw_mode, router_disabled, remote=bool(target))
                         media = [a['data'] for a in run_attachments]
                         media.extend(image for message in prior for image in message.get('images', []))
                         workload = ('audio' if any(attachment_capability(data) == 'audio' for data in media)
@@ -3165,7 +3224,7 @@ def create_app(access_token: str | None = None) -> Flask:
                         output_tokens = settings['max_output_tokens']
                         if automatic:
                             safe_limit = int(memory_check.get('useful_context_tokens') or 0)
-                            if (not allowed and router_disabled and not tools_disabled and not coding_mode
+                            if (not target and not allowed and router_disabled and not tools_disabled and not coding_mode
                                     and 'tools' in capabilities and safe_limit - used < MIN_AUTO_OUTPUT_TOKENS):
                                 router_fallback_attempted = True
                                 routed_used, routed_required, routed_context = request_context_budget(
@@ -3195,7 +3254,7 @@ def create_app(access_token: str | None = None) -> Flask:
                                 used, required, requested_context = request_context_budget(
                                     run_instruction, run_attachments, prior, capped_settings,
                                     capabilities, coding_mode, tools_disabled, raw_mode,
-                                    router_disabled=effective_router_disabled)
+                                    router_disabled=effective_router_disabled, remote=bool(target))
                                 memory_check = check_context_memory(model, requested_context, main.OLLAMA_URL)
                                 allowed = memory_check['allowed']
                                 smaller = memory_check.get('suggested_context_tokens')
@@ -3235,22 +3294,24 @@ def create_app(access_token: str | None = None) -> Flask:
                         if automatic and requested_context != previous_context:
                             publish('context_usage', {'used_tokens': used, 'context_tokens': requested_context,
                                                       'estimated': True, 'automatic': True})
-                        main.run(
-                            run_instruction, model, think=effective_think, device=device, coding_mode=coding_mode,
-                            router_disabled=effective_router_disabled, tools_disabled=tools_disabled, raw_mode=raw_mode,
-                            images=run_attachments, model_capabilities=capabilities,
-                            model_thinking=thinking_metadata,
+                        run = remote_agent.run if target else main.run
+                        extras = {'target': target} if target else dict(
+                            coding_mode=coding_mode, router_disabled=effective_router_disabled,
+                            tools_disabled=tools_disabled, raw_mode=raw_mode, images=run_attachments,
+                            model_thinking=thinking_metadata, log_enabled=False, prior_messages=prior,
+                            console_output=False, task_drafts=True, wikipedia_selection=selection,
+                            include_previous_thinking=settings['include_previous_thinking'])
+                        run(
+                            run_instruction, model, think=effective_think, device=device,
+                            model_capabilities=capabilities,
                             keep_alive=settings['keep_alive'], timeout=settings['timeout'],
                             max_tool_iterations=settings['max_tool_iterations'],
                             temperature=settings['temperature'],
-                            log_enabled=False, prior_messages=prior, run_details=details,
+                            run_details=details,
                             max_output_tokens=output_tokens,
                             context_tokens=requested_context,
                             context_handler=choose_context,
-                            event_callback=publish, console_output=False,
-                            cancel_event=cancel_event, task_drafts=True,
-                            wikipedia_selection=selection,
-                            include_previous_thinking=settings['include_previous_thinking'],
+                            event_callback=publish, cancel_event=cancel_event, **extras,
                         )
                     except InterruptedError:
                         kind, failure = 'cancelled', 'Generation interrupted. Request, attachments and partial output were saved.'
@@ -3277,6 +3338,8 @@ def create_app(access_token: str | None = None) -> Flask:
                                           'content': partial['content'], 'thinking': partial['thinking']}])
                         if failure:
                             record['error'] = failure
+                        if target:
+                            record['messages'][-1].pop('thinking', None)
                     if is_retry:
                         record['retry_of'] = pending['retry_of']
                     chat['model'] = model
@@ -3285,8 +3348,9 @@ def create_app(access_token: str | None = None) -> Flask:
                     chat['router_disabled'] = router_disabled
                     chat['tools_disabled'] = tools_disabled
                     chat['raw_mode'] = raw_mode
-                    chat['generation_settings'] = settings
-                    if 'tool_iterations_explicit' in body:
+                    if not target:
+                        chat['generation_settings'] = settings
+                    if not target and 'tool_iterations_explicit' in body:
                         chat['tool_iterations_explicit'] = body['tool_iterations_explicit']
                     if capabilities:
                         chat['model_capabilities'] = sorted(capabilities)
@@ -3304,7 +3368,7 @@ def create_app(access_token: str | None = None) -> Flask:
                     append_turn(chat, record)
                     if success:
                         watch.send('Ollama reply ready')
-                    if first_title and not raw_mode and settings['keep_alive'] != '0':
+                    if first_title and not target and not raw_mode and settings['keep_alive'] != '0':
                         with _JOBS_GUARD:
                             _TITLE_JOBS.add(chat_id)
                         threading.Thread(target=finish_chat_title,
@@ -3343,6 +3407,8 @@ def create_app(access_token: str | None = None) -> Flask:
     def resume_generation(chat_id, generation_id):
         with _JOBS_GUARD:
             job = _GENERATIONS.get(chat_id)
+            if job and job.request.get('remote_host') and not local_agent_access():
+                return jsonify(error='Remote Agent replay requires local access.'), 403
             if not job or job.id != generation_id or (job.finished and time.monotonic() - job.updated > 3600):
                 return jsonify(error='Generation is no longer available. Reload the chat.',
                                code='generation_replay_unavailable'), 404

@@ -130,6 +130,38 @@ for(const id of ['coding-mode','enable-router','disable-tools']){
 }
 generationToggles.append(rawControl,previousThinkingControl);
 document.querySelector('.generation-settings-grid').after(generationToggles);
+const remoteLabel=document.createElement('label');
+remoteLabel.className='coding-mode-control hidden';
+remoteLabel.innerHTML='<input type="checkbox" id="remote-mode"> Remote Agent';
+generationToggles.insertBefore(remoteLabel,$('coding-mode').closest('label').nextSibling);
+const remotePanel=document.createElement('div');
+remotePanel.className='remote-panel hidden';
+remotePanel.innerHTML=`<strong id="remote-host"></strong><span>Offline · /workspace</span>
+  <button type="button" id="remote-check">Test connection</button>
+  <select id="remote-snapshot" class="hidden" aria-label="Workspace snapshot"></select>
+  <button class="danger hidden" type="button" id="remote-restore">Restore</button>
+  <span role="status" id="remote-status"></span>`;
+$('generation-settings').after(remotePanel);
+$('remote-mode').onchange=()=>{
+  if($('remote-mode').checked)$('coding-mode').checked=false;
+  updateComposer();
+};
+async function remoteAdmin(operation){
+  const host=state.remoteHost,snapshot=$('remote-snapshot').value;
+  const restore=operation==='restore';
+  if(restore&&!confirm(`Replace all workspace files on ${host} with ${$('remote-snapshot').selectedOptions[0].text}? Changes since that snapshot will be lost.`))return;
+  state.remoteChecking=true;updateComposer();
+  $('remote-status').textContent=restore?'Restoring…':'Checking isolation…';
+  try{
+    const data=await api('/api/remote/'+operation,{method:'POST',body:JSON.stringify({host,...(restore?{snapshot,approved:true}:{})})});
+    $('remote-snapshot').replaceChildren(...data.snapshots.map(id=>new Option(new Date(Number(id)/1e6).toLocaleString(),id)));
+    for(const id of ['remote-restore','remote-snapshot'])$(id).classList.toggle('hidden',!data.snapshots.length);
+    $('remote-status').textContent=restore?'Workspace restored':'SSH and sandbox verified';
+  }catch(error){$('remote-status').textContent=error.message;}
+  finally{state.remoteChecking=false;updateComposer();}
+}
+$('remote-check').onclick=()=>remoteAdmin('check');
+$('remote-restore').onclick=()=>remoteAdmin('restore');
 rawMode.addEventListener('change',()=>{
   $('disable-tools').checked=rawMode.checked;
   updateComposer();
@@ -249,11 +281,40 @@ monitorTrigger.setAttribute('aria-label','Open live computer load dashboard');mo
 monitorTrigger.setAttribute('aria-controls','system-dashboard');monitorTrigger.setAttribute('aria-expanded','false');
 monitorTrigger.title='Open live computer load dashboard';meterShell.append(monitorTrigger);
 const mobileComposer=matchMedia('(max-width:720px)');
-function layoutRecordingControl(supportsAudio) {
-  const record=$('record-audio');
-  const mobileAudio=mobileComposer.matches&&supportsAudio;
+const generationSettings=$('generation-settings');
+const composerOptions=document.createElement('div');
+composerOptions.className='composer-options';
+generationSettings.before(composerOptions);
+const mediaSettings=document.createElement('details');
+mediaSettings.id='media-settings';
+mediaSettings.className='hidden';
+mediaSettings.innerHTML='<summary>Media</summary>';
+mediaSettings.append(document.querySelector('.attachment-toolbar'),$('image-link-row'));
+composerOptions.append(generationSettings,mediaSettings);
+const mediaSummary=mediaSettings.querySelector('summary');
+mediaSummary.addEventListener('click',event=>{
+  event.preventDefault();
+  updateMessages(()=>{
+    generationSettings.open=false;
+    mediaSettings.open=!mediaSettings.open;
+  });
+});
+mediaSettings.addEventListener('toggle',updateImageLinkInput);
+function updateImageLinkInput(){
+  $('image-url').disabled=!mediaSettings.open||$('image-link-row').classList.contains('hidden')||$('show-image-link').disabled;
+}
+// An active microphone must remain visible even when both panels are closed.
+const recordingControls=document.createElement('div');
+recordingControls.className='recording-controls hidden';
+recordingControls.append($('cancel-recording'),$('recording-status'),$('recording-time'));
+composerOptions.after(recordingControls);
+let audioRecording=null;
+
+function layoutRecordingControl(){
+  const mobileAudio=mobileComposer.matches&&state.capabilities?.includes('audio')===true;
   inferenceControls.parentElement.classList.toggle('mobile-audio',mobileAudio);
-  const anchor=mobileAudio?inferenceControls:$('cancel-recording');
+  const record=$('record-audio');
+  const anchor=mobileAudio?inferenceControls:audioRecording?$('cancel-recording'):$('attach-video');
   if(record.nextElementSibling!==anchor)anchor.before(record);
 }
 function layoutComposer(){
@@ -267,7 +328,7 @@ function layoutComposer(){
     $('stop').before(meterShell);
     modelActions.append(loadModel,mobileNewChat);
   }
-  layoutRecordingControl(state.capabilities?.includes('audio'));
+  layoutRecordingControl();
 }
 mobileComposer.addEventListener('change',layoutComposer);
 layoutComposer();
@@ -1214,7 +1275,6 @@ function mediaCapability(item) {
 function unsupportedMedia(items) {
   return items.some(item=>!state.capabilities?.includes(mediaCapability(item)));
 }
-let audioRecording=null;
 const recordingLimit=30;
 
 function attachmentSlots() {
@@ -1225,7 +1285,8 @@ function renderRecordingControls(supportsAudio,blocked) {
   const unavailable=!state.chat||blocked||state.deletingChats||!!state.editing;
   const record=$('record-audio');
   record.classList.toggle('hidden',!supportsAudio);
-  layoutRecordingControl(supportsAudio);
+  recordingControls.classList.toggle('hidden',!phase);
+  layoutRecordingControl();
   const recording=phase==='recording';
   record.disabled=phase?!recording:unavailable;
   record.textContent=recording?'Stop recording':'Record audio';
@@ -1247,8 +1308,13 @@ function updateComposer() {
   const toolsDisabled=$('disable-tools').checked;
   rawMode.disabled=blocked||!state.rawModeAvailable;
   $('disable-tools').disabled=blocked||rawMode.checked||!state.toolsDisableAvailable;
-  $('coding-mode').disabled=blocked||toolsDisabled||!state.codingAvailable;
-  $('enable-router').disabled=blocked||toolsDisabled;
+  if(toolsDisabled||!state.remoteHost)$('remote-mode').checked=false;
+  const remote=$('remote-mode').checked;
+  $('remote-mode').disabled=blocked||toolsDisabled||!!state.editing;
+  remotePanel.classList.toggle('hidden',!remote);
+  for(const id of ['remote-restore','remote-check','remote-snapshot'])$(id).disabled=blocked||!!state.remoteChecking;
+  $('coding-mode').disabled=blocked||toolsDisabled||remote||!state.codingAvailable;
+  $('enable-router').disabled=blocked||toolsDisabled||remote;
   document.querySelectorAll('.generation-settings-grid input').forEach(input=>input.disabled=blocked);
   const pending=!!audioRecording||state.attachments.some(a=>a.loading);
   $('model').disabled=blocked||!!audioRecording;
@@ -1256,7 +1322,8 @@ function updateComposer() {
   $('unload-models').disabled=blocked;
   const supportsImages=state.capabilities?.includes('vision')===true;
   const supportsAudio=state.capabilities?.includes('audio')===true;
-  document.querySelector('.attachment-toolbar').classList.toggle('hidden',!supportsImages&&!supportsAudio);
+  mediaSettings.classList.toggle('hidden',!supportsImages&&!supportsAudio);
+  if((!supportsImages&&!supportsAudio)||state.busy)mediaSettings.open=false;
   $('attach-audio').classList.toggle('hidden',!supportsAudio);
   renderRecordingControls(supportsAudio,blocked);
   $('attach-video').classList.toggle('hidden',!supportsImages);
@@ -1267,7 +1334,7 @@ function updateComposer() {
   const unsupported=unsupportedMedia([...state.historyMedia,...state.attachments,...(state.editing?.attachments||[])]);
   $('send').disabled=!state.chat||blocked||state.deletingChats||pending||!!unsupported;
   for(const id of ['attach-images','show-image-link','add-image-link','attach-audio','attach-video']) $(id).disabled=!state.chat||blocked||state.deletingChats||!!state.editing||!!audioRecording;
-  $('image-url').disabled=blocked;
+  updateImageLinkInput();
   $('think').disabled=blocked||!state.capabilities?.includes('thinking');
   $('include-previous-thinking').disabled=blocked;
   document.querySelectorAll('.remove-image').forEach(button=>button.disabled=blocked);
@@ -1480,7 +1547,7 @@ async function startRecording() {
   }
   stopAnswerPlayback();
   const recording={phase:'requesting',chunks:[]};
-  audioRecording=recording;updateComposer();
+  audioRecording=recording;mediaSettings.open=false;updateComposer();
   try {
     recording.stream=await navigator.mediaDevices.getUserMedia({audio:true});
     if(audioRecording!==recording){releaseMicrophone(recording);return;}
@@ -1530,7 +1597,7 @@ $('record-audio').onclick=()=>{
 };
 $('cancel-recording').onclick=()=>{
   cancelRecording();
-  $('record-audio').focus();
+  (mobileComposer.matches||mediaSettings.open?$('record-audio'):mediaSummary).focus();
 };
 window.addEventListener('pagehide',cancelRecording);
 
@@ -1735,7 +1802,11 @@ faceForm.addEventListener('submit',async event=>{
   }
 });
 $('image-files').onchange=()=>{addFiles([...$('image-files').files]);$('image-files').value='';};
-$('show-image-link').onclick=()=>{$('image-link-row').classList.toggle('hidden');if(!$('image-link-row').classList.contains('hidden'))$('image-url').focus();};
+$('show-image-link').onclick=()=>{
+  $('image-link-row').classList.toggle('hidden');
+  updateImageLinkInput();
+  if(!$('image-url').disabled)$('image-url').focus();
+};
 async function addImageURL(){imageError('');const url=$('image-url').value.trim();if(!url){imageError('Paste a direct image link first.');return;}if(await attachImage({url},'Online image'))$('image-url').value='';}
 $('add-image-link').onclick=addImageURL;
 $('image-url').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();addImageURL();}};
@@ -2045,7 +2116,6 @@ for(const [target,opening] of [[document.querySelector('main'),true],[document.q
   target.addEventListener('touchcancel',()=>{historyTouchSwipe=null;},{passive:true});
 }
 
-const generationSettings=$('generation-settings');
 async function loadTaskLimit(){
   try{
     const settings=await api('/api/tasks/settings');
@@ -2054,7 +2124,9 @@ async function loadTaskLimit(){
     $('task-limit-status').textContent=settings.configurable?'':'Change this limit on localhost or with a web token.';
   }catch(err){$('task-limit-status').textContent=err.message;}
 }
-generationSettings.addEventListener('toggle',()=>{if(generationSettings.open)loadTaskLimit();});
+generationSettings.addEventListener('toggle',()=>{
+  if(generationSettings.open){mediaSettings.open=false;loadTaskLimit();}
+});
 $('save-task-limit').onclick=async()=>{
   const input=$('task-limit');
   if(!input.value||!input.reportValidity())return;
@@ -2316,7 +2388,7 @@ function persistedRetry(turn,turnIndex,chatId) {
   return wikipediaSelection=>{
     if(state.chat!==chatId||state.busy||state.deletingChats)return;
     generateTurn({text:turn.instruction,previews:turn.attachments||[],
-      coding_mode:!!turn.coding_mode,router_disabled:!!turn.router_disabled,
+      remote_host:turn.remote_host,coding_mode:!!turn.coding_mode,router_disabled:!!turn.router_disabled,
       retry:{retry_turn:turnIndex,retry_key:turn.retry_key,
         ...(wikipediaSelection?{wikipedia_selection:{title:wikipediaSelection.title,lang:wikipediaSelection.lang}}:{})},
       selectionLabel:wikipediaSelection?`Selected Wikipedia article: ${wikipediaSelection.title}`:undefined,
@@ -2351,7 +2423,7 @@ function cancelEditing(clearPrompt=true){
 $('cancel-edit').onclick=()=>{cancelEditing();$('prompt').focus();};
 function beginEditing(turn,turnIndex,chatId){
   if(state.busy||state.deletingChats||state.chat!==chatId)return;
-  clearAttachments();state.editing={turnIndex,retryKey:turn.retry_key,attachments:turn.attachments||[]};
+  clearAttachments();state.editing={turnIndex,remote_host:turn.remote_host,retryKey:turn.retry_key,attachments:turn.attachments||[]};
   $('prompt').value=turn.instruction;$('edit-status').classList.remove('hidden');updateComposer();$('prompt').focus();
   $('prompt').setSelectionRange($('prompt').value.length,$('prompt').value.length);
 }
@@ -2395,7 +2467,8 @@ function renderStoredAttempt(group,selected,chat,id,host) {
     wikipediaSelectionActions(answer.parentElement,turn.selection_options,
       option=>persistedRetry(turn,turnIndex,id)(option));
   }
-  if(turn.tool_trace?.length)message('tool',turn.tool_trace.map(t=>`${t.tool}: ${t.status}`).join('\n'),'Tool history',host);
+  if(turn.remote_host)message('tool',(turn.tool_trace||[]).map(remoteResult).join('\n')||'No confirmed steps',`Remote Agent · ${turn.remote_host}`,host);
+  else if(turn.tool_trace?.length)message('tool',turn.tool_trace.map(t=>`${t.tool}: ${t.status}`).join('\n'),'Tool history',host);
   for(const entry of turn.tool_trace||[]){
     if(entry.page_check){
       const check=entry.page_check;
@@ -2457,6 +2530,9 @@ async function connect() {
     voiceSelect.value=voices.some(([id])=>id===savedVoice)?savedVoice:'auto';
     voiceSelect.onchange=()=>localStorage.setItem('ollamaSpeechVoice',voiceSelect.value);
   }
+  state.remoteHost=config.remote_host;
+  remoteLabel.classList.toggle('hidden',!state.remoteHost);
+  $('remote-host').textContent=state.remoteHost||'';
   state.codingAvailable=!!config.coding_workspace;
   state.toolsDisableAvailable=config.tools_disable_available===true;
   state.rawModeAvailable=config.raw_mode_available===true;
@@ -2610,6 +2686,7 @@ async function openChat(id, refreshList=true, retryViewport=null) {
   $('chat-title').textContent=chat.title||id;
   $('chat-meta').textContent=`${groups.length} turns${extraAttempts?` · ${extraAttempts} earlier attempt${extraAttempts===1?'':'s'}`:''}`;
   state.contextLimit=chat.context_tokens||16384; updateContext(chat.context_usage);
+  $('remote-mode').checked=!!chat.generation?.remote_host;
   $('coding-mode').checked=!!chat.coding_mode;
   $('enable-router').checked=!chat.router_disabled;
   rawMode.checked=state.rawModeAvailable&&!!chat.raw_mode;
@@ -2850,6 +2927,9 @@ $('stop').onclick=async()=>{
   catch(err) { message('tool',err.message,'Stop'); }
 };
 
+function remoteResult(t){
+  return `${t.step}. ${t.tool} · ${t.status}${t.code==null?'':' · exit '+t.code}${t.seconds==null?'':' · '+t.seconds+'s'}${t.truncated?' · output truncated':''}`;
+}
 async function generateTurn(options) {
   if(audioRecording||!state.chat||state.busy||state.modelSaving||state.benchmarkRunning||state.deletingChats)return;
   const {text,images=[],previews=[],retry=null,consumeDraft=false,resume=null}=options;
@@ -2865,7 +2945,17 @@ async function generateTurn(options) {
       $('disable-tools').checked=rawMode.checked||!!options.tools_disabled;
     }
   }
-  const requestCodingMode=$('coding-mode').checked;
+  const remoteHost=options.remote_host||(!retry&&!resume&&$('remote-mode').checked?state.remoteHost:null);
+  const remoteSteps=!state.toolIterationsExplicit&&Number($('setting-tool-iterations').value)===4?12:Number($('setting-tool-iterations').value);
+  if(remoteHost&&!resume){
+    if(state.remoteHost!==remoteHost||$('disable-tools').checked||images.length||previews.length||text.startsWith('/')){
+      alert('Remote Agent needs the configured local host, tools enabled and a text task without attachments.');return;
+    }
+    if(!options.submission&&!confirm(`Allow this task on ${remoteHost}?\n\nThe model may run scripts and change or delete any workspace file. Only this request is sent. Output may appear in the saved answer.\n\nOffline · ${remoteSteps} steps · 5 min per command · 30 min total · 2 CPUs · 2 GiB RAM · 5 GiB disk · 128 processes\n\n${text}`))return;
+  }
+  $('stop').textContent=remoteHost?'Stop Agent':'Stop';
+  const remoteJobs=new Map();
+  const requestCodingMode=!remoteHost&&$('coding-mode').checked;
   const requestRouterDisabled=!$('enable-router').checked;
   const selectedWikipediaArticle=retry?.wikipedia_selection;
   const requestToolsDisabled=selectedWikipediaArticle?false:$('disable-tools').checked;
@@ -2931,7 +3021,7 @@ async function generateTurn(options) {
       generateTurn({...options,submission,consumeDraft:unchangedDraft});
       return;
     }
-    if(savedReference)persistedRetry({instruction:text,attachments:previews,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,retry_key:savedReference.retry_key},savedReference.turn_index,chatId)();
+    if(savedReference)persistedRetry({instruction:text,remote_host:remoteHost,attachments:previews,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,retry_key:savedReference.retry_key},savedReference.turn_index,chatId)();
     else {
       generateTurn({...options,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,resume:null,images:images.length?images:previews.map(({data,name,source_url})=>({data,name,source_url})),consumeDraft:!!unchangedDraft,isRetry:true});
     }
@@ -2948,6 +3038,10 @@ async function generateTurn(options) {
     localStorage.setItem('ollamaLastGenerationSettings',JSON.stringify(requestGenerationSettings));
     const payload={...(retry||{message:text,images}),model:$('model').value,device:$('device').value,coding_mode:requestCodingMode,router_disabled:requestRouterDisabled,tools_disabled:requestToolsDisabled,context_tokens:state.contextLimit,
                    think:$('think').value,generation_settings:requestGenerationSettings,tool_iterations_explicit:state.toolIterationsExplicit};
+    if(remoteHost){
+      payload.remote_host=remoteHost;payload.remote_approved=true;
+      payload.generation_settings={...requestGenerationSettings,max_tool_iterations:remoteSteps};
+    }
     if(state.rawModeAvailable)payload.raw_mode=requestRawMode;
     const chatPath=`/api/chats/${encodeURIComponent(chatId)}`;
     let response;
@@ -2990,7 +3084,39 @@ async function generateTurn(options) {
       if(['done','cancelled','error'].includes(ev.type)&&ev.data.persisted){
         saved=true;savedReference=ev.data;
       }
-      if(ev.type==='status'&&ev.data.message==='processor_queued'){
+      if(ev.type==='remote_clear_content'){
+        if(answer){answer.parentElement.remove();answer=null;actions=null;}
+      }
+      else if(ev.type==='remote_connect')setStreamStatus('Connecting to '+ev.data.host,'Checking sandbox and taking a workspace snapshot','remote-connect');
+      else if(ev.type==='remote_ready')setStreamStatus('Remote workspace ready',remoteHost,'remote-ready');
+      else if(ev.type==='remote_start'){
+        const d=ev.data;
+        setStreamStatus(`Step ${d.round} of ${d.limit} · ${d.tool}`,remoteHost,'remote-'+d.step);
+        const box=document.createElement('details'),summary=document.createElement('summary');
+        box.open=true;box.className='message tool remote-output';
+        summary.textContent=`${d.step}. ${d.tool} · running`;
+        const description=document.createElement('pre');description.textContent=d.description;
+        box.append(summary,description);
+        const job={summary};
+        for(const channel of ['stdout','stderr']){
+          const output=document.createElement('pre');output.className=channel;box.append(output);job[channel]=output;
+        }
+        remoteJobs.set(d.step,job);
+        updateMessages(()=>$('messages').append(box));
+      }
+      else if(ev.type==='remote_output'){
+        const d=ev.data,output=remoteJobs.get(d.step)?.[d.stream];
+        if(output)updateMessages(()=>output.append(document.createTextNode(d.text)));
+      }
+      else if(ev.type==='remote_result'){
+        const job=remoteJobs.get(ev.data.step);
+        if(job)updateMessages(()=>{job.summary.textContent=remoteResult(ev.data);});
+      }
+      else if(ev.type==='remote_progress'){
+        const d=ev.data;
+        setStreamStatus(`${d.tool} · ${d.status} · ${d.elapsed}s`,`${d.limit-d.round} steps left`,'progress-'+d.round);
+      }
+      else if(ev.type==='status'&&ev.data.message==='processor_queued'){
         setStreamStatus('Queued for a processor',ev.data.model+' · Stop cancels this request','queued');
       }
       else if(ev.type==='status'&&ev.data.message==='processor_loading'){
@@ -3129,6 +3255,7 @@ async function generateTurn(options) {
     if(state.stopGeneration===requestStreamStop)state.stopGeneration=null;
     if(thought){thought.details.open=false;thought.details.dataset.live='false';}
     // A stopped or failed request still has a retry action, even before any answer text.
+    for(const {summary} of remoteJobs.values())if(summary.textContent.endsWith('· running'))summary.textContent=summary.textContent.replace(/running$/,'outcome unconfirmed');
     ensureAnswer();actions.copy.disabled=!answer.textContent;actions.speak.disabled=!answer.textContent.trim();
     state.contextDecision=null;$('context-dialog').classList.add('hidden');state.busy=false;state.generating=false;$('model').disabled=false;
     if(selectionOptionsToShow&&savedReference){
@@ -3145,7 +3272,7 @@ async function generateTurn(options) {
       if(options.isEdit)cancelEditing(false);
       if(savedReference&&!user.parentElement.querySelector('.user-edit')){
         const edit=document.createElement('button');edit.type='button';edit.className='user-edit';edit.textContent='Edit';
-        edit.onclick=()=>beginEditing({instruction:text,retry_key:savedReference.retry_key,attachments:previews},savedReference.turn_index,chatId);
+        edit.onclick=()=>beginEditing({instruction:text,remote_host:remoteHost,retry_key:savedReference.retry_key,attachments:previews},savedReference.turn_index,chatId);
         userActions.insertBefore(edit,userActions.lastChild);
       }
     }else if(consumeDraft&&!$('prompt').value)$('prompt').value=draft;
@@ -3169,7 +3296,7 @@ $('prompt-form').onsubmit=e=>{
   if((!draft&&!state.attachments.length)||!state.chat||state.busy||$('send').disabled)return;
   if(state.editing){
     const editing={...state.editing};
-    generateTurn({text:draft,consumeDraft:true,isEdit:true,previews:editing.attachments,
+    generateTurn({text:draft,consumeDraft:true,isEdit:true,remote_host:editing.remote_host,previews:editing.attachments,
       retry:{retry_turn:editing.turnIndex,retry_key:editing.retryKey,edited_message:draft},
       imageLoader:async index=>{
         const response=await fetch(`/api/chats/${encodeURIComponent(state.chat)}/images/${editing.turnIndex}/${index}`,{headers:authHeaders()});

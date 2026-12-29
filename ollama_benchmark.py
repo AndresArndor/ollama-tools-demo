@@ -144,16 +144,34 @@ def unload_benchmark_model(session, url, model):
     response.raise_for_status()
 
 
+def wait_for_benchmark_memory(url, model, context, cancel, update):
+    """Ollama can drop a runner from /api/ps before the OS reclaims its RAM."""
+    deadline = time.monotonic() + 10
+    waiting = False
+    while True:
+        if cancel.is_set():
+            raise BenchmarkCancelled()
+        check = check_context_memory(model, context, url)
+        if check['allowed'] or time.monotonic() >= deadline:
+            return check
+        if check.get('model_max_context_tokens') and context > check['model_max_context_tokens']:
+            return check
+        if not waiting:
+            update(f'Waiting for available RAM for {model}…')
+            waiting = True
+        if cancel.wait(0.5):
+            raise BenchmarkCancelled()
+
+
 def benchmark_memory_check(session, url, model, context, cancel, update):
     check = check_context_memory(model, context, url)
-    if check['allowed']:
+    if check['allowed'] or (check.get('model_max_context_tokens') and context > check['model_max_context_tokens']):
         return check
     # The benchmark has reserved Ollama access. A previously cached model
     # can otherwise prevent a new model from reaching its first request.
     response = session.get(url.rsplit('/api/', 1)[0] + '/api/ps', timeout=(3, 10))
     response.raise_for_status()
     names = {model, model + ':latest'}
-    released = False
     for entry in response.json().get('models', []):
         resident = entry.get('name') or entry.get('model')
         if not resident or resident in names:
@@ -162,16 +180,7 @@ def benchmark_memory_check(session, url, model, context, cancel, update):
             raise BenchmarkCancelled()
         update(f'Releasing cached benchmark model {resident}…')
         unload_benchmark_model(session, url, resident)
-        released = True
-    if released:
-        deadline = time.monotonic() + 3
-        while True:
-            check = check_context_memory(model, context, url)
-            if check['allowed'] or time.monotonic() >= deadline:
-                break
-            if cancel.wait(0.2):
-                raise BenchmarkCancelled()
-    return check
+    return wait_for_benchmark_memory(url, model, context, cancel, update)
 
 
 def restore_automatic(session, url, model, context):
@@ -217,7 +226,7 @@ def run_comparison(config, url, cancel, update, *, on_output=None):
                         check = benchmark_memory_check(session, url, model, context, cancel, update)
                         if not check['allowed'] and changed and config.get('suite_owns_model'):
                             unload_benchmark_model(session, url, model)
-                            check = check_context_memory(model, context, url)
+                            check = wait_for_benchmark_memory(url, model, context, cancel, update)
                         if not check['allowed']:
                             raise RuntimeError(check['reason'])
                         update(f'Trial {trial + 1}/{repeats}: warming {mode.upper()}')

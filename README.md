@@ -301,6 +301,12 @@ entry point uses Waitress and provides optional token-protected access, streamed
 and answers, tool output, model selection, chat history, new chats, and confirmed
 chat deletion.
 
+For vision or audio models, open **Media** to the right of **Generation settings**
+to attach files, add an image link or compare faces. Available actions depend on
+the model and server configuration. **Record audio** sits beside **Thinking** on
+mobile and inside **Media** on desktop. Closing **Media** keeps attachment previews
+and active recording controls visible.
+
 **Generation settings** includes a temperature slider from 0 to 2, plus controls
 for maximum output tokens, tool iterations, inference timeout, and model keep-alive.
 **Include previous thinking** is off by default. When enabled, recent completed
@@ -378,9 +384,29 @@ returns to the previous regular chat. Refreshing an active dialogue reconnects
 to the same run. Dialogue shares the app's model access with chats, Telegram,
 and benchmarks, so wait for other model activity to finish before starting.
 
+## Remote Agent over SSH
+
+Remote Agent is disabled by default. See the [remote host and key setup guide](remote_host/README.md)
+before enabling it. It requires authenticated localhost web access, a dedicated SSH key and a
+separate Linux sandbox host. The model receives no local tools in this mode.
+
+Under **Generation settings**, select **Remote Agent**, then **Test connection**.
+Submit a self-contained text task and confirm the host and limits. Each approval allows
+arbitrary shell scripts and deletion throughout the shared remote workspace. The model can
+inspect output, stop a command, fix problems and rerun checks. **Stop Agent** cancels the
+task. Closing the page only detaches the browser. Retry needs new approval and may repeat
+side effects. A fresh pre-task snapshot is created on each run. Test the connection to list
+the last five snapshots and explicitly restore one if needed.
+
+Remote runs bypass exhaustive diagnostic logging. Live terminal output and reasoning are
+held for authenticated local replay. Saved chats contain the request, assistant answer
+(including partial answers), host alias and execution metadata. Answers can quote sensitive
+files and remain visible to ordinary chat readers. Keep secrets out of the workspace and
+chat. Only the current task is sent to the model in this mode.
+
 ## Confined coding workspace
 
-Enable **Coding workspace** in the attachment toolbar before sending a coding
+Enable **Coding workspace** in **Generation settings** before sending a coding
 request. This mode exposes `workspace_files` and `page_check`: normal project-wide read/list,
 weather, Wikipedia and other tools are unavailable for that request. The mode is
 saved with each attempt and chat; Retry uses the original attempt's mode, while
@@ -737,8 +763,10 @@ PCM WAV. Clips are limited to 30 seconds each.
 **Record audio** uses the microphone on the device running the browser. Tap
 once to record and again to stop, or wait for the 30-second limit. Preview the
 clip in the composer and send it when ready. The browser needs microphone
-permission and a secure context (HTTPS or localhost). For plain HTTP over the
-LAN, use **Attach audio** with a file recorded on the device.
+permission and a secure context. On the server PC you can use localhost. In a
+phone browser, use a trusted HTTPS address for the PC. For plain HTTP over the
+LAN or the Android WebView app, record a clip on the device and use
+**Media → Attach audio**.
 
 **Attach video** appears for models with `vision`. The browser samples four
 evenly spaced frames from a clip of up to 60 seconds and sends them in order
@@ -1139,8 +1167,10 @@ models can use different case coverage. Each quality score shows its pass count.
 select a case to see its prompt, expected result, model response, and grading
 checks. The suite releases its previous model when switching models to
 keep warm model allocations from blocking the next model’s RAM check. If a
-benchmark preflight fails, it releases unrelated cached models and repeats the
-RAM check. `GET /api/benchmarks/models` lists eligible models, capabilities and
+benchmark preflight fails for lack of RAM, it releases unrelated cached models
+and rechecks for up to ten seconds. This includes the interval after a runner
+disappears from Ollama's model list while Linux is still reclaiming memory.
+`GET /api/benchmarks/models` lists eligible models, capabilities and
 thinking options. Supply a `thinking` object keyed by selected model name, for
 example `{"gpt-oss:20b":"high","laguna-xs-2.1:latest":"on"}`, to override quality
 thinking for particular models. Values use the model's advertised options or

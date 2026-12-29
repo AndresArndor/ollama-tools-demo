@@ -25,6 +25,40 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Health' }
         default: { $ref: '#/components/responses/Error' }
+  /api/remote/check:
+    post:
+      summary: Check the local user's configured SSH host and sandbox
+      security: [{BearerToken: []}, {EncodedToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [host]
+              properties:
+                host: {type: string, description: Alias from /api/config remote_host}
+      responses:
+        '200': {description: 'Ready with snapshots array of 20-digit string IDs, newest first'}
+        default: { $ref: '#/components/responses/Error' }
+  /api/remote/restore:
+    post:
+      summary: Replace the remote workspace with a selected snapshot from localhost
+      security: [{BearerToken: []}, {EncodedToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [host, snapshot, approved]
+              properties:
+                host: {type: string}
+                snapshot: {type: string, pattern: '^[0-9]{20}$'}
+                approved: {type: boolean, enum: [true]}
+      responses:
+        '200': {description: Restored with available snapshots}
+        default: { $ref: '#/components/responses/Error' }
   /api/chats/{chat_id}/messages:
     parameters:
       - $ref: '#/components/parameters/ChatId'
@@ -952,6 +986,10 @@ components:
         generation_settings: { $ref: '#/components/schemas/GenerationSettings' }
         context_tokens: { type: integer }
         coding_mode: { type: boolean }
+        remote_host:
+          type: string
+          description: Locally configured alias. Requires authenticated loopback access, Idempotency-Key and explicit remote_approved for each text task or retry. Streams remote_connect, remote_ready, remote_start, remote_output, remote_result, remote_clear_content and remote_progress.
+        remote_approved: { type: boolean, enum: [true] }
         raw_mode: { type: boolean }
         tools_disabled: { type: boolean }
         router_disabled: { type: boolean }

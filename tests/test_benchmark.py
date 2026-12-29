@@ -63,6 +63,34 @@ class BenchmarkTests(unittest.TestCase):
         unload.assert_called_once_with(session, 'http://local/api/chat', 'laguna:latest')
         self.assertEqual(check.call_count, 2)
 
+    def test_preflight_waits_after_previous_runner_disappears(self):
+        session = Mock()
+        session.get.return_value.json.return_value = {'models': []}
+        cancel = Mock(spec=threading.Event)
+        cancel.is_set.return_value = False
+        cancel.wait.return_value = False
+        blocked = {'allowed': False, 'reason': 'Insufficient available RAM'}
+        with patch.object(bench, 'check_context_memory', side_effect=[
+                blocked, blocked, {'allowed': True}]), \
+             patch.object(bench, 'unload_benchmark_model') as unload:
+            result = bench.benchmark_memory_check(
+                session, 'http://local/api/chat', 'qwen:latest', 4096, cancel, Mock())
+        self.assertTrue(result['allowed'])
+        cancel.wait.assert_called_once_with(0.5)
+        unload.assert_not_called()
+
+    def test_preflight_stays_blocked_at_deadline_and_honors_cancel(self):
+        session = Mock()
+        session.get.return_value.json.return_value = {'models': []}
+        blocked = {'allowed': False, 'reason': 'Insufficient available RAM'}
+        args = (session, 'http://local/api/chat', 'qwen:latest', 4096, threading.Event(), Mock())
+        with patch.object(bench, 'check_context_memory', return_value=blocked):
+            with patch.object(bench.time, 'monotonic', side_effect=[1, 11]):
+                self.assertEqual(bench.benchmark_memory_check(*args), blocked)
+            args[4].set()
+            with self.assertRaises(bench.BenchmarkCancelled):
+                bench.benchmark_memory_check(*args)
+
     def test_wrong_context_is_rejected(self):
         session=Mock();session.get.return_value.json.return_value={'models':[{'name':'test','size':100,'size_vram':0,'context_length':16384}]}
         with self.assertRaisesRegex(RuntimeError,'requested context'):
